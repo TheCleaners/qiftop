@@ -79,6 +79,9 @@ inline std::optional<quint64> readPidStartTime(qint32 pid)
     char buf[4096];
     qsizetype n = 0;
     for (;;) {
+        // Resolvers call this under their cache mutex. procfs generates stat in
+        // memory, so the read never waits on a disk or a peer.
+        // NOLINTNEXTLINE(clang-analyzer-unix.BlockInCriticalSection)
         const ssize_t r = ::read(fd, buf + n, sizeof(buf) - size_t(n));
         if (r <= 0) break;
         n += r;

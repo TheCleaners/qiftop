@@ -624,7 +624,7 @@ inline GroupBy groupByFromName(const QString &name)
 // By Process, routed/NAT traffic (reason Forwarded — no local process BY
 // DESIGN) gets its own "(forwarded)" bucket so "(unattributed)" only holds
 // flows that could have had an owner (closed sockets, kernel sockets, misses).
-inline const QString kForwardedGroupKey = QStringLiteral("\u0002forwarded");
+inline QString forwardedGroupKey() { return QStringLiteral("\u0002forwarded"); }
 
 inline QString groupKeyFor(GroupBy g, const Connection &c)
 {
@@ -634,7 +634,7 @@ inline QString groupKeyFor(GroupBy g, const Connection &c)
     case GroupBy::Process:
         if (c.process.valid())
             return QStringLiteral("%1\u0001%2").arg(c.process.pid).arg(c.process.comm);
-        return c.reason == AttributionReason::Forwarded ? kForwardedGroupKey : QString();
+        return c.reason == AttributionReason::Forwarded ? forwardedGroupKey() : QString();
     case GroupBy::Container:
         // Include runtime so the same id under docker vs podman never collapses.
         return c.container.valid()
