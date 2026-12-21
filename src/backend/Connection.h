@@ -139,6 +139,54 @@ struct Endpoint {
     friend bool operator==(const Endpoint &, const Endpoint &) = default;
 };
 
+// Hashable flow identity with exactly the same equivalence as
+// Connection::key() (proto, direction, local addr:port, remote addr:port),
+// but without formatting a string: key() costs two QHostAddress::toString()
+// + four QString::arg() allocations per call, which made it ~75% of
+// ConnectionAggregator::updateConnections. Use this for hash keys on hot
+// paths; keep key() for display / persisted keys.
+//
+// QHostAddress::operator== differs from toString() equality in two corners,
+// both fixed up here so the two identities stay interchangeable (pinned by
+// test_connection_aggregator::flowKeyMatchesStringKey):
+//   * it ignores the IPv6 scope id ("fe80::1%eth0" == "fe80::1") — so the
+//     scope id is compared explicitly;
+//   * QHostAddress::Any prints "0.0.0.0" but != QHostAddress("0.0.0.0") —
+//     so Any is normalised to AnyIPv4 when the key is built.
+struct FlowKey {
+    QHostAddress localAddress;
+    QHostAddress remoteAddress;
+    quint16      localPort  = 0;
+    quint16      remotePort = 0;
+    L4Proto      proto      = L4Proto::Unknown;
+    Direction    direction  = Direction::Unknown;
+
+    [[nodiscard]] static QHostAddress normalised(const QHostAddress &a)
+    {
+        return a.protocol() == QAbstractSocket::AnyIPProtocol
+            ? QHostAddress(QHostAddress::AnyIPv4) : a;
+    }
+
+    friend bool operator==(const FlowKey &a, const FlowKey &b)
+    {
+        return a.localPort == b.localPort && a.remotePort == b.remotePort
+            && a.proto == b.proto && a.direction == b.direction
+            && a.localAddress == b.localAddress
+            && a.remoteAddress == b.remoteAddress
+            && a.localAddress.scopeId() == b.localAddress.scopeId()
+            && a.remoteAddress.scopeId() == b.remoteAddress.scopeId();
+    }
+};
+
+// Scope ids are not hashed: equal keys still hash equal (QHostAddress's
+// qHash ignores the scope, like its operator==), scoped twins just collide.
+inline size_t qHash(const FlowKey &k, size_t seed = 0) noexcept
+{
+    return qHashMulti(seed, k.localAddress, k.remoteAddress, k.localPort,
+                      k.remotePort, static_cast<quint8>(k.proto),
+                      static_cast<quint8>(k.direction));
+}
+
 // A unidirectional flow descriptor. Local/remote disambiguation is the
 // responsibility of the backend (typically by matching against local interface
 // addresses or conntrack ORIGINAL/REPLY tuples).
@@ -201,6 +249,14 @@ struct Connection {
             .arg(static_cast<int>(direction))
             .arg(local.address.toString()).arg(local.port)
             .arg(remote.address.toString()).arg(remote.port);
+    }
+
+    // Allocation-light equivalent of key() for hash lookups (see FlowKey).
+    [[nodiscard]] FlowKey flowKey() const
+    {
+        return FlowKey{FlowKey::normalised(local.address),
+                       FlowKey::normalised(remote.address),
+                       local.port, remote.port, proto, direction};
     }
 };
 

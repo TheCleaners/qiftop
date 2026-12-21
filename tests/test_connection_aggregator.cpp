@@ -164,6 +164,81 @@ private slots:
                  QStringLiteral("1.1.1.1:443"));
         QCOMPARE(agg.peerAddressText(0), QStringLiteral("1.1.1.1"));
     }
+
+    // The aggregator keys rows by Connection::flowKey() (no string
+    // formatting) instead of key(). The two MUST define the same identity,
+    // including the corners where QHostAddress::operator== disagrees with
+    // toString(): IPv6 scope ids and the special QHostAddress::Any.
+    void flowKeyMatchesStringKey()
+    {
+        const QList<QHostAddress> addrs = {
+            QHostAddress(), QHostAddress(QStringLiteral("1.2.3.4")),
+            QHostAddress(QStringLiteral("::ffff:1.2.3.4")),
+            QHostAddress(QStringLiteral("fe80::1")),
+            QHostAddress(QStringLiteral("fe80::1%eth0")),
+            QHostAddress(QStringLiteral("fe80::1%2")),
+            QHostAddress(QStringLiteral("::")), QHostAddress(QStringLiteral("0.0.0.0")),
+            QHostAddress(QHostAddress::Any), QHostAddress(QHostAddress::AnyIPv4),
+            QHostAddress(QHostAddress::AnyIPv6), QHostAddress(QStringLiteral("garbage")),
+        };
+        QList<Connection> flows;
+        for (const QHostAddress &l : addrs) {
+            for (const QHostAddress &r : {addrs[1], addrs[4], addrs[8]}) {
+                for (quint16 lp : {quint16(0), quint16(53)}) {
+                    for (L4Proto p : {L4Proto::Tcp, L4Proto::Udp}) {
+                        for (Direction d : {Direction::Outbound, Direction::Inbound}) {
+                            Connection c;
+                            c.proto = p; c.direction = d;
+                            c.local  = {l, lp};
+                            c.remote = {r, 443};
+                            flows.append(c);
+                            Connection swapped = c;      // ports/addrs crossed
+                            swapped.local  = {r, lp};
+                            swapped.remote = {l, 443};
+                            flows.append(swapped);
+                        }
+                    }
+                }
+            }
+        }
+        int equalPairs = 0;
+        for (const Connection &a : std::as_const(flows)) {
+            for (const Connection &b : std::as_const(flows)) {
+                const bool sameString = a.key() == b.key();
+                const bool sameFlow   = a.flowKey() == b.flowKey();
+                if (sameString != sameFlow)
+                    QFAIL(qPrintable(QStringLiteral("identity mismatch: %1 vs %2 (string=%3 flowKey=%4)")
+                                         .arg(a.key(), b.key()).arg(sameString).arg(sameFlow)));
+                if (sameFlow) {
+                    QCOMPARE(qHash(a.flowKey()), qHash(b.flowKey()));
+                    ++equalPairs;
+                }
+            }
+        }
+        QVERIFY(equalPairs > flows.size()); // non-trivial equalities were exercised
+    }
+
+    // End-to-end consequence of the scope-id rule: two link-local flows that
+    // differ only by interface scope stay two rows (as they did with key()).
+    void scopedLinkLocalFlowsStayDistinct()
+    {
+        ConnectionAggregator agg;
+        agg.setUdpAggregateByPeer(false);
+        agg.updateConnections({
+            makeFlow(L4Proto::Tcp, "fe80::1%eth0", 5000, "fe80::2%eth0", 22, 1, 1),
+            makeFlow(L4Proto::Tcp, "fe80::1%wlan0", 5000, "fe80::2%wlan0", 22, 1, 1),
+        });
+        QCOMPARE(agg.rowCount(), 2);
+        agg.updateConnections({
+            makeFlow(L4Proto::Tcp, "fe80::1%eth0", 5000, "fe80::2%eth0", 22, 101, 1),
+            makeFlow(L4Proto::Tcp, "fe80::1%wlan0", 5000, "fe80::2%wlan0", 22, 1, 1),
+        });
+        QCOMPARE(agg.rowCount(), 2);
+        int moving = 0;
+        for (int i = 0; i < agg.rowCount(); ++i)
+            moving += agg.rowAt(i).rxRaw > 0.0 ? 1 : 0;
+        QCOMPARE(moving, 1); // rates were not cross-wired between the twins
+    }
 };
 
 QTEST_MAIN(TestConnectionAggregator)

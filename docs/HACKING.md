@@ -839,6 +839,12 @@ is cheap, so the agent's poll cadence — not the pipeline — is the budget.
 | `toDtos` (Connection → ConnectionDto) | ~1 ms | ~31 ms |
 | `fromDtos` (ConnectionDto → Connection) | ~1 ms | ~33 ms |
 
+> **Update (FlowKey):** the aggregator figures above predate hashing rows by
+> `Connection::flowKey()` instead of the formatted `key()` string (which was
+> ~75% of the update, per callgrind). An interleaved old/new A/B run of the
+> same binaries cut the 4096-flow update ~10× (and the 4096 full tick ~4–5×);
+> re-baseline on a quiet host before quoting absolute numbers.
+
 Takeaways: the **aggregator dominates** and is the thing to watch when
 raising flow caps; filtering and top-K are nearly free; even at 100k flows
 the pure pipeline fits well within a 1 s tick. Re-measure on your own host
