@@ -18,6 +18,7 @@
 #include <QDBusConnection>
 #include <QDBusError>
 
+#include "AgentMonitors.h"
 #include "Application.h"
 #include "Config.h"
 #include "backend/ProcessResolverFactory.h"
@@ -81,8 +82,11 @@ int main(int argc, char *argv[])
     }
 
 #ifdef BACKEND_LINUX
-    NetlinkMonitor   netMonitor;
-    ConntrackMonitor connMonitor;
+    NetlinkMonitor netMonitor;
+    // Null resolver: the agent attributes once, in ConnectionsService, with
+    // the config-driven chain below — see AgentMonitors.h.
+    const auto connMonitorOwner = qiftop::agent::createAgentConnectionMonitor();
+    ConntrackMonitor &connMonitor = *connMonitorOwner;
 #else
 #   error "qiftop-agent currently requires a Linux backend"
 #endif
