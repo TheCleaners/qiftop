@@ -61,13 +61,24 @@ public:
         // Remember comm/uid per pid so enrichPid can answer without a /proc
         // read (we captured them at birth). Bounded alongside the cache.
         if (rec.valid()) {
-            ProcessInfo pi;
-            pi.pid  = rec.pid;
-            pi.comm = rec.comm;
-            pi.uid  = rec.uid;
-            m_enrichByPid.insert(rec.pid, pi);
+            EnrichEntry en;
+            en.info.pid  = rec.pid;
+            en.info.comm = rec.comm;
+            en.info.uid  = rec.uid;
+            en.startTime = rec.startTime;
+            m_enrichByPid.insert(rec.pid, en);
             if (m_enrichByPid.size() > m_cache.maxEntries())
                 m_enrichByPid.clear(); // clear-on-overflow, mirrors the cache
+        }
+        // Periodically reap TTL-expired births. find() only TTL-FILTERS (it
+        // can't mutate a const cache), so without this, unmatched births would
+        // pile up to the hard cap and the clear-on-overflow would then drop
+        // FRESH births too. Pruning every kPruneInterval inserts keeps the live
+        // set far below the cap on churny hosts, so the overflow path is a
+        // last-ditch safety net rather than a routine event.
+        if (++m_sincePrune >= kPruneInterval) {
+            m_sincePrune = 0;
+            m_cache.prune(now);
         }
     }
 
@@ -101,12 +112,20 @@ public:
             return 0;
 
         // PID-reuse guard (AGENTS.md §8a rule 2): the kernel may have recycled
-        // the pid since birth. Re-check the live starttime; on mismatch the
-        // cached attribution belongs to a DIFFERENT process — discard it and
-        // fall through to the next resolver.
+        // the pid since birth. Re-check the live starttime; only reject when a
+        // DIFFERENT live process now holds the pid (live != 0 && live != ours).
+        //
+        // A GONE pid (live == 0) must STILL be served: short-lived processes —
+        // the whole reason birth attribution exists — have usually exited by
+        // the time the conntrack flow is resolved, so /proc/<pid> is gone. The
+        // captured (pid, comm) is the historically-correct owner of that flow,
+        // and no live process is masquerading as that pid, so serving it is
+        // both correct and the entire point. (If the pid were reused, a new
+        // flow from the reusing process emits its own birth keyed by its tuple,
+        // overwriting this entry — it never silently steals this attribution.)
         if (m_startTimeProbe) {
             const quint64 live = m_startTimeProbe(rec->pid);
-            if (live == 0 || live != rec->startTime) {
+            if (live != 0 && live != rec->startTime) {
                 std::scoped_lock lock(m_mu);
                 m_cache.remove(birthKeyOf(flow));
                 return 0;
@@ -118,14 +137,37 @@ public:
     // We captured comm + uid at birth; surface them without a /proc read. exe /
     // cmdline / cwd stay lazy (a later resolver or GetProcessDetails fills
     // them) — birth's value is the PID itself, before the process exits.
+    //
+    // Same PID-reuse guard as resolvePid (AGENTS.md §8a rule 2): this resolver
+    // is FIRST in the composite, so a stale entry here would override every
+    // later resolver's correct answer. Serve the captured comm/uid while the
+    // pid is gone (the short-lived case birth exists for) or still the same
+    // process; drop it once a DIFFERENT live process holds the pid.
     [[nodiscard]] std::optional<ProcessInfo> enrichPid(qint32 pid) override
     {
         if (!m_loaded || pid <= 0)
             return std::nullopt;
-        std::scoped_lock lock(m_mu);
-        if (auto it = m_enrichByPid.constFind(pid); it != m_enrichByPid.constEnd())
-            return it.value();
-        return std::nullopt;
+        EnrichEntry en;
+        {
+            std::scoped_lock lock(m_mu);
+            const auto it = m_enrichByPid.constFind(pid);
+            if (it == m_enrichByPid.constEnd())
+                return std::nullopt;
+            en = it.value();
+        }
+        if (m_startTimeProbe) {
+            const quint64 live = m_startTimeProbe(pid);
+            if (live != 0 && live != en.startTime) {
+                std::scoped_lock lock(m_mu);
+                // Only evict the entry we judged (a newer birth may have
+                // replaced it meanwhile).
+                if (auto it = m_enrichByPid.find(pid);
+                    it != m_enrichByPid.end() && it->startTime == en.startTime)
+                    m_enrichByPid.erase(it);
+                return std::nullopt;
+            }
+        }
+        return en.info;
     }
 
     // Birth carries no container scope; the chain's CgroupClassifier handles
@@ -147,12 +189,19 @@ public:
     }
 
 private:
+    static constexpr int kPruneInterval = 4096; // inserts between TTL reaps
+
     mutable std::mutex                 m_mu;
     BirthCache                         m_cache;
-    QHash<qint32, ProcessInfo>         m_enrichByPid; // pid → comm/uid from birth
+    struct EnrichEntry {
+        ProcessInfo info;          // comm/uid captured at birth
+        quint64     startTime = 0; // the process's starttime at birth (reuse guard)
+    };
+    QHash<qint32, EnrichEntry>         m_enrichByPid; // pid → comm/uid from birth
     std::function<quint64(qint32)>     m_startTimeProbe;
     std::function<qint64()>            m_clockMs;
     bool                               m_loaded = false;
+    int                                m_sincePrune = 0;
 };
 
 } // namespace qiftop::backend
