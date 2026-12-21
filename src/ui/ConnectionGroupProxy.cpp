@@ -628,7 +628,12 @@ QString ConnectionGroupProxy::groupKeyFor(int srcRow) const
         if (c.process.pid > 0)
             return QStringLiteral("%1/%2")
                 .arg(c.process.pid).arg(c.process.comm);
-        return QStringLiteral("(unattributed)");
+        // Routed/NAT traffic has no local process BY DESIGN: keep it out of
+        // "(unattributed)", which is then left with flows that could have had
+        // an owner. Same split as the TUI (TuiFormat.h groupKeyFor).
+        return c.reason == AttributionReason::Forwarded
+                   ? QStringLiteral("(forwarded)")
+                   : QStringLiteral("(unattributed)");
     }
     return {};
 }
@@ -657,7 +662,9 @@ QString ConnectionGroupProxy::groupLabelFor(int srcRow, const QString &key) cons
                                      : c.process.comm;
             return QStringLiteral("%1  [pid %2]").arg(name).arg(c.process.pid);
         }
-        return QStringLiteral("(unattributed)");
+        return c.reason == AttributionReason::Forwarded
+                   ? QStringLiteral("(forwarded)")
+                   : QStringLiteral("(unattributed)");
     }
     return key;
 }

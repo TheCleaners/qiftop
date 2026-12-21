@@ -183,6 +183,39 @@ private slots:
         QCOMPARE(seenChildren, 4);
     }
 
+    // ByProcess: routed/NAT flows (reason Forwarded) get their own
+    // "(forwarded)" group; every other pid-less flow stays "(unattributed)",
+    // so that bucket only holds flows that could have had a local owner.
+    void byProcessSplitsForwardedFromUnattributed()
+    {
+        Connection fwd1 = mk("eno1", "", "", 0, "");
+        fwd1.reason = AttributionReason::Forwarded;
+        Connection fwd2 = fwd1;
+        fwd2.rxBytes = 7;
+        Connection gone = mk("eno1", "", "", 0, "");
+        gone.reason = AttributionReason::Orphaned;
+        Connection miss = mk("eno1", "", "", 0, "");
+        miss.reason = AttributionReason::NoLocalSocket;
+        StubFlows src;
+        src.replace({fwd1, gone, mk("eno1", "", "", 42, "curl"), fwd2, miss});
+        ConnectionGroupProxy p;
+        p.setSourceModel(&src);
+        p.setViewMode(Settings::ConnectionViewMode::ByProcess);
+
+        QMap<QString, int> children;   // group label -> child count
+        for (int gi = 0; gi < p.rowCount(); ++gi)
+            children.insert(p.index(gi, 0).data(Qt::DisplayRole).toString(),
+                            p.rowCount(p.index(gi, 0)));
+        QCOMPARE(children.size(), 3);
+        // Header text is "<label>  [<child count>]".
+        QCOMPARE(children.value(QStringLiteral("(forwarded)  [2]")), 2);
+        QCOMPARE(children.value(QStringLiteral("(unattributed)  [2]")), 2);
+        bool sawCurl = false;
+        for (auto it = children.cbegin(); it != children.cend(); ++it)
+            sawCurl = sawCurl || (it.key().contains(QStringLiteral("curl")) && it.value() == 1);
+        QVERIFY(sawCurl);
+    }
+
     void byContainerKeysIncludeRuntime()
     {
         StubFlows src;
