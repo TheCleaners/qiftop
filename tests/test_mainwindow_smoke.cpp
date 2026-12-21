@@ -40,6 +40,7 @@
 #include <QStandardPaths>
 #include <QTemporaryDir>
 #include <QTest>
+#include <QTimer>
 #include <QListWidget>
 #include <QStackedWidget>
 #include <QTabWidget>
@@ -1806,6 +1807,83 @@ private slots:
         QTest::qWait(30);
         QCOMPARE(netMon.lastDesiredMs,  1750);
         QCOMPARE(connMon.lastDesiredMs, 1750);
+    }
+
+    // The sub-poll smoothing tween is invisible while hidden to tray, so its
+    // timer must stop on hide and come back on show (plain minimize keeps
+    // isVisible() true and is unaffected).
+    void hiddenWindowStopsSmoothingTick()
+    {
+        SettingsSandbox sandbox;
+        Settings settings;
+        settings.setRateSmoothingMs(500);
+        FakeNetworkMonitor    netMon;
+        FakeConnectionMonitor connMon;
+        FakeDnsResolver       dns;
+
+        MainWindow w(&settings, &netMon, &connMon, &dns);
+        w.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&w));
+        auto *tick = w.findChild<QTimer *>(QStringLiteral("smoothingTick"));
+        QVERIFY(tick);
+        QVERIFY(tick->isActive());
+
+        w.hide();
+        QTest::qWait(30);
+        QVERIFY(!tick->isActive());
+
+        // A settings change while hidden must not restart it either.
+        settings.setPollIntervalMs(400);
+        QTest::qWait(30);
+        QVERIFY(!tick->isActive());
+
+        w.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&w));
+        QVERIFY(tick->isActive());
+        QCOMPARE(tick->interval(), 100); // max(100, 400/4)
+
+        settings.setRateSmoothingMs(0);
+        QTest::qWait(30);
+        QVERIFY(!tick->isActive());
+    }
+
+    // A smoothing step only moves displayed rates, so ConnectionModel must
+    // report it with ConnectionModel::rateRoles() — NOT a role-less
+    // dataChanged, which ConnectionGroupProxy treats as "the group key may
+    // have changed" and answers by regrouping every row (4-10x a second).
+    // DisplayRole must stay in the list: QSortFilterProxyModel only
+    // re-filters when its filterRole is included, and filters can match rates.
+    void smoothingStepReportsRateRolesOnly()
+    {
+        QVERIFY(ConnectionModel::rateRoles().contains(Qt::DisplayRole));
+        QVERIFY(ConnectionModel::rateRoles().contains(ConnectionModel::SortRole));
+        QVERIFY(!ConnectionModel::rateRoles().contains(ConnectionModel::ConnectionRole));
+
+        ConnectionModel m;
+        m.setUdpAggregateByPeer(false);
+        m.setRateSmoothingMs(1000);
+        m.setPollIntervalMs(1000);
+        Connection c;
+        c.proto = L4Proto::Tcp;
+        c.direction = Direction::Outbound;
+        c.local  = {QHostAddress(QStringLiteral("10.0.0.1")), 5000};
+        c.remote = {QHostAddress(QStringLiteral("1.1.1.1")), 443};
+        m.updateConnections({c});
+        QTest::qWait(20);
+
+        QSignalSpy spy(&m, &QAbstractItemModel::dataChanged);
+        c.rxBytes = 10'000'000;               // big jump -> a long tween
+        m.updateConnections({c});
+        QVERIFY(!spy.isEmpty());
+        // Poll update: role-less (anything, incl. attribution, may change).
+        QVERIFY(spy.last().at(2).value<QList<int>>().isEmpty());
+
+        spy.clear();
+        QTest::qWait(60);                     // part-way through the tween
+        m.advanceSmoothing();
+        QVERIFY(!spy.isEmpty());
+        for (const auto &args : std::as_const(spy))
+            QCOMPARE(args.at(2).value<QList<int>>(), ConnectionModel::rateRoles());
     }
 };
 
