@@ -24,6 +24,10 @@ namespace qiftop::backend { class ProcessResolver; }
 // in-process for the self-elevated / no-agent fallback. Unprivileged runs
 // attribute only the user's own processes; that's honest and reflected in
 // the resolver's probed capabilities().
+//
+// qiftop-agent passes a NULL resolver (agent/AgentMonitors.h): the agent
+// attributes once, in ConnectionsService, so a monitor-side chain would be
+// pure duplicate work.
 class ConntrackMonitor : public ConnectionMonitor {
     Q_OBJECT
 
