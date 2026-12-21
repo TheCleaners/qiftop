@@ -621,15 +621,20 @@ inline GroupBy groupByFromName(const QString &name)
 }
 
 // Stable bucket key. Empty string is a valid key (the "unattributed" bucket).
+// By Process, routed/NAT traffic (reason Forwarded — no local process BY
+// DESIGN) gets its own "(forwarded)" bucket so "(unattributed)" only holds
+// flows that could have had an owner (closed sockets, kernel sockets, misses).
+inline const QString kForwardedGroupKey = QStringLiteral("\u0002forwarded");
+
 inline QString groupKeyFor(GroupBy g, const Connection &c)
 {
     switch (g) {
     case GroupBy::Interface:
         return c.iface;
     case GroupBy::Process:
-        return c.process.valid()
-                   ? QStringLiteral("%1\u0001%2").arg(c.process.pid).arg(c.process.comm)
-                   : QString();
+        if (c.process.valid())
+            return QStringLiteral("%1\u0001%2").arg(c.process.pid).arg(c.process.comm);
+        return c.reason == AttributionReason::Forwarded ? kForwardedGroupKey : QString();
     case GroupBy::Container:
         // Include runtime so the same id under docker vs podman never collapses.
         return c.container.valid()
@@ -649,7 +654,9 @@ inline QString groupLabelFor(GroupBy g, const Connection &c)
         return c.iface.isEmpty() ? QStringLiteral("(unattributed)") : c.iface;
     case GroupBy::Process:
         if (!c.process.valid())
-            return QStringLiteral("(unattributed)");
+            return c.reason == AttributionReason::Forwarded
+                       ? QStringLiteral("(forwarded)")
+                       : QStringLiteral("(unattributed)");
         return QStringLiteral("%1 [%2]")
             .arg(c.process.comm.isEmpty() ? QStringLiteral("?") : c.process.comm)
             .arg(c.process.pid);
@@ -697,7 +704,9 @@ inline QList<SettingRow> groupDetailRows(GroupBy mode, const Connection &rep,
             appendProcessDetailRows(rows, pd);   // exe/cmdline/cwd once fetched
         } else {
             rows << SettingRow{QStringLiteral("Process"),
-                               QStringLiteral("(unattributed)"), {}};
+                               rep.reason == AttributionReason::Forwarded
+                                   ? unattributedLabel(rep.reason)
+                                   : QStringLiteral("(unattributed)"), {}};
         }
         break;
     case GroupBy::Container:
