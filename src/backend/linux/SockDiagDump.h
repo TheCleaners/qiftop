@@ -85,9 +85,35 @@ inline constexpr quint64 kAmbiguousLocalInode = 0;
     return k;
 }
 
+// Device-scoped local key: the local key above plus the interface a socket
+// is bound to (SO_BINDTODEVICE, inet_diag_sockid.idiag_if), only for sockets that
+// ARE device-bound. It tells apart services that all bind the same wildcard
+// port, one per interface — e.g. a dnsmasq per libvirt network on
+// 0.0.0.0:67%virbrN — which the plain local key can only mark ambiguous.
+// ifindex is per network namespace: only meaningful against flows from the
+// SAME netns as the dump (the host), so NetnsScanner drops these keys.
+[[nodiscard]] inline QByteArray makeLocalDevKey(quint8 proto,
+                                                const QHostAddress &localAddr,
+                                                quint16            localPort,
+                                                quint32            ifIndex)
+{
+    QByteArray k = makeLocalKey(proto, localAddr, localPort);
+    k[0] = '\x02';                          // tag: device-scoped local key
+    const quint32 i = qToBigEndian(ifIndex);
+    k.append(reinterpret_cast<const char*>(&i), sizeof(i));
+    return k;
+}
+
+// True for both local-key namespaces (plain and device-scoped): entries that
+// are ambiguity-aware and inserted via insertLocalKey().
 [[nodiscard]] inline bool isLocalKey(const QByteArray &key)
 {
-    return !key.isEmpty() && key.at(0) == '\x01';
+    return !key.isEmpty() && (key.at(0) == '\x01' || key.at(0) == '\x02');
+}
+
+[[nodiscard]] inline bool isLocalDevKey(const QByteArray &key)
+{
+    return !key.isEmpty() && key.at(0) == '\x02';
 }
 
 [[nodiscard]] inline bool isAmbiguousLocalInode(quint64 inode)
@@ -212,6 +238,8 @@ inline DumpChunkResult parseDumpChunk(const char *buf, qsizetype n,
         // ambiguous (SO_REUSEPORT / wildcard+specific binds), so mark them and
         // let the resolver return pid=0 rather than a last-writer-wins pid.
         insertLocalKey(outMap, makeLocalKey(proto, local, lport), inode);
+        if (m->id.idiag_if != 0)
+            insertLocalKey(outMap, makeLocalDevKey(proto, local, lport, m->id.idiag_if), inode);
 
         // Dual-stack (AF_INET6) sockets serving IPv4 peers appear in this v6
         // dump with v4-mapped (::ffff:a.b.c.d) or v6-wildcard (::) addresses,
@@ -235,10 +263,52 @@ inline DumpChunkResult parseDumpChunk(const char *buf, qsizetype n,
                         outMap.insert(k4, inode);
                 }
                 insertLocalKey(outMap, makeLocalKey(proto, l4, lport), inode);
+                if (m->id.idiag_if != 0)
+                    insertLocalKey(outMap,
+                                   makeLocalDevKey(proto, l4, lport, m->id.idiag_if), inode);
             }
         }
     }
     return DumpChunkResult::NeedMore;
+}
+
+// Resolve the socket inode for a UDP flow by its LOCAL end, for when the full
+// 4-tuple missed (unconnected sockets carry no remote). Returns 0 for "no
+// confident answer" — not found, or ambiguous (kAmbiguousLocalInode is 0).
+//
+// Order, mirroring the kernel's socket choice for an incoming datagram:
+//   1. ifIndex != 0: a socket bound to the flow's interface — exact local
+//      addr, then wildcard. A device-bound socket wins over unbound ones.
+//   2. exact local addr+port — unless a DIFFERENT (or ambiguous) wildcard
+//      socket also exists on the port, which makes the owner a guess;
+//   3. wildcard (0.0.0.0 / ::) on the port.
+// Pass ifIndex = 0 to skip step 1 (no interface, or a foreign-netns map).
+[[nodiscard]] inline quint64 lookupLocalInode(const QHash<QByteArray, quint64> &map,
+                                              quint8              proto,
+                                              const QHostAddress &localAddr,
+                                              quint16             localPort,
+                                              quint32             ifIndex)
+{
+    const bool v6 = localAddr.protocol() == QAbstractSocket::IPv6Protocol;
+    const QHostAddress anyAddr(v6 ? QHostAddress::AnyIPv6 : QHostAddress::AnyIPv4);
+
+    if (ifIndex != 0) {
+        for (const QHostAddress &a : {localAddr, anyAddr}) {
+            const auto it = map.constFind(makeLocalDevKey(proto, a, localPort, ifIndex));
+            if (it != map.constEnd())
+                return *it;                 // kAmbiguousLocalInode stays 0
+        }
+    }
+
+    const auto itLocal    = map.constFind(makeLocalKey(proto, localAddr, localPort));
+    const auto itWildcard = map.constFind(makeLocalKey(proto, anyAddr, localPort));
+    if (itLocal != map.constEnd()) {
+        if (itWildcard != map.constEnd()
+            && (isAmbiguousLocalInode(*itWildcard) || *itWildcard != *itLocal))
+            return kAmbiguousLocalInode;
+        return *itLocal;
+    }
+    return itWildcard != map.constEnd() ? *itWildcard : kAmbiguousLocalInode;
 }
 
 } // namespace qiftop::backend::sockdiag
