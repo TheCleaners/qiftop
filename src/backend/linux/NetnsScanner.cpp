@@ -371,9 +371,8 @@ private:
                                                  linkBuf.size());
                     if (n < 0) break;
                     if (static_cast<size_t>(n) < linkBuf.size()) {
-                        const QString target =
-                            QString::fromUtf8(linkBuf.data(), int(n));
-                        if (auto inode = sockdiag::parseSocketLink(target)) {
+                        if (auto inode = sockdiag::parseSocketLinkBytes(
+                                linkBuf.data(), qsizetype(n))) {
                             out.insert(*inode,
                                        { qint32(pid), entry.startTime });
                         }

@@ -47,6 +47,7 @@
 #include "backend/Connection.h"
 #include "backend/ProcessResolver.h"
 #include "backend/ProcessResolverFactory.h"
+#include "backend/linux/ProcDetails.h"
 
 namespace {
 
@@ -207,12 +208,16 @@ int main(int argc, char **argv)
         return kExitTimeout;
     }
 
+    // The resolver chain only fills the cheap bulk fields (pid/comm/uid);
+    // cmdline/exe are on-demand (GetProcessDetails), so read them the same
+    // way here to keep the probe's diagnostic output complete.
+    const auto details = qiftop::backend::linux_::readProcessDetails(proc->pid);
     result.insert(QStringLiteral("process"), QJsonObject{
         {QStringLiteral("pid"),     qint64(proc->pid)},
         {QStringLiteral("comm"),    proc->comm},
         {QStringLiteral("uid"),     qint64(proc->uid)},
-        {QStringLiteral("cmdline"), proc->cmdline},
-        {QStringLiteral("exe"),     proc->exe},
+        {QStringLiteral("cmdline"), details.cmdline},
+        {QStringLiteral("exe"),     details.exe},
     });
     if (ctr) {
         result.insert(QStringLiteral("container"), QJsonObject{

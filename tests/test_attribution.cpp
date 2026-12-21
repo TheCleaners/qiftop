@@ -13,6 +13,7 @@
 #include "backend/Attribution.h"
 #include "backend/Connection.h"
 #include "backend/ProcessResolver.h"
+#include "backend/linux/ProcSnapshot.h"
 
 using qiftop::backend::ContainerInfo;
 using qiftop::backend::ProcessInfo;
@@ -139,6 +140,28 @@ private slots:
         qiftop::backend::attributeFlows(flows, &r);
         QCOMPARE(flows[0].process.pid, qint32(0));
         QVERIFY(flows[0].container.runtime.isEmpty());
+    }
+
+    void passRunsInsideStartTimeMemoScope()
+    {
+        // attributeFlows must open a procsnap::StartTimeMemoScope for the
+        // whole pass so every resolver's PID-reuse guard shares ONE
+        // /proc/<pid>/stat read per pid — and close it afterwards, so the
+        // next pass re-reads (reuse across passes stays detected).
+        namespace ps = qiftop::backend::linuximpl::procsnap;
+        QVERIFY(ps::detail::tlsStartTimeMemo == nullptr);
+        FakeResolver r;
+        ProcessInfo p; p.pid = 4321; p.comm = QStringLiteral("x");
+        r.setProcessForLocalPort(8080, p);
+        bool sawScope = false;
+        r.enrichGenerator = [&](qint32, int) -> std::optional<ProcessInfo> {
+            sawScope = ps::detail::tlsStartTimeMemo != nullptr;
+            return p;
+        };
+        QList<Connection> flows = { makeFlow(8080) };
+        qiftop::backend::attributeFlows(flows, &r);
+        QVERIFY(sawScope);
+        QVERIFY(ps::detail::tlsStartTimeMemo == nullptr);
     }
 
     void processOnlyAttribution()

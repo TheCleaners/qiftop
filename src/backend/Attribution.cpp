@@ -31,6 +31,11 @@ void attributeFlows(QList<Connection> &flows,
 {
     if (!resolver) return;
 
+    // One real /proc/<pid>/stat read per pid for this whole pass: the
+    // resolvers' PID-reuse guards (sock_diag, netns, cgroup, eBPF birth)
+    // and the memo key below all share it. See ProcSnapshot.h.
+    const linuximpl::procsnap::StartTimeMemoScope startTimeMemo;
+
     const auto startTimeOf = [&opts](qint32 pid) -> quint64 {
         if (opts.startTimeForPid) return opts.startTimeForPid(pid);
         return linuximpl::procsnap::pidStartTime(pid).value_or(0);

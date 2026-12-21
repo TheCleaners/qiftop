@@ -85,6 +85,24 @@ private slots:
         QVERIFY(!qiftop::backend::sockdiag::parseSocketLink(u"socket:[12 34]").has_value());
     }
 
+    // The allocation-free fd-walk parser must agree with the QString one on
+    // every case above (and on overflow).
+    void socketLinkBytesMatchesStringParser()
+    {
+        const char *cases[] = {
+            "socket:[123456]", "socket:[0]", "socket:[18446744073709551610]",
+            "socket:[18446744073709551616]", "pipe:[42]", "anon_inode:[eventfd]",
+            "/etc/passwd", "", "socket:[]", "socket:[abc]", "socket:[123",
+            "socket:123]", "socket:[-1]", "socket:[12 34]", "socket:[",
+        };
+        for (const char *c : cases) {
+            const QByteArray raw(c);
+            QCOMPARE(qiftop::backend::sockdiag::parseSocketLinkBytes(raw.constData(),
+                                                                     raw.size()),
+                     qiftop::backend::sockdiag::parseSocketLink(QString::fromLatin1(raw)));
+        }
+    }
+
     // /proc/<pid>/ns/<type> links — same shape but typed.
     void parsesValidNamespaceLink()
     {
