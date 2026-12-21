@@ -64,6 +64,9 @@ public:
     };
 
     explicit ConnectionAggregator(QObject *parent = nullptr);
+    // Out of line so the private hash types stay inside libqiftop: an
+    // implicit (inline) destructor would be emitted into every consumer.
+    ~ConnectionAggregator() override;
 
     // --- computation / DNS settings (forwarded from the model setters) ---
     void setDnsResolver(DnsResolver *resolver);
@@ -71,11 +74,7 @@ public:
     void setLocalAddresses(QSet<QHostAddress> addrs);
     void setStaleRetentionMs(int ms)    { m_staleRetentionMs    = ms < 0 ? 0 : ms; }
     void setStaleRetentionMsUdp(int ms) { m_staleRetentionMsUdp = ms < 0 ? 0 : ms; }
-    void setUdpAggregateByPeer(bool v)
-    {
-        if (v != m_udpAggregateByPeer) m_udpAgg.clear();
-        m_udpAggregateByPeer = v;
-    }
+    void setUdpAggregateByPeer(bool v);   // out of line: touches m_udpAgg
     void setResolveIfaceAddrsAsLocalhost(bool v);
     void setThroughputMaxMode(ThroughputMaxMode m);
     void setThroughputWindowMs(int ms);
@@ -134,9 +133,11 @@ private:
     [[nodiscard]] QString endpointCopyText(const Endpoint &ep) const;
     void requestResolution(const QHostAddress &addr);
 
-    QList<Row>                 m_rows;       // sorted by Connection::key
-    QHash<QString, qsizetype>  m_keyToIdx;
-    QHash<QString, Connection> m_prev;
+    // Keyed by Connection::flowKey() (same identity as key(), no string
+    // formatting — key() dominated the per-tick cost).
+    QList<Row>                 m_rows;       // insertion order, not sorted
+    QHash<FlowKey, qsizetype>  m_keyToIdx;
+    QHash<FlowKey, Connection> m_prev;
     QElapsedTimer              m_elapsed;
     qint64                     m_lastElapsedMs = 0;
 
@@ -148,10 +149,10 @@ private:
     struct UdpAggState {
         quint64 rxBase = 0, txBase = 0;
         quint64 rxPktBase = 0, txPktBase = 0;
-        QHash<QString, UdpAggMember> members;
+        QHash<FlowKey, UdpAggMember> members;
         qint64 lastSeenMs = 0;
     };
-    QHash<QString, UdpAggState> m_udpAgg;
+    QHash<FlowKey, UdpAggState> m_udpAgg;
 
     DnsResolver *m_resolver       = nullptr;
     bool         m_resolveEnabled = false;
