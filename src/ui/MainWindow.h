@@ -107,6 +107,7 @@ private:
     // (Re)assert or suspend the agent cadence heartbeat based on whether the
     // window is hidden to tray (PERF-L2). Safe to call repeatedly.
     void refreshAgentHeartbeat();
+    void refreshSmoothingTick();
     void runExport(class Exportable *src, ExportFormat fmt,
                    ExportSink sink, const QString &baseName);
 

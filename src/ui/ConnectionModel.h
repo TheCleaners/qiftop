@@ -134,7 +134,17 @@ public slots:
     // Apply a deep-pass attribution patch (no rate disturbance). See
     // ConnectionAggregator::applyAttributionPatch.
     void applyAttributionPatch(const QList<Connection> &patch) { m_agg.applyAttributionPatch(patch); }
-    void advanceSmoothing() { m_agg.advanceSmoothing(); }
+    // Sub-poll rate tween. Rows it moves are reported with rateRoles() only
+    // (never ConnectionRole), so ConnectionGroupProxy doesn't re-derive every
+    // row's group key 4-10x a second in grouped modes.
+    void advanceSmoothing();
+
+public:
+    // The roles a smoothing step can change. Includes Qt::DisplayRole on
+    // purpose: QSortFilterProxyModel only re-filters on a dataChanged whose
+    // roles include its filterRole (DisplayRole), and the filter language
+    // can match on rates (rate_in / rate_out / rate).
+    [[nodiscard]] static QList<int> rateRoles();
 
 private:
     using Row = qiftop::aggregate::ConnectionAggregator::Row;
@@ -146,4 +156,5 @@ private:
     bool m_tintRowByDirection          = false;
     bool m_gaugeEnabled                = false;
     bool m_showContainerChainInTooltip = true;
+    bool m_advancingSmoothing          = false; // inside advanceSmoothing()
 };

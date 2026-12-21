@@ -968,24 +968,7 @@ void MainWindow::applySettingsToUi()
     // hidden to tray — see refreshAgentHeartbeat() for the rationale.
     refreshAgentHeartbeat();
 
-    // Sub-poll display animation: when smoothing is on, repaint at a
-    // tighter cadence than the data poll so smoothed rate changes ease
-    // in/out visually between polls instead of stepping. Cadence is
-    // max(100ms, pollMs/4). Stopped when smoothing is off.
-    if (!m_smoothingTick) {
-        m_smoothingTick = new QTimer(this);
-        m_smoothingTick->setTimerType(Qt::CoarseTimer);
-        connect(m_smoothingTick, &QTimer::timeout, this, [this] {
-            if (m_connModel) m_connModel->advanceSmoothing();
-        });
-    }
-    if (m_settings->rateSmoothingMs() > 0) {
-        const int sub = std::max(100, m_settings->pollIntervalMs() / 4);
-        if (!m_smoothingTick->isActive() || m_smoothingTick->interval() != sub)
-            m_smoothingTick->start(sub);
-    } else {
-        m_smoothingTick->stop();
-    }
+    refreshSmoothingTick();
 
     // Push the persisted filter expression into the line edit (if it
     // doesn't already match) so external Settings changes show up live.
@@ -1524,6 +1507,33 @@ void MainWindow::refreshAgentHeartbeat()
     m_agentHeartbeat->start(4000);
 }
 
+// Sub-poll display animation: when smoothing is on, repaint at a tighter
+// cadence than the data poll so smoothed rate changes ease in/out visually
+// between polls instead of stepping. Cadence is max(100ms, pollMs/4).
+// Stopped when smoothing is off AND while the window is hidden to tray —
+// nobody can see the tween, so it would only burn CPU (4-10 wakeups/s, each
+// touching every moving row). On show the next tick snaps rates to their
+// targets (an expired tween lands on target), so nothing is lost. Gated on
+// isVisible() like refreshAgentHeartbeat(): plain minimize keeps it running.
+void MainWindow::refreshSmoothingTick()
+{
+    if (!m_smoothingTick) {
+        m_smoothingTick = new QTimer(this);
+        m_smoothingTick->setObjectName(QStringLiteral("smoothingTick")); // tests
+        m_smoothingTick->setTimerType(Qt::CoarseTimer);
+        connect(m_smoothingTick, &QTimer::timeout, this, [this] {
+            if (m_connModel) m_connModel->advanceSmoothing();
+        });
+    }
+    if (m_settings->rateSmoothingMs() > 0 && isVisible()) {
+        const int sub = std::max(100, m_settings->pollIntervalMs() / 4);
+        if (!m_smoothingTick->isActive() || m_smoothingTick->interval() != sub)
+            m_smoothingTick->start(sub);
+    } else {
+        m_smoothingTick->stop();
+    }
+}
+
 void MainWindow::hideEvent(QHideEvent *event)
 {
     // Fires when the window is hidden to tray (hide()) — not on plain
@@ -1532,6 +1542,7 @@ void MainWindow::hideEvent(QHideEvent *event)
     // and the agent winds down.
     QMainWindow::hideEvent(event);
     refreshAgentHeartbeat();
+    refreshSmoothingTick();
 }
 
 void MainWindow::showEvent(QShowEvent *event)
@@ -1540,6 +1551,7 @@ void MainWindow::showEvent(QShowEvent *event)
     // agent wakes the instant the window is summoned.
     QMainWindow::showEvent(event);
     refreshAgentHeartbeat();
+    refreshSmoothingTick();
 }
 
 bool MainWindow::eventFilter(QObject *watched, QEvent *event)
