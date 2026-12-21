@@ -59,13 +59,22 @@ struct {
 } births SEC(".maps");
 
 /* Dedup connected-UDP births: udp_sendmsg fires per send, but a flow is born
- * once. Emit only the first send per sock pointer; LRU bounds it automatically
- * so a flood of distinct socks can never grow it unbounded. */
+ * once per (socket, peer). Keyed by the socket COOKIE — unique for the boot,
+ * never reused — not the `struct sock *`, whose slab address the next socket
+ * often inherits (a per-query DNS socket would then never emit). The value is
+ * the peer the birth was emitted for, so a socket re-connect()ed to a new peer
+ * is a new birth. LRU bounds it; closed sockets simply age out. */
+struct udp_peer {
+    __u8  daddr[16];   /* raw skc_daddr (v4, first 4 bytes) or skc_v6_daddr */
+    __be16 dport;
+    __u16 pad;
+};
+
 struct {
     __uint(type, BPF_MAP_TYPE_LRU_HASH);
     __uint(max_entries, 8192);
     __type(key, __u64);
-    __type(value, __u8);
+    __type(value, struct udp_peer);
 } udp_seen SEC(".maps");
 
 static __always_inline __u16 bswap16(__u16 v)
@@ -84,10 +93,17 @@ static __always_inline void fill_meta(struct qiftop_birth_event *e,
     e->uid       = (__u32)bpf_get_current_uid_gid();
     e->proto     = proto;
     e->direction = dir;
-    bpf_get_current_comm(&e->comm, sizeof(e->comm));
 
-    struct task_struct *task = (struct task_struct *)bpf_get_current_task();
-    e->start_boottime_ns = BPF_CORE_READ(task, start_boottime);
+    /* Identity of the PROCESS, not the calling thread: /proc/<tgid>/stat
+     * field 22 and /proc/<tgid>/status Name are the thread-group leader's.
+     * A worker thread's own start time would fail the userspace PID-reuse
+     * guard for a live process, and its comm ("Socket Thread", "tokio-rt…")
+     * isn't the process name. */
+    struct task_struct *task   = (struct task_struct *)bpf_get_current_task();
+    struct task_struct *leader = BPF_CORE_READ(task, group_leader);
+    e->start_boottime_ns = BPF_CORE_READ(leader, start_boottime);
+    if (BPF_CORE_READ_STR_INTO(&e->comm, leader, comm) < 0)
+        bpf_get_current_comm(&e->comm, sizeof(e->comm));
 }
 
 /* Fill family + the 5-tuple from a `struct sock`. local = our bound end. */
@@ -162,22 +178,47 @@ int BPF_PROG(qiftop_udp_sendmsg, struct sock *sk)
     if (dport == 0)
         return 0;
 
-    __u64 key = (__u64)(unsigned long)sk;
-    if (bpf_map_lookup_elem(&udp_seen, &key))
-        return 0; /* already emitted this flow's birth */
-    __u8 one = 1;
-    bpf_map_update_elem(&udp_seen, &key, &one, BPF_ANY);
+    struct udp_peer peer = {};
+    peer.dport = dport;
+    if (BPF_CORE_READ(sk, __sk_common.skc_family) == AF_INET6) {
+        BPF_CORE_READ_INTO(&peer.daddr, sk,
+                           __sk_common.skc_v6_daddr.in6_u.u6_addr8);
+    } else {
+        __be32 da = BPF_CORE_READ(sk, __sk_common.skc_daddr);
+        __builtin_memcpy(peer.daddr, &da, sizeof(da));
+    }
+
+    __u64 cookie = bpf_get_socket_cookie(sk);
+    struct udp_peer *seen = bpf_map_lookup_elem(&udp_seen, &cookie);
+    if (seen && seen->dport == peer.dport) {
+        int same = 1;
+#pragma unroll
+        for (int i = 0; i < 16; i++)
+            if (seen->daddr[i] != peer.daddr[i])
+                same = 0;
+        if (same)
+            return 0; /* already emitted this (socket, peer) birth */
+    }
+    bpf_map_update_elem(&udp_seen, &cookie, &peer, BPF_ANY);
 
     return emit(sk, IPPROTO_UDP, QIFTOP_BIRTH_DIR_OUTBOUND);
 }
 
 /* --- inbound TCP: the freshly-accepted child sock --------------------- */
 
-/* struct sock *inet_csk_accept(struct sock *sk, int flags, int *err, bool kern) */
+/* The prototype CHANGED in 6.10: (sk, int flags, int *err, bool kern) became
+ * (sk, struct proto_accept_arg *arg). A fexit prog that declares the old
+ * 4 args reads its return from ctx[4], which the verifier rejects on 6.10+
+ * ("doesn't have 5-th argument") — and since load is whole-object, that would
+ * disable EVERY probe. bpf_get_func_ret() (5.17+) fetches the return value
+ * whatever the arg count, so one program loads on both prototypes. */
 SEC("fexit/inet_csk_accept")
-int BPF_PROG(qiftop_inet_csk_accept, struct sock *sk, int flags, void *err,
-             int kern, struct sock *ret)
+int qiftop_inet_csk_accept(__u64 *ctx)
 {
+    __u64 ret = 0;
+    if (bpf_get_func_ret(ctx, &ret) < 0)
+        return 0;
     /* ret is the freshly-accepted child sock; NULL on EAGAIN/interrupt. */
-    return emit(ret, IPPROTO_TCP, QIFTOP_BIRTH_DIR_INBOUND);
+    return emit((struct sock *)(unsigned long)ret, IPPROTO_TCP,
+                QIFTOP_BIRTH_DIR_INBOUND);
 }

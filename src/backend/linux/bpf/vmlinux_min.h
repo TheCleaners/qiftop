@@ -75,6 +75,11 @@ struct task_struct {
      * NOT start_time — capturing the wrong one makes the userspace PID-reuse
      * guard mismatch every time. CO-RE relocates by name, so the name matters. */
     __u64 start_boottime;
+    /* /proc/<TGID>/stat reports the thread-group LEADER's start_boottime and
+     * comm. connect()/accept() often run on a worker thread, whose own values
+     * differ — so the program reads both from group_leader. */
+    struct task_struct *group_leader;
+    char comm[16];
 };
 
 #pragma clang attribute pop

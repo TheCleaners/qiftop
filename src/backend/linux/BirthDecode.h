@@ -35,6 +35,22 @@ struct DecodedBirth {
 //               into the /proc field-22 clock-tick units the PID-reuse guard
 //               compares against (kernel: nsec_to_clock_t = ns * USER_HZ / 1e9).
 //   nowMonoMs — CLOCK_MONOTONIC ms at insertion (cache TTL aging base).
+namespace detail {
+// A 16-byte network-order IPv6 address; ::ffff:a.b.c.d becomes plain IPv4.
+// Only the exact v4-mapped prefix (80 zero bits + 0xffff) is converted —
+// ::, ::1 and every other IPv6 address are kept as IPv6.
+[[nodiscard]] inline QHostAddress birthAddrV6(const unsigned char *b16)
+{
+    static constexpr unsigned char kMapped[12] =
+        {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
+    if (std::memcmp(b16, kMapped, sizeof(kMapped)) == 0)
+        return QHostAddress(qFromBigEndian<quint32>(b16 + 12));
+    Q_IPV6ADDR a6;
+    std::memcpy(a6.c, b16, 16);
+    return QHostAddress(a6);
+}
+} // namespace detail
+
 [[nodiscard]] inline DecodedBirth
 decodeBirth(const qiftop_birth_event &e, long clkTck, qint64 nowMonoMs)
 {
@@ -45,11 +61,13 @@ decodeBirth(const qiftop_birth_event &e, long clkTck, qint64 nowMonoMs)
     d.key.remotePort = e.remote_port;
 
     if (e.family == AF_INET6) {
-        Q_IPV6ADDR a6;
-        std::memcpy(a6.c, e.local_addr, 16);
-        d.key.localAddress = QHostAddress(a6);
-        std::memcpy(a6.c, e.remote_addr, 16);
-        d.key.remoteAddress = QHostAddress(a6);
+        // Dual-stack AF_INET6 sockets carrying IPv4 traffic report v4-mapped
+        // addresses (::ffff:a.b.c.d), but conntrack reports those flows as
+        // plain IPv4 and BirthKey compares QHostAddress strictly — so
+        // normalise mapped addresses to IPv4 or the birth never matches
+        // (same reason SockDiagDump re-indexes v4-mapped sockets).
+        d.key.localAddress  = detail::birthAddrV6(e.local_addr);
+        d.key.remoteAddress = detail::birthAddrV6(e.remote_addr);
     } else {
         // local_addr[0..4) hold the __be32 in network order; QHostAddress(quint32)
         // wants host order, so read the bytes big-endian.
