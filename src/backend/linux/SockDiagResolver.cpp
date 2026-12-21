@@ -288,35 +288,24 @@ qint32 SockDiagResolver::resolvePid(const Connection &flow)
     m_d->maybeRefresh();
 
     // Try the full 4-tuple first (connected sockets / established TCP). UDP
-    // then gets a local-only fallback for unconnected sockets: exact local
-    // addr+port, then wildcard bind (0.0.0.0 / ::) on the same port. TCP
-    // listeners are deliberately excluded from the local fallback: listener
-    // collisions are common and live TCP flows should have a full tuple.
-    auto itSock = m_d->keyToInode.constFind(
-        makeKey(proto, flow.local.address, flow.local.port,
-                flow.remote.address, flow.remote.port));
-    if (itSock == m_d->keyToInode.constEnd() && proto == IPPROTO_UDP) {
-        const auto itLocal = m_d->keyToInode.constFind(
-            sockdiag::makeLocalKey(proto, flow.local.address, flow.local.port));
-        const bool v6 = flow.local.address.protocol() == QAbstractSocket::IPv6Protocol;
-        const QHostAddress anyAddr(v6 ? QHostAddress::AnyIPv6 : QHostAddress::AnyIPv4);
-        const auto itWildcard = m_d->keyToInode.constFind(
-            sockdiag::makeLocalKey(proto, anyAddr, flow.local.port));
-
-        if (itLocal != m_d->keyToInode.constEnd()) {
-            if (itWildcard != m_d->keyToInode.constEnd()
-                && (sockdiag::isAmbiguousLocalInode(*itWildcard)
-                    || *itWildcard != *itLocal)) {
-                return 0;
-            }
-            itSock = itLocal;
-        } else {
-            itSock = itWildcard;
-        }
+    // then gets a local-only fallback for unconnected sockets (see
+    // sockdiag::lookupLocalInode: device-bound socket on the flow's
+    // interface, exact local addr, wildcard). TCP listeners are deliberately
+    // excluded from the local fallback: listener collisions are common and
+    // live TCP flows should have a full tuple. The host dump and the flow's
+    // ifIndex share the host netns, so device-scoped keys apply here.
+    quint64 inode = sockdiag::kAmbiguousLocalInode;
+    if (const auto it = m_d->keyToInode.constFind(
+            makeKey(proto, flow.local.address, flow.local.port,
+                    flow.remote.address, flow.remote.port));
+        it != m_d->keyToInode.constEnd()) {
+        inode = *it;
+    } else if (proto == IPPROTO_UDP) {
+        inode = sockdiag::lookupLocalInode(m_d->keyToInode, proto, flow.local.address,
+                                           flow.local.port, flow.ifIndex);
     }
-    if (itSock == m_d->keyToInode.constEnd()) return 0;
-    if (sockdiag::isAmbiguousLocalInode(*itSock)) return 0;
-    auto itPid = m_d->inodeToPid.constFind(*itSock);
+    if (sockdiag::isAmbiguousLocalInode(inode)) return 0;
+    auto itPid = m_d->inodeToPid.constFind(inode);
     if (itPid == m_d->inodeToPid.constEnd()) return 0;
 
     // Defend against PID reuse: if the pid's starttime has changed

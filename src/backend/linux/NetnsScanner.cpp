@@ -309,6 +309,10 @@ private:
                     warnMapCapOnce();
                     continue;
                 }
+                // Device-scoped keys carry a per-netns ifindex that would
+                // alias host interfaces once merged — never merge them.
+                if (sockdiag::isLocalDevKey(it.key()))
+                    continue;
                 if (sockdiag::isLocalKey(it.key())) {
                     if (sockdiag::isAmbiguousLocalInode(it.value())
                         || nsInodeToPid.contains(it.value())) {
@@ -530,29 +534,18 @@ qint32 NetnsScanner::resolvePid(const Connection &flow)
     quint64 startTime = 0;
     {
         std::scoped_lock lk(m_mu);
-        auto itSock = m_keyToInode.constFind(key);
-        if (itSock == m_keyToInode.constEnd() && proto == IPPROTO_UDP) {
-            const auto itLocal = m_keyToInode.constFind(
-                sockdiag::makeLocalKey(proto, flow.local.address, flow.local.port));
-            const bool v6 = flow.local.address.protocol() == QAbstractSocket::IPv6Protocol;
-            const QHostAddress anyAddr(v6 ? QHostAddress::AnyIPv6 : QHostAddress::AnyIPv4);
-            const auto itWildcard = m_keyToInode.constFind(
-                sockdiag::makeLocalKey(proto, anyAddr, flow.local.port));
-
-            if (itLocal != m_keyToInode.constEnd()) {
-                if (itWildcard != m_keyToInode.constEnd()
-                    && (sockdiag::isAmbiguousLocalInode(*itWildcard)
-                        || *itWildcard != *itLocal)) {
-                    return 0;
-                }
-                itSock = itLocal;
-            } else {
-                itSock = itWildcard;
-            }
+        quint64 inode = sockdiag::kAmbiguousLocalInode;
+        if (const auto it = m_keyToInode.constFind(key); it != m_keyToInode.constEnd()) {
+            inode = *it;
+        } else if (proto == IPPROTO_UDP) {
+            // ifIndex 0: the flow's ifindex is a HOST-netns index and means
+            // nothing against these per-netns sockets (device keys dropped
+            // at merge time, see refresh).
+            inode = sockdiag::lookupLocalInode(m_keyToInode, proto, flow.local.address,
+                                               flow.local.port, /*ifIndex=*/0);
         }
-        if (itSock == m_keyToInode.constEnd()) return 0;
-        if (sockdiag::isAmbiguousLocalInode(*itSock)) return 0;
-        auto itPid = m_inodeToPid.constFind(*itSock);
+        if (sockdiag::isAmbiguousLocalInode(inode)) return 0;
+        auto itPid = m_inodeToPid.constFind(inode);
         if (itPid == m_inodeToPid.constEnd()) return 0;
         pid       = itPid->pid;
         startTime = itPid->startTime;

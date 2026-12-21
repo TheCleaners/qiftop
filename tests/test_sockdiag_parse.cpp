@@ -361,6 +361,93 @@ private slots:
         QVERIFY(out.isEmpty());
     }
 
+    // Several services binding the same wildcard port, each to its own
+    // interface (one dnsmasq per libvirt network on 0.0.0.0:67%virbrN), plus
+    // one unbound socket: the plain local key must stay ambiguous, while
+    // each device-bound socket gets its own device-scoped key.
+    void dumpChunkIndexesDeviceBoundSocketsPerInterface()
+    {
+        using namespace qiftop::backend::sockdiag;
+        QByteArray buf;
+        const auto add = [&](quint32 inode, quint32 ifIndex) {
+            inet_diag_msg m{};
+            m.idiag_family   = AF_INET;
+            m.idiag_inode    = inode;
+            m.id.idiag_if    = ifIndex;
+            m.id.idiag_sport = qToBigEndian(quint16(67));
+            appendNlMsg(buf, SOCK_DIAG_BY_FAMILY, &m, sizeof(m));
+        };
+        add(1010, 10);   // %virbr0
+        add(1111, 11);   // %virbr9
+        add(2000, 0);    // unbound 0.0.0.0:67
+        QHash<QByteArray, quint64> out;
+        QCOMPARE(parseDumpChunk(buf.constData(), buf.size(), IPPROTO_UDP, out),
+                 DumpChunkResult::NeedMore);
+
+        const QHostAddress any(QHostAddress::AnyIPv4);
+        QCOMPARE(out.value(makeLocalKey(IPPROTO_UDP, any, 67), 99), kAmbiguousLocalInode);
+        QCOMPARE(out.value(makeLocalDevKey(IPPROTO_UDP, any, 67, 10)), quint64(1010));
+        QCOMPARE(out.value(makeLocalDevKey(IPPROTO_UDP, any, 67, 11)), quint64(1111));
+        QVERIFY(!out.contains(makeLocalDevKey(IPPROTO_UDP, any, 67, 0)));
+        QVERIFY(isLocalKey(makeLocalDevKey(IPPROTO_UDP, any, 67, 10)));
+        QVERIFY(isLocalDevKey(makeLocalDevKey(IPPROTO_UDP, any, 67, 10)));
+        QVERIFY(!isLocalDevKey(makeLocalKey(IPPROTO_UDP, any, 67)));
+        // Distinct namespaces: a device key never equals a plain/4-tuple key.
+        QVERIFY(makeLocalDevKey(IPPROTO_UDP, any, 67, 0) != makeLocalKey(IPPROTO_UDP, any, 67));
+    }
+
+    void lookupLocalInode_data()
+    {
+        QTest::addColumn<QString>("flowLocal");
+        QTest::addColumn<quint32>("flowIfIndex");
+        QTest::addColumn<quint64>("expected");
+        // Map (see lookupLocalInode()): dnsmasq-like 0.0.0.0:67 bound to if 10
+        // and 11 + one unbound -> plain wildcard key ambiguous. Port 5353:
+        // exact 10.0.0.5 (inode 7) vs a DIFFERENT wildcard (8). Port 123:
+        // only a wildcard (9). Port 500: device-bound key itself ambiguous.
+        QTest::newRow("device-bound socket on the flow's interface")
+            << "192.168.122.1" << 10u << quint64(1010);
+        QTest::newRow("other interface's socket")
+            << "192.168.150.1" << 11u << quint64(1111);
+        QTest::newRow("interface with no bound socket -> plain rules (ambiguous)")
+            << "10.0.0.219" << 4u << quint64(0);
+        QTest::newRow("no ifIndex -> plain rules (ambiguous)")
+            << "192.168.122.1" << 0u << quint64(0);
+        QTest::newRow("exact local vs different wildcard stays a guess")
+            << "10.0.0.5:5353" << 0u << quint64(0);
+        QTest::newRow("wildcard only")
+            << "10.0.0.5:123" << 0u << quint64(9);
+        QTest::newRow("ambiguous device key is not overridden")
+            << "10.0.0.5:500" << 3u << quint64(0);
+    }
+
+    void lookupLocalInode()
+    {
+        using namespace qiftop::backend::sockdiag;
+        QFETCH(QString, flowLocal);
+        QFETCH(quint32, flowIfIndex);
+        QFETCH(quint64, expected);
+
+        const QHostAddress any(QHostAddress::AnyIPv4);
+        QHash<QByteArray, quint64> map;
+        insertLocalKey(map, makeLocalKey(IPPROTO_UDP, any, 67), 1010);
+        insertLocalKey(map, makeLocalKey(IPPROTO_UDP, any, 67), 1111);
+        insertLocalKey(map, makeLocalKey(IPPROTO_UDP, any, 67), 2000);
+        insertLocalKey(map, makeLocalDevKey(IPPROTO_UDP, any, 67, 10), 1010);
+        insertLocalKey(map, makeLocalDevKey(IPPROTO_UDP, any, 67, 11), 1111);
+        insertLocalKey(map, makeLocalKey(IPPROTO_UDP, QHostAddress(QStringLiteral("10.0.0.5")), 5353), 7);
+        insertLocalKey(map, makeLocalKey(IPPROTO_UDP, any, 5353), 8);
+        insertLocalKey(map, makeLocalKey(IPPROTO_UDP, any, 123), 9);
+        insertLocalKey(map, makeLocalDevKey(IPPROTO_UDP, any, 500, 3), 41);
+        insertLocalKey(map, makeLocalDevKey(IPPROTO_UDP, any, 500, 3), 42);
+        insertLocalKey(map, makeLocalKey(IPPROTO_UDP, any, 500), 43);
+
+        const QStringList parts = flowLocal.split(QLatin1Char(':'));
+        const quint16 port = parts.size() > 1 ? parts[1].toUShort() : 67;
+        QCOMPARE(qiftop::backend::sockdiag::lookupLocalInode(map, IPPROTO_UDP, QHostAddress(parts[0]), port, flowIfIndex),
+                 expected);
+    }
+
     // M9: once the map holds kMaxSocketEntries, further sockets are
     // dropped (hard cap, bounded memory under a socket flood).
     void dumpChunkHonoursEntryCap()

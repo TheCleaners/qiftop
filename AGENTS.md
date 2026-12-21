@@ -271,7 +271,15 @@ Per-field notes:
   wildcard (`0.0.0.0`/`::`) local 2-tuple. The local fallback is what
   attributes unconnected UDP sockets and TCP listeners, whose
   `idiag_dst` is `0.0.0.0:0` and so can never match a live flow's real
-  remote by the 4-tuple alone. `comm` is the kernel-truncated 15-byte
+  remote by the 4-tuple alone. A local key held by several distinct
+  sockets is ambiguous and never attributes. Device-bound sockets
+  (`SO_BINDTODEVICE`, `inet_diag_sockid.idiag_if`) are ALSO indexed under a
+  device-scoped local key, tried FIRST against the flow's `ifIndex` — this
+  is what separates one-service-per-interface binds of the same wildcard
+  port (a dnsmasq per libvirt network on `0.0.0.0:67%virbrN`), which the
+  plain wildcard key can only call ambiguous. ifindex is per-netns, so
+  `NetnsScanner` drops device keys and looks up without them. The shared
+  lookup is `sockdiag::lookupLocalInode` (`SockDiagDump.h`). `comm` is the kernel-truncated 15-byte
   basename. Expensive fields
   (`exe`, `cmdline`, `cwd`) are deliberately NOT shipped on the wire —
   fetched on demand via `GetProcessDetails(pid)` per the "default-cheap
@@ -894,7 +902,7 @@ are an integration-tier follow-up, not part of the pure `bench/` set.
 | `test_filter`              | Filter mini-language parser + evaluator (every field/op). v0.4: `pid`, `uid`, `comm`, `runtime`, `container` (multi-haystack across runtime/id/name), `chain_has` (matches any ancestor in `containerChain`). `pid=0` selects unattributed flows by design. v0.5: `reason` (resolved/forwarded/orphaned/nosocket). |
 | `test_process_resolver_null` | `qiftop::backend::NullResolver` — pid=0, empty optionals, empty capability list. Smoke test for the universal fallback. |
 | `test_resolver_factory`    | `qiftop::backend::createDefaultProcessResolver` — env-gated composite construction; `InterfacesService::capabilities()` aggregation: `process-attribution-wire` / `container-attribution-wire` / `container-chain-wire` mirror tokens emitted iff the underlying resolver advertises the producer-side token; `container-chain-wire` requires BOTH `container-attribution` AND `container-chain`. |
-| `test_sockdiag_parse`      | `qiftop::backend::sockDiagParse` — netlink dump message parsing edge cases (IPv4/IPv6, multi-message dumps, truncated tail); plus the local 2-tuple key ambiguity guard (a local key with two distinct inodes must not yield a confident PID); `parseSocketLinkBytes` (the allocation-free fd-walk parser) agrees with `parseSocketLink` on every case. Pure parser, no socket. |
+| `test_sockdiag_parse`      | `qiftop::backend::sockDiagParse` — netlink dump message parsing edge cases (IPv4/IPv6, multi-message dumps, truncated tail); plus the local 2-tuple key ambiguity guard (a local key with two distinct inodes must not yield a confident PID); `parseSocketLinkBytes` (the allocation-free fd-walk parser) agrees with `parseSocketLink` on every case; device-bound sockets get per-interface device-scoped local keys while the plain wildcard key stays ambiguous (`dumpChunkIndexesDeviceBoundSocketsPerInterface`), and `lookupLocalInode` (data-driven) prefers the socket bound to the flow's interface, falls back to the plain rules otherwise, and never overrides an ambiguous key. Pure parser, no socket. |
 | `test_conntrack_orient`    | `qiftop::backend::linux::orientConntrackFlow` — pure per-flow local/remote orientation + tx/rx-from-ORIG/REPL mapping: outbound (src local), inbound (dst local), forwarded (neither local → ORIG tuple kept), both-local edge. No live conntrack handle. |
 | `test_flow_topk`           | `qiftop::backend::linux::admitFlowTopK` (FlowTopK.h) — the bounded top-K-by-bytes min-heap that caps the in-process `ConntrackMonitor` snapshot at the loudest 4096 (mirrors the agent cap): below-cap keeps all, at-cap keeps the loudest regardless of arrival order, ranks by rx+tx total, strictly-greater admission (ties keep the incumbent), `cap<=0` is unbounded, and the min-heap front invariant holds after every op. Pure — no live conntrack handle. |
 | `test_services`            | `ConnectionsService` / `InterfacesService` driven in-process via the fake monitors (no real D-Bus bus): snapshot cap (4099→4096 top-by-bytes), dropped-flow skip, process/container/chain attribution, server-side direction; interface-stat caching. v0.4 §5 deep pass: a `FakeDeepWorker` proves weak (NoLocalSocket) flows are enqueued, `AttributionChanged` patches `m_last` on refine (with the real post-direction key), stale/unknown-key and no-new-info updates are dropped, and a runtime `off` hint suppresses enqueue; plus the `attribution-async-refinement` token gate. |
