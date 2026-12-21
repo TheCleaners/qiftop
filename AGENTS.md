@@ -908,8 +908,8 @@ are an integration-tier follow-up, not part of the pure `bench/` set.
 | `test_services`            | `ConnectionsService` / `InterfacesService` driven in-process via the fake monitors (no real D-Bus bus): snapshot cap (4099→4096 top-by-bytes), dropped-flow skip, process/container/chain attribution, server-side direction; interface-stat caching. v0.4 §5 deep pass: a `FakeDeepWorker` proves weak (NoLocalSocket) flows are enqueued, `AttributionChanged` patches `m_last` on refine (with the real post-direction key), stale/unknown-key and no-new-info updates are dropped, and a runtime `off` hint suppresses enqueue; plus the `attribution-async-refinement` token gate. |
 | `test_deep_queue`          | `DeepAttributionQueue` discipline: dedup by key (latest generation wins, attempts carried forward), priority-by-bytes dequeue (top talkers first), hard-cap drops the quietest, `clear`, and zero-capacity keeps/admits nothing. Pure. |
 | `test_birth_cache`         | `BirthCache` (eBPF birth+conntrack hybrid): insert/find by the direction-AGNOSTIC 5-tuple `BirthKey` (matches a conntrack flow whose direction/ifIndex differ from the birth); proto-sensitive miss; TTL expiry; `prune` reaps expired; clear-on-overflow at the cap; re-inserting the same key updates in place without overflow; `remove`. Pure data structure — no kernel, births injected. |
-| `test_bpf_birth_resolver`  | `BpfBirthResolver`: inert until `setLoaded(true)` (empty caps, resolvePid=0 → clean conntrack-only chain on unsupported kernels); resolves a cached birth + enriches comm/uid from birth (no `/proc`); rejects a recycled PID via the injected starttime probe (and evicts the stale entry); **serves a GONE pid** (`live==0` → the short-lived process exited but its captured attribution is historically correct — the primary hybrid case); cache miss → 0; TTL expiry via injected clock; UDP vs TCP tuple isolation; and the production chain shape via `CompositeResolver` (birth FIRST wins for the flow it saw, sock_diag-like stub attributes the rest, caps union includes `birth-attribution`). No kernel/BPF. |
-| `test_birth_decode`        | `decodeBirth` (`backend/linux/BirthDecode.h`): the pure eBPF-wire-event → `BirthKey`/`BirthRecord` decoder. v4/v6 network-order bytes → `QHostAddress`; host-order ports; IANA proto → `L4Proto`; direction byte → `Direction`; `start_boottime_ns` → `/proc` field-22 clock ticks tracking `sysconf(_SC_CLK_TCK)` (100/250/1000, and 0 → 0); `ts_ns` → mono ms; comm NUL-bounded + never over-reads a full-16 unterminated comm. Hand-built events, no kernel/libbpf. |
+| `test_bpf_birth_resolver`  | `BpfBirthResolver`: inert until `setLoaded(true)` (empty caps, resolvePid=0 → clean conntrack-only chain on unsupported kernels); resolves a cached birth + enriches comm/uid from birth (no `/proc`); rejects a recycled PID via the injected starttime probe (and evicts the stale entry); **serves a GONE pid** (`live==0` → the short-lived process exited but its captured attribution is historically correct — the primary hybrid case); cache miss → 0; TTL expiry via injected clock; `enrichPid` applies the same reuse guard (serves a gone pid, drops a recycled one so the next resolver in the chain answers — `enrichRejectsRecycledPid`); UDP vs TCP tuple isolation; and the production chain shape via `CompositeResolver` (birth FIRST wins for the flow it saw, sock_diag-like stub attributes the rest, caps union includes `birth-attribution`). No kernel/BPF. |
+| `test_birth_decode`        | `decodeBirth` (`backend/linux/BirthDecode.h`): the pure eBPF-wire-event → `BirthKey`/`BirthRecord` decoder. v4/v6 network-order bytes → `QHostAddress`; v4-mapped v6 (`::ffff:a.b.c.d`) → plain IPv4 matching the conntrack flow's `BirthKey`, while `::`, `::1` and near-misses stay IPv6; host-order ports; IANA proto → `L4Proto`; direction byte → `Direction`; `start_boottime_ns` → `/proc` field-22 clock ticks tracking `sysconf(_SC_CLK_TCK)` (100/250/1000, and 0 → 0); `ts_ns` → mono ms; comm NUL-bounded + never over-reads a full-16 unterminated comm. Hand-built events, no kernel/libbpf. |
 | `test_deep_worker`         | `ResolverDeepWorker` (v0.4 §5): retries weakly-attributed flows on a fast coalescing timer and emits exactly one `refined()` once a fake resolver finally attributes the flow (reason → Resolved), drains afterward; ages out an unresolvable flow at `deepMaxAttempts` without emitting; an inactive worker ignores enqueue; with `deepDemandNetnsScan` on it nudges the resolver's `requestDeepScan()` for flows that resist, and never does so when the flag is off. Drives a real event loop. |
 | `test_cgroup_parse`        | `classifyPathChain` + `classifyPath` synthetic-path coverage of every supported regex (docker systemd + cgroupfs + legacy, containerd, cri-o, podman rootful/rootless, lxd/lxc, nspawn, k3d nested chain, naked k8s cgroupfs/systemd drivers, /user.slice exclusion). Tier-1 regex-shape protection. |
 | `test_cgroup_real_fixtures` | Data-driven: 18 real-world `/proc/<pid>/cgroup` fixtures harvested from upstream docs (Docker, containerd CRI, K8s burstable/guaranteed, CRI-O, Podman rootless/rootful, LXD systemd, LXC, systemd-nspawn machinectl/template, host init/session/system-service scopes, /user.slice manager + app under user@<uid>.service). Adding a runtime = drop a fixture + add one table row. |
@@ -1502,9 +1502,16 @@ has none. This is augmenting, not a capture replacement.
   `fexit/tcp_v{4,6}_connect` (outbound TCP — at RETURN the ephemeral
   source port is assigned; the `inet_sock_set_state` SYN_SENT tracepoint
   fires too early and reports `local_port=0`), `fentry/udp_sendmsg`
-  (outbound connected UDP, deduped per-sock via an LRU map),
+  (outbound connected UDP, deduped per (socket COOKIE, peer) in an LRU map —
+  never the `struct sock *`, whose slab address the next socket inherits, and
+  a socket re-`connect()`ed to a new peer is a new birth),
   `fexit/inet_csk_accept` (inbound TCP — the return value is the child
-  sock). Births flow to userspace over a `BPF_MAP_TYPE_RINGBUF`.
+  sock). `inet_csk_accept`'s prototype changed in 6.10 (4 args → `(sk,
+  struct proto_accept_arg *)`), so that program takes the raw `ctx` and
+  reads the return with `bpf_get_func_ret()` instead of declaring args: a
+  declared 4-arg `BPF_PROG` reads `ctx[4]`, which the 6.10+ verifier rejects —
+  and load is whole-object, so it would disable EVERY probe. Births flow to
+  userspace over a `BPF_MAP_TYPE_RINGBUF`.
 * **Why fexit/fentry, not k(ret)probes** — the bench used kprobes;
   production uses BPF trampolines because they read args AND the return
   value with no `pt_regs`/arch register macros and no entry→return
@@ -1535,9 +1542,15 @@ has none. This is augmenting, not a capture replacement.
 * **Wire struct** — `bpf/birth_events.h` is the byte-for-byte contract
   between the BPF program and the userspace ring-buffer reader: addresses
   are raw network-order bytes (v4 in `[0,4)`), ports host order,
-  `start_boottime_ns` is `task->start_boottime` — the field
-  `/proc/<pid>/stat` field 22 is derived from (NOT `start_time`) — which the
-  reader converts to clock ticks for the PID-reuse guard (§8a rule 2).
+  `start_boottime_ns` is `task->group_leader->start_boottime` — the field
+  `/proc/<tgid>/stat` field 22 is derived from (NOT `start_time`, and NOT the
+  calling thread's: connect/accept often run on worker threads whose own start
+  time differs, which would fail the guard for a live process) — which the
+  reader converts to clock ticks for the PID-reuse guard (§8a rule 2). `comm`
+  is likewise the leader's (the process name `/proc/<tgid>/status` shows, not
+  "Socket Thread"). The decoder maps v4-mapped addresses (`::ffff:a.b.c.d`,
+  dual-stack sockets) to plain IPv4, since conntrack reports those flows as
+  IPv4 and `BirthKey` compares strictly.
 * **Userspace reader** — `backend/linux/BpfBirthReader.{h,cpp}` (gated on
   `QIFTOP_HAVE_BPF`) loads the skeleton (`birth.skel.h`), attaches the probes,
   and drains the ring buffer on a dedicated `std::thread`, feeding each event
@@ -1564,7 +1577,10 @@ has none. This is augmenting, not a capture replacement.
   time the conntrack flow resolves, so `/proc/<pid>` is gone, yet the captured
   `(pid, comm)` is the historically-correct owner and nothing live can be
   confused with it. (A reusing process emits its own birth keyed by its tuple,
-  overwriting — it never silently steals the attribution.)
+  overwriting — it never silently steals the attribution.) `enrichPid` applies
+  the SAME guard to the comm/uid it captured (stored with the birth's
+  starttime): birth is FIRST in the composite, so a stale entry would override
+  every later resolver's answer for the pid's new owner.
 
 ---
 

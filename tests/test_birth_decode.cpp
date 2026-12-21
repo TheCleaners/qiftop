@@ -93,6 +93,45 @@ private slots:
         QCOMPARE(d.rec.comm, QStringLiteral("nginx"));
     }
 
+    // A dual-stack AF_INET6 socket talking IPv4 reports v4-mapped addresses
+    // (::ffff:a.b.c.d); conntrack reports the same flow as plain IPv4, so the
+    // decoder must normalise them or the birth never matches. Other v6
+    // addresses — including ::, ::1 and near-misses of the mapped prefix —
+    // stay IPv6.
+    void v4MappedNormalisedToIpv4()
+    {
+        qiftop_birth_event e{};
+        e.family = AF_INET6;
+        e.proto  = 6;
+        const unsigned char mappedLocal[16]  = {0,0,0,0,0,0,0,0,0,0,0xff,0xff, 10,0,0,5};
+        const unsigned char mappedRemote[16] = {0,0,0,0,0,0,0,0,0,0,0xff,0xff, 93,184,216,34};
+        std::memcpy(e.local_addr, mappedLocal, 16);
+        std::memcpy(e.remote_addr, mappedRemote, 16);
+        DecodedBirth d = decodeBirth(e, 100, 0);
+        QCOMPARE(d.key.localAddress.protocol(), QAbstractSocket::IPv4Protocol);
+        QCOMPARE(d.key.localAddress, QHostAddress(QStringLiteral("10.0.0.5")));
+        QCOMPARE(d.key.remoteAddress, QHostAddress(QStringLiteral("93.184.216.34")));
+
+        // The Connection conntrack would report matches the birth key.
+        Connection c;
+        c.proto = L4Proto::Tcp;
+        c.local  = {QHostAddress(QStringLiteral("10.0.0.5")), 0};
+        c.remote = {QHostAddress(QStringLiteral("93.184.216.34")), 0};
+        QVERIFY(birthKeyOf(c) == d.key);
+
+        const unsigned char any[16]      = {};
+        const unsigned char loop[16]     = {0,0,0,0,0,0,0,0,0,0,0,0, 0,0,0,1};
+        const unsigned char nearMiss[16] = {0,0,0,0,0,0,0,0,0,0,0xff,0xfe, 10,0,0,5};
+        std::memcpy(e.local_addr, any, 16);
+        std::memcpy(e.remote_addr, loop, 16);
+        d = decodeBirth(e, 100, 0);
+        QCOMPARE(d.key.localAddress, QHostAddress(QStringLiteral("::")));
+        QCOMPARE(d.key.remoteAddress, QHostAddress(QStringLiteral("::1")));
+        std::memcpy(e.local_addr, nearMiss, 16);
+        d = decodeBirth(e, 100, 0);
+        QCOMPARE(d.key.localAddress.protocol(), QAbstractSocket::IPv6Protocol);
+    }
+
     void udpProtoAndUnknownDirection()
     {
         qiftop_birth_event e = v4Tcp();

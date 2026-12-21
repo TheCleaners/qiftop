@@ -61,11 +61,12 @@ public:
         // Remember comm/uid per pid so enrichPid can answer without a /proc
         // read (we captured them at birth). Bounded alongside the cache.
         if (rec.valid()) {
-            ProcessInfo pi;
-            pi.pid  = rec.pid;
-            pi.comm = rec.comm;
-            pi.uid  = rec.uid;
-            m_enrichByPid.insert(rec.pid, pi);
+            EnrichEntry en;
+            en.info.pid  = rec.pid;
+            en.info.comm = rec.comm;
+            en.info.uid  = rec.uid;
+            en.startTime = rec.startTime;
+            m_enrichByPid.insert(rec.pid, en);
             if (m_enrichByPid.size() > m_cache.maxEntries())
                 m_enrichByPid.clear(); // clear-on-overflow, mirrors the cache
         }
@@ -136,14 +137,37 @@ public:
     // We captured comm + uid at birth; surface them without a /proc read. exe /
     // cmdline / cwd stay lazy (a later resolver or GetProcessDetails fills
     // them) — birth's value is the PID itself, before the process exits.
+    //
+    // Same PID-reuse guard as resolvePid (AGENTS.md §8a rule 2): this resolver
+    // is FIRST in the composite, so a stale entry here would override every
+    // later resolver's correct answer. Serve the captured comm/uid while the
+    // pid is gone (the short-lived case birth exists for) or still the same
+    // process; drop it once a DIFFERENT live process holds the pid.
     [[nodiscard]] std::optional<ProcessInfo> enrichPid(qint32 pid) override
     {
         if (!m_loaded || pid <= 0)
             return std::nullopt;
-        std::scoped_lock lock(m_mu);
-        if (auto it = m_enrichByPid.constFind(pid); it != m_enrichByPid.constEnd())
-            return it.value();
-        return std::nullopt;
+        EnrichEntry en;
+        {
+            std::scoped_lock lock(m_mu);
+            const auto it = m_enrichByPid.constFind(pid);
+            if (it == m_enrichByPid.constEnd())
+                return std::nullopt;
+            en = it.value();
+        }
+        if (m_startTimeProbe) {
+            const quint64 live = m_startTimeProbe(pid);
+            if (live != 0 && live != en.startTime) {
+                std::scoped_lock lock(m_mu);
+                // Only evict the entry we judged (a newer birth may have
+                // replaced it meanwhile).
+                if (auto it = m_enrichByPid.find(pid);
+                    it != m_enrichByPid.end() && it->startTime == en.startTime)
+                    m_enrichByPid.erase(it);
+                return std::nullopt;
+            }
+        }
+        return en.info;
     }
 
     // Birth carries no container scope; the chain's CgroupClassifier handles
@@ -169,7 +193,11 @@ private:
 
     mutable std::mutex                 m_mu;
     BirthCache                         m_cache;
-    QHash<qint32, ProcessInfo>         m_enrichByPid; // pid → comm/uid from birth
+    struct EnrichEntry {
+        ProcessInfo info;          // comm/uid captured at birth
+        quint64     startTime = 0; // the process's starttime at birth (reuse guard)
+    };
+    QHash<qint32, EnrichEntry>         m_enrichByPid; // pid → comm/uid from birth
     std::function<quint64(qint32)>     m_startTimeProbe;
     std::function<qint64()>            m_clockMs;
     bool                               m_loaded = false;

@@ -2,6 +2,7 @@
 #ifdef QIFTOP_HAVE_BPF
 
 #include <atomic>
+#include <cstddef>
 #include <functional>
 #include <thread>
 #include <vector>
@@ -47,7 +48,7 @@ public:
     [[nodiscard]] bool running() const { return m_running.load(); }
 
 private:
-    static int onRingEvent(void *ctx, void *data, unsigned long size);
+    static int onRingEvent(void *ctx, void *data, size_t size); // ring_buffer_sample_fn
     void       drainLoop();
 
     Sink              m_sink;

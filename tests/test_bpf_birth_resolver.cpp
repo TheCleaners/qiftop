@@ -94,6 +94,36 @@ private slots:
         QCOMPARE(r.cacheSize(), 0);
     }
 
+    // enrichPid sits FIRST in the composite, so it needs the same PID-reuse
+    // guard as resolvePid: once a DIFFERENT live process holds the pid, the
+    // captured comm/uid must not be served (or the composite would show the
+    // dead process's name on the new owner's flows, overriding sock_diag).
+    void enrichRejectsRecycledPid()
+    {
+        quint64 live = 99;
+        BpfBirthResolver r([&live](qint32){ return live; });
+        r.setLoaded(true);
+        r.onBirth(birthKeyOf(mkFlow(5000)), mkRec(4242, "curl", 99));
+
+        QVERIFY(r.enrichPid(4242).has_value());           // same process alive
+        live = 0;                                          // exited
+        QCOMPARE(r.enrichPid(4242)->comm, QStringLiteral("curl"));
+        live = 12345;                                      // pid recycled
+        QVERIFY(!r.enrichPid(4242).has_value());
+        live = 0;                                          // evicted for good
+        QVERIFY(!r.enrichPid(4242).has_value());
+
+        // In the production chain the next resolver then answers for the
+        // new owner.
+        auto birth = std::make_unique<BpfBirthResolver>([](qint32){ return quint64(12345); });
+        birth->setLoaded(true);
+        birth->onBirth(birthKeyOf(mkFlow(5000)), mkRec(4242, "curl", 99));
+        CompositeResolver chain;
+        chain.add(std::move(birth));
+        chain.add(std::make_unique<StubResolver>());
+        QCOMPARE(chain.enrichPid(4242)->comm, QStringLiteral("stub"));
+    }
+
     void goneShortLivedPidIsServed()
     {
         // Probe returns 0 (pid gone / unreadable). This is the PRIMARY hybrid

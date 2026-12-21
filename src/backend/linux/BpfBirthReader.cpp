@@ -151,7 +151,7 @@ void BpfBirthReader::stop()
     m_running.store(false);
 }
 
-int BpfBirthReader::onRingEvent(void *ctx, void *data, unsigned long size)
+int BpfBirthReader::onRingEvent(void *ctx, void *data, size_t size)
 {
     auto *self = static_cast<BpfBirthReader *>(ctx);
     if (size < sizeof(qiftop_birth_event))
