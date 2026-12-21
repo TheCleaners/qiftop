@@ -844,6 +844,13 @@ is cheap, so the agent's poll cadence — not the pipeline — is the budget.
 > ~75% of the update, per callgrind). An interleaved old/new A/B run of the
 > same binaries cut the 4096-flow update ~10× (and the 4096 full tick ~4–5×);
 > re-baseline on a quiet host before quoting absolute numbers.
+>
+> `stalePruneLeadingHalf` covers the realistic prune shape (the oldest half
+> expires while newer rows survive behind it — `stalePrune` expires
+> everything, which removes from the tail and never shifts survivors).
+> Pruning in contiguous runs instead of per-row `removeAt` halved it
+> (~60 → ~31 ms, aggregator only; model/proxies/view also get one remove per
+> run instead of one per row).
 
 Takeaways: the **aggregator dominates** and is the thing to watch when
 raising flow caps; filtering and top-K are nearly free; even at 100k flows

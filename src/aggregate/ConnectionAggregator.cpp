@@ -435,16 +435,29 @@ void ConnectionAggregator::updateConnections(QList<Connection> connections)
     });
 
     // --- prune rows that have been stale longer than the retention window ---
-    for (qsizetype i = m_rows.size() - 1; i >= 0; --i) {
-        const Row &r = m_rows[i];
+    // Back to front, as maximal contiguous runs: one remove() + ONE
+    // rowsAboutToBeRemoved/rowsRemoved pair per run instead of per row. Each
+    // per-row removeAt() shifted every later row and cost the model, both
+    // proxies and the view a full remove round-trip; a burst of short flows
+    // (appended together, expiring together) now goes in one step.
+    const auto expired = [&](const Row &r) {
         const int budget = (r.current.proto == L4Proto::Udp)
                          ? m_staleRetentionMsUdp
                          : m_staleRetentionMs;
-        if (r.stale && nowMs - r.lastSeenMs > budget) {
-            emit rowsAboutToBeRemoved(int(i), int(i));
-            m_rows.removeAt(i);
-            emit rowsRemoved();
+        return r.stale && nowMs - r.lastSeenMs > budget;
+    };
+    for (qsizetype hi = m_rows.size() - 1; hi >= 0;) {
+        if (!expired(m_rows[hi])) {
+            --hi;
+            continue;
         }
+        qsizetype lo = hi;
+        while (lo > 0 && expired(m_rows[lo - 1]))
+            --lo;
+        emit rowsAboutToBeRemoved(int(lo), int(hi));
+        m_rows.remove(lo, hi - lo + 1);
+        emit rowsRemoved();
+        hi = lo - 1;
     }
     m_keyToIdx.clear();
     for (qsizetype i = 0; i < m_rows.size(); ++i)

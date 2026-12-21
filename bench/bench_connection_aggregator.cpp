@@ -215,6 +215,30 @@ private slots:
         }
         QCOMPARE(agg.rowCount(), 0);
     }
+
+    // The realistic prune shape: the OLDEST half of the table expires while
+    // newer rows survive behind it (stalePrune above expires everything,
+    // which removes from the tail and never shifts survivors).
+    void stalePruneLeadingHalf()
+    {
+        qiftop::bench::FlowOptions options;
+        options.count = qiftop::bench::kSizeCap;
+        options.udpRatio = 0.0;
+        const QList<Connection> tick0 = qiftop::bench::makeConnections(options);
+        const QList<Connection> survivors = tick0.mid(tick0.size() / 2);
+
+        ConnectionAggregator agg;
+        agg.setHostnameResolutionEnabled(false);
+        agg.setUdpAggregateByPeer(false);
+        agg.setStaleRetentionMs(0);
+        agg.updateConnections(tick0);
+        QTest::qWait(2);
+
+        QBENCHMARK_ONCE {
+            agg.updateConnections(survivors);
+        }
+        QCOMPARE(agg.rowCount(), survivors.size());
+    }
 };
 
 QTEST_MAIN(BenchConnectionAggregator)
