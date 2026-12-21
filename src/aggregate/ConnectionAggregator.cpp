@@ -258,6 +258,14 @@ void ConnectionAggregator::requestResolution(const QHostAddress &addr)
         m_resolver->resolve(addr);
 }
 
+ConnectionAggregator::~ConnectionAggregator() = default;
+
+void ConnectionAggregator::setUdpAggregateByPeer(bool v)
+{
+    if (v != m_udpAggregateByPeer) m_udpAgg.clear();
+    m_udpAggregateByPeer = v;
+}
+
 void ConnectionAggregator::updateConnections(QList<Connection> connections)
 {
     const qint64 nowMs     = m_elapsed.elapsed();
@@ -272,9 +280,26 @@ void ConnectionAggregator::updateConnections(QList<Connection> connections)
             c, m_localAddrs, m_loopbackAddrs, m_ephemeralLow, m_ephemeralHigh);
     }
 
+    // --- derive AttributionReason when the backend left it unset ---
+    // The wire default is Resolved, so "Resolved with no pid" means the
+    // backend never set it (in-process conntrack, older agents without
+    // `attribution-reason`). Derive it with the same heuristic the agent
+    // uses, so "(forwarded)" grouping, the reason label and the `reason=`
+    // filter work on every transport. Skipped until this host's addresses
+    // are known: with an empty set every non-loopback flow would look
+    // forwarded.
+    if (!m_localAddrs.isEmpty()) {
+        for (Connection &c : connections) {
+            if (c.process.pid > 0 || c.reason != AttributionReason::Resolved)
+                continue;
+            c.reason = qiftop::heuristics::attributionReason(
+                c, m_localAddrs, m_loopbackAddrs);
+        }
+    }
+
     // --- UDP aggregation by peer ---
     if (m_udpAggregateByPeer) {
-        QHash<QString, Connection> agg;
+        QHash<FlowKey, Connection> agg;
         QList<Connection>          passthrough;
         agg.reserve(connections.size());
         for (const Connection &c : std::as_const(connections)) {
@@ -285,8 +310,8 @@ void ConnectionAggregator::updateConnections(QList<Connection> connections)
             Connection k = c;
             if (k.direction == Direction::Outbound) k.local.port  = 0;
             else                                    k.remote.port = 0;
-            const QString aggKey    = k.key();
-            const QString memberKey = c.key();
+            const FlowKey aggKey    = k.flowKey();
+            const FlowKey memberKey = c.flowKey();
             UdpAggState &st = m_udpAgg[aggKey];
             st.lastSeenMs = nowMs;
             UdpAggMember &mem = st.members[memberKey];
@@ -341,17 +366,17 @@ void ConnectionAggregator::updateConnections(QList<Connection> connections)
     }
 
     // Index the (post-aggregation) snapshot by key.
-    QHash<QString, Connection> incoming;
+    QHash<FlowKey, Connection> incoming;
     incoming.reserve(connections.size());
     for (const Connection &c : connections)
-        incoming.insert(c.key(), c);
+        incoming.insert(c.flowKey(), c);
 
     // --- update existing rows / mark survivors as stale ---
     const qint64 windowCutoff = nowMs - m_windowMs;
     RowUpdateRuns updatedRows;
     for (qsizetype i = 0; i < m_rows.size(); ++i) {
         Row &r = m_rows[i];
-        const QString k = r.current.key();
+        const FlowKey k = r.current.flowKey();
         auto it = incoming.constFind(k);
         if (it != incoming.constEnd()) {
             const Connection &c = it.value();
@@ -427,20 +452,33 @@ void ConnectionAggregator::updateConnections(QList<Connection> connections)
     });
 
     // --- prune rows that have been stale longer than the retention window ---
-    for (qsizetype i = m_rows.size() - 1; i >= 0; --i) {
-        const Row &r = m_rows[i];
+    // Back to front, as maximal contiguous runs: one remove() + ONE
+    // rowsAboutToBeRemoved/rowsRemoved pair per run instead of per row. Each
+    // per-row removeAt() shifted every later row and cost the model, both
+    // proxies and the view a full remove round-trip; a burst of short flows
+    // (appended together, expiring together) now goes in one step.
+    const auto expired = [&](const Row &r) {
         const int budget = (r.current.proto == L4Proto::Udp)
                          ? m_staleRetentionMsUdp
                          : m_staleRetentionMs;
-        if (r.stale && nowMs - r.lastSeenMs > budget) {
-            emit rowsAboutToBeRemoved(int(i), int(i));
-            m_rows.removeAt(i);
-            emit rowsRemoved();
+        return r.stale && nowMs - r.lastSeenMs > budget;
+    };
+    for (qsizetype hi = m_rows.size() - 1; hi >= 0;) {
+        if (!expired(m_rows[hi])) {
+            --hi;
+            continue;
         }
+        qsizetype lo = hi;
+        while (lo > 0 && expired(m_rows[lo - 1]))
+            --lo;
+        emit rowsAboutToBeRemoved(int(lo), int(hi));
+        m_rows.remove(lo, hi - lo + 1);
+        emit rowsRemoved();
+        hi = lo - 1;
     }
     m_keyToIdx.clear();
     for (qsizetype i = 0; i < m_rows.size(); ++i)
-        m_keyToIdx.insert(m_rows[i].current.key(), i);
+        m_keyToIdx.insert(m_rows[i].current.flowKey(), i);
 
     // --- append rows for previously-unseen flows ---
     QList<Connection> additions;
@@ -456,7 +494,7 @@ void ConnectionAggregator::updateConnections(QList<Connection> connections)
             r.current    = c;
             r.lastSeenMs = nowMs;
             m_rows.append(std::move(r));
-            m_keyToIdx.insert(c.key(), m_rows.size() - 1);
+            m_keyToIdx.insert(c.flowKey(), m_rows.size() - 1);
             if (m_resolveEnabled && m_resolver) {
                 requestResolution(c.local.address);
                 requestResolution(c.remote.address);
@@ -472,7 +510,7 @@ void ConnectionAggregator::applyAttributionPatch(const QList<Connection> &patch)
 {
     bool any = false;
     for (const Connection &p : patch) {
-        auto it = m_keyToIdx.constFind(p.key());
+        auto it = m_keyToIdx.constFind(p.flowKey());
         if (it == m_keyToIdx.constEnd())
             continue; // flow gone, or a UDP-aggregated row with a synthetic key
         Connection &cur = m_rows[it.value()].current;

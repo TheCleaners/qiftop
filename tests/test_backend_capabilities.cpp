@@ -19,6 +19,7 @@
 
 #ifdef BACKEND_LINUX
 #include "backend/linux/ConntrackMonitor.h"
+#include "agent/AgentMonitors.h"
 #include "backend/linux/NetlinkMonitor.h"
 #endif
 
@@ -180,6 +181,22 @@ private slots:
         QVERIFY(!caps.contains(QStringLiteral("container-chain-wire")));
         QVERIFY(!caps.contains(QStringLiteral("direction-on-wire")));
         QVERIFY(!caps.contains(QStringLiteral("attribution-reason")));
+    }
+
+    void agentConnectionMonitorHasNoResolverChain()
+    {
+        // The agent attributes ONCE, in ConnectionsService, with its own
+        // config-driven chain. Its ConntrackMonitor must NOT build a second
+        // platform chain (double /proc walk + sock_diag + netns sweeps + eBPF
+        // load per tick, ignoring eagerness=off). A resolver-less monitor
+        // advertises exactly the structural tokens; the default ctor's real
+        // platform resolver would add *-attribution-wire whenever sock_diag
+        // probes OK — which it does unprivileged on any normal Linux host.
+        const auto conn = qiftop::agent::createAgentConnectionMonitor();
+        QVERIFY(conn);
+        QCOMPARE(asSet(conn->capabilities()),
+                 (QSet<QString>{QStringLiteral("iana-proto"),
+                                QStringLiteral("tcp-state")}));
     }
 
     void conntrackResolverLightsAttributionWire()

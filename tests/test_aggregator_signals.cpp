@@ -186,6 +186,38 @@ bool smoothingRowsUpdateAsOneRange()
                   "smoothing range spans all rows");
 }
 
+// Expired rows are pruned back-to-front as maximal contiguous runs: one
+// rowsAboutToBeRemoved/rowsRemoved pair per run (not per row), with the
+// survivors left intact and in order.
+bool expiredRowsAreRemovedAsMaximalRuns()
+{
+    ConnectionAggregator agg;
+    agg.setUdpAggregateByPeer(false);
+    agg.setStaleRetentionMs(0);
+    const QList<Connection> all = makeFlows(7, 1000, 500);
+    agg.updateConnections(all);
+    QTest::qWait(5);
+
+    QSignalSpy about(&agg, &ConnectionAggregator::rowsAboutToBeRemoved);
+    QSignalSpy done(&agg, &ConnectionAggregator::rowsRemoved);
+    // Keep rows 3 and 6; rows 0..2 and 4..5 expire (retention 0).
+    const QString keep3 = agg.rowAt(3).current.key();
+    const QString keep6 = agg.rowAt(6).current.key();
+    agg.updateConnections({agg.rowAt(3).current, agg.rowAt(6).current});
+
+    const QList<Range> ranges = rangesFrom(about);
+    return expect(agg.rowCount() == 2, "two survivors remain")
+        && expect(about.count() == 2 && done.count() == 2,
+                  "one remove signal pair per contiguous run")
+        && expect(ranges.at(0).first == 4 && ranges.at(0).last == 5,
+                  "later run (rows 4..5) is removed first")
+        && expect(ranges.at(1).first == 0 && ranges.at(1).last == 2,
+                  "then the leading run (rows 0..2)")
+        && expect(agg.rowAt(0).current.key() == keep3
+                      && agg.rowAt(1).current.key() == keep6,
+                  "survivors keep their identity and order");
+}
+
 bool interfaceAggregatorAlreadyBatchesAllRows()
 {
     InterfaceAggregator agg;
@@ -220,6 +252,7 @@ int main(int argc, char **argv)
     ok = newlyStaleRowsUpdateAsOneRange() && ok;
     ok = discontiguousExistingRowsEmitMaximalRuns() && ok;
     ok = smoothingRowsUpdateAsOneRange() && ok;
+    ok = expiredRowsAreRemovedAsMaximalRuns() && ok;
     ok = interfaceAggregatorAlreadyBatchesAllRows() && ok;
 
     return ok ? 0 : 1;

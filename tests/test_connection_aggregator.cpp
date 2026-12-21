@@ -104,6 +104,55 @@ private slots:
         QCOMPARE(spy.count(), 1);
     }
 
+    // Backends that don't ship `reason` (in-process conntrack, older agents)
+    // leave it at the wire default, Resolved, even with pid 0. The aggregator
+    // derives it locally (same heuristic as the agent) so "(forwarded)"
+    // grouping and the reason label work on every transport; a reason the
+    // backend DID set, and a resolved pid, are left alone.
+    void derivesReasonWhenBackendLeftItUnset()
+    {
+        auto mk = [](const char *l, quint16 lp, const char *r, quint16 rp) {
+            Connection c = makeFlow(L4Proto::Tcp, l, lp, r, rp, 100, 100);
+            c.reason = AttributionReason::Resolved; // backend didn't set it
+            return c;
+        };
+        Connection fwd     = mk("10.42.0.51", 40000, "1.1.1.1", 443);   // routed
+        Connection husk    = mk("192.168.1.5", 40001, "1.1.1.1", 443);  // ours, no pid
+        Connection orphan  = mk("192.168.1.5", 40002, "1.1.1.1", 443);
+        orphan.tcpState    = TcpState::TimeWait;
+        Connection owned   = mk("192.168.1.5", 40003, "1.1.1.1", 443);
+        owned.process.pid  = 42;
+        Connection wireSet = mk("10.42.0.52", 40004, "1.1.1.1", 443);   // looks routed…
+        wireSet.reason     = AttributionReason::NoLocalSocket;          // …but the agent said otherwise
+
+        const auto reasonOf = [](const ConnectionAggregator &agg, quint16 lport) {
+            for (int i = 0; i < agg.rowCount(); ++i)
+                if (agg.rowAt(i).current.local.port == lport)
+                    return agg.rowAt(i).current.reason;
+            return AttributionReason::Resolved;
+        };
+
+        // Host addresses unknown yet: nothing is derived (everything would
+        // otherwise look forwarded).
+        {
+            ConnectionAggregator agg;
+            agg.setUdpAggregateByPeer(false);
+            agg.updateConnections({fwd, husk});
+            QCOMPARE(reasonOf(agg, 40000), AttributionReason::Resolved);
+            QCOMPARE(reasonOf(agg, 40001), AttributionReason::Resolved);
+        }
+
+        ConnectionAggregator agg;
+        agg.setUdpAggregateByPeer(false);
+        agg.setLocalAddresses({QHostAddress(QStringLiteral("192.168.1.5"))});
+        agg.updateConnections({fwd, husk, orphan, owned, wireSet});
+        QCOMPARE(reasonOf(agg, 40000), AttributionReason::Forwarded);
+        QCOMPARE(reasonOf(agg, 40001), AttributionReason::NoLocalSocket);
+        QCOMPARE(reasonOf(agg, 40002), AttributionReason::Orphaned);
+        QCOMPARE(reasonOf(agg, 40003), AttributionReason::Resolved);
+        QCOMPARE(reasonOf(agg, 40004), AttributionReason::NoLocalSocket);
+    }
+
     void disappearingFlowGoesStaleThenPruned()
     {
         ConnectionAggregator agg;
@@ -163,6 +212,81 @@ private slots:
         QCOMPARE(agg.copyTextForEndpoint(0, ConnectionAggregator::FlowEnd::Destination),
                  QStringLiteral("1.1.1.1:443"));
         QCOMPARE(agg.peerAddressText(0), QStringLiteral("1.1.1.1"));
+    }
+
+    // The aggregator keys rows by Connection::flowKey() (no string
+    // formatting) instead of key(). The two MUST define the same identity,
+    // including the corners where QHostAddress::operator== disagrees with
+    // toString(): IPv6 scope ids and the special QHostAddress::Any.
+    void flowKeyMatchesStringKey()
+    {
+        const QList<QHostAddress> addrs = {
+            QHostAddress(), QHostAddress(QStringLiteral("1.2.3.4")),
+            QHostAddress(QStringLiteral("::ffff:1.2.3.4")),
+            QHostAddress(QStringLiteral("fe80::1")),
+            QHostAddress(QStringLiteral("fe80::1%eth0")),
+            QHostAddress(QStringLiteral("fe80::1%2")),
+            QHostAddress(QStringLiteral("::")), QHostAddress(QStringLiteral("0.0.0.0")),
+            QHostAddress(QHostAddress::Any), QHostAddress(QHostAddress::AnyIPv4),
+            QHostAddress(QHostAddress::AnyIPv6), QHostAddress(QStringLiteral("garbage")),
+        };
+        QList<Connection> flows;
+        for (const QHostAddress &l : addrs) {
+            for (const QHostAddress &r : {addrs[1], addrs[4], addrs[8]}) {
+                for (quint16 lp : {quint16(0), quint16(53)}) {
+                    for (L4Proto p : {L4Proto::Tcp, L4Proto::Udp}) {
+                        for (Direction d : {Direction::Outbound, Direction::Inbound}) {
+                            Connection c;
+                            c.proto = p; c.direction = d;
+                            c.local  = {l, lp};
+                            c.remote = {r, 443};
+                            flows.append(c);
+                            Connection swapped = c;      // ports/addrs crossed
+                            swapped.local  = {r, lp};
+                            swapped.remote = {l, 443};
+                            flows.append(swapped);
+                        }
+                    }
+                }
+            }
+        }
+        int equalPairs = 0;
+        for (const Connection &a : std::as_const(flows)) {
+            for (const Connection &b : std::as_const(flows)) {
+                const bool sameString = a.key() == b.key();
+                const bool sameFlow   = a.flowKey() == b.flowKey();
+                if (sameString != sameFlow)
+                    QFAIL(qPrintable(QStringLiteral("identity mismatch: %1 vs %2 (string=%3 flowKey=%4)")
+                                         .arg(a.key(), b.key()).arg(sameString).arg(sameFlow)));
+                if (sameFlow) {
+                    QCOMPARE(qHash(a.flowKey()), qHash(b.flowKey()));
+                    ++equalPairs;
+                }
+            }
+        }
+        QVERIFY(equalPairs > flows.size()); // non-trivial equalities were exercised
+    }
+
+    // End-to-end consequence of the scope-id rule: two link-local flows that
+    // differ only by interface scope stay two rows (as they did with key()).
+    void scopedLinkLocalFlowsStayDistinct()
+    {
+        ConnectionAggregator agg;
+        agg.setUdpAggregateByPeer(false);
+        agg.updateConnections({
+            makeFlow(L4Proto::Tcp, "fe80::1%eth0", 5000, "fe80::2%eth0", 22, 1, 1),
+            makeFlow(L4Proto::Tcp, "fe80::1%wlan0", 5000, "fe80::2%wlan0", 22, 1, 1),
+        });
+        QCOMPARE(agg.rowCount(), 2);
+        agg.updateConnections({
+            makeFlow(L4Proto::Tcp, "fe80::1%eth0", 5000, "fe80::2%eth0", 22, 101, 1),
+            makeFlow(L4Proto::Tcp, "fe80::1%wlan0", 5000, "fe80::2%wlan0", 22, 1, 1),
+        });
+        QCOMPARE(agg.rowCount(), 2);
+        int moving = 0;
+        for (int i = 0; i < agg.rowCount(); ++i)
+            moving += agg.rowAt(i).rxRaw > 0.0 ? 1 : 0;
+        QCOMPARE(moving, 1); // rates were not cross-wired between the twins
     }
 };
 

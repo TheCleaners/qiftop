@@ -5,6 +5,7 @@
 #include <QApplication>
 #include <QFont>
 #include <QPalette>
+#include <QScopedValueRollback>
 
 using qiftop::aggregate::ConnectionAggregator;
 
@@ -33,13 +34,30 @@ ConnectionModel::ConnectionModel(QObject *parent)
             [this] { endRemoveRows(); });
     connect(&m_agg, &ConnectionAggregator::rowsUpdated, this,
             [this, lastCol](int first, int last) {
-                emit dataChanged(index(first, 0), index(last, lastCol));
+                // A smoothing step only moves the displayed rates; a poll
+                // update can change anything (incl. attribution → group key).
+                if (m_advancingSmoothing)
+                    emit dataChanged(index(first, 0), index(last, lastCol), rateRoles());
+                else
+                    emit dataChanged(index(first, 0), index(last, lastCol));
             });
     connect(&m_agg, &ConnectionAggregator::viewDataChanged, this,
             [this, lastCol] {
                 if (m_agg.rowCount() > 0)
                     emit dataChanged(index(0, 0), index(m_agg.rowCount() - 1, lastCol));
             });
+}
+
+QList<int> ConnectionModel::rateRoles()
+{
+    return {Qt::DisplayRole, SortRole, RxRateRole, TxRateRole,
+            qiftop::ui::GaugeFractionRole};
+}
+
+void ConnectionModel::advanceSmoothing()
+{
+    const QScopedValueRollback guard(m_advancingSmoothing, true);
+    m_agg.advanceSmoothing();
 }
 
 int ConnectionModel::rowCount(const QModelIndex &parent) const

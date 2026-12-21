@@ -413,6 +413,21 @@ private slots:
         QVERIFY(groupLabelFor(GroupBy::Container, d).contains(QStringLiteral("docker")));
         QCOMPARE(groupLabelFor(GroupBy::Container, bare), QStringLiteral("(no container)"));
 
+        // Process grouping: routed/NAT flows (Forwarded) get their own bucket,
+        // distinct from "(unattributed)" (empty key) and from any pid group.
+        Connection fwd;  fwd.reason  = AttributionReason::Forwarded;
+        Connection gone; gone.reason = AttributionReason::Orphaned;
+        QVERIFY(groupKeyFor(GroupBy::Process, gone).isEmpty());
+        QCOMPARE(groupLabelFor(GroupBy::Process, gone), QStringLiteral("(unattributed)"));
+        QVERIFY(!groupKeyFor(GroupBy::Process, fwd).isEmpty());
+        QVERIFY(groupKeyFor(GroupBy::Process, fwd) != groupKeyFor(GroupBy::Process, gone));
+        QCOMPARE(groupLabelFor(GroupBy::Process, fwd), QStringLiteral("(forwarded)"));
+        Connection owned; owned.process.pid = 2; owned.process.comm = QStringLiteral("x");
+        owned.reason = AttributionReason::Forwarded;   // pid always wins
+        QVERIFY(groupKeyFor(GroupBy::Process, owned) != groupKeyFor(GroupBy::Process, fwd));
+        // Other groupings ignore the reason.
+        QVERIFY(groupKeyFor(GroupBy::Interface, fwd).isEmpty());
+
         // Process grouping uses pid+comm; unattributed when pid==0.
         Connection pr; pr.process = {1234, QStringLiteral("curl"), {}, {}, 0};
         QVERIFY(groupLabelFor(GroupBy::Process, pr).contains(QStringLiteral("curl")));
