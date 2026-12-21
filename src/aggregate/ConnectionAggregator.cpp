@@ -280,6 +280,23 @@ void ConnectionAggregator::updateConnections(QList<Connection> connections)
             c, m_localAddrs, m_loopbackAddrs, m_ephemeralLow, m_ephemeralHigh);
     }
 
+    // --- derive AttributionReason when the backend left it unset ---
+    // The wire default is Resolved, so "Resolved with no pid" means the
+    // backend never set it (in-process conntrack, older agents without
+    // `attribution-reason`). Derive it with the same heuristic the agent
+    // uses, so "(forwarded)" grouping, the reason label and the `reason=`
+    // filter work on every transport. Skipped until this host's addresses
+    // are known: with an empty set every non-loopback flow would look
+    // forwarded.
+    if (!m_localAddrs.isEmpty()) {
+        for (Connection &c : connections) {
+            if (c.process.pid > 0 || c.reason != AttributionReason::Resolved)
+                continue;
+            c.reason = qiftop::heuristics::attributionReason(
+                c, m_localAddrs, m_loopbackAddrs);
+        }
+    }
+
     // --- UDP aggregation by peer ---
     if (m_udpAggregateByPeer) {
         QHash<FlowKey, Connection> agg;

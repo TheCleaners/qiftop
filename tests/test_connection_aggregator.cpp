@@ -104,6 +104,55 @@ private slots:
         QCOMPARE(spy.count(), 1);
     }
 
+    // Backends that don't ship `reason` (in-process conntrack, older agents)
+    // leave it at the wire default, Resolved, even with pid 0. The aggregator
+    // derives it locally (same heuristic as the agent) so "(forwarded)"
+    // grouping and the reason label work on every transport; a reason the
+    // backend DID set, and a resolved pid, are left alone.
+    void derivesReasonWhenBackendLeftItUnset()
+    {
+        auto mk = [](const char *l, quint16 lp, const char *r, quint16 rp) {
+            Connection c = makeFlow(L4Proto::Tcp, l, lp, r, rp, 100, 100);
+            c.reason = AttributionReason::Resolved; // backend didn't set it
+            return c;
+        };
+        Connection fwd     = mk("10.42.0.51", 40000, "1.1.1.1", 443);   // routed
+        Connection husk    = mk("192.168.1.5", 40001, "1.1.1.1", 443);  // ours, no pid
+        Connection orphan  = mk("192.168.1.5", 40002, "1.1.1.1", 443);
+        orphan.tcpState    = TcpState::TimeWait;
+        Connection owned   = mk("192.168.1.5", 40003, "1.1.1.1", 443);
+        owned.process.pid  = 42;
+        Connection wireSet = mk("10.42.0.52", 40004, "1.1.1.1", 443);   // looks routed…
+        wireSet.reason     = AttributionReason::NoLocalSocket;          // …but the agent said otherwise
+
+        const auto reasonOf = [](const ConnectionAggregator &agg, quint16 lport) {
+            for (int i = 0; i < agg.rowCount(); ++i)
+                if (agg.rowAt(i).current.local.port == lport)
+                    return agg.rowAt(i).current.reason;
+            return AttributionReason::Resolved;
+        };
+
+        // Host addresses unknown yet: nothing is derived (everything would
+        // otherwise look forwarded).
+        {
+            ConnectionAggregator agg;
+            agg.setUdpAggregateByPeer(false);
+            agg.updateConnections({fwd, husk});
+            QCOMPARE(reasonOf(agg, 40000), AttributionReason::Resolved);
+            QCOMPARE(reasonOf(agg, 40001), AttributionReason::Resolved);
+        }
+
+        ConnectionAggregator agg;
+        agg.setUdpAggregateByPeer(false);
+        agg.setLocalAddresses({QHostAddress(QStringLiteral("192.168.1.5"))});
+        agg.updateConnections({fwd, husk, orphan, owned, wireSet});
+        QCOMPARE(reasonOf(agg, 40000), AttributionReason::Forwarded);
+        QCOMPARE(reasonOf(agg, 40001), AttributionReason::NoLocalSocket);
+        QCOMPARE(reasonOf(agg, 40002), AttributionReason::Orphaned);
+        QCOMPARE(reasonOf(agg, 40003), AttributionReason::Resolved);
+        QCOMPARE(reasonOf(agg, 40004), AttributionReason::NoLocalSocket);
+    }
+
     void disappearingFlowGoesStaleThenPruned()
     {
         ConnectionAggregator agg;
