@@ -6,9 +6,9 @@
 #include "backend/Connection.h"
 
 #include <QFile>
-#include <QFileInfo>
 
 #include <array>
+#include <optional>
 
 #include <cerrno>
 #include <cstring>
@@ -56,22 +56,6 @@ bool readProcStatus(qint32 pid, QString &comm, quint32 &uid)
         }
     }
     return true;
-}
-
-QString readProcCmdline(qint32 pid)
-{
-    QFile f(QStringLiteral("/proc/%1/cmdline").arg(pid));
-    if (!f.open(QIODevice::ReadOnly)) return {};
-    QByteArray data = f.read(8192);
-    // /proc/<pid>/cmdline uses NUL separators between argv entries and
-    // typically ends with a NUL. Render as space-joined for display.
-    for (auto &b : data) if (b == '\0') b = ' ';
-    return QString::fromUtf8(data).trimmed();
-}
-
-QString readProcExe(qint32 pid)
-{
-    return QFileInfo(QStringLiteral("/proc/%1/exe").arg(pid)).symLinkTarget();
 }
 
 } // namespace
@@ -168,9 +152,11 @@ struct SockDiagResolver::Impl {
             if (!fdDir) continue;
             // Snapshot once per pid per refresh, then reuse for every socket fd
             // owned by that pid. The resolve/enrich paths still re-check the
-            // current starttime before serving cached attribution.
-            const auto st = procsnap::pidStartTime(qint32(pid));
-            const quint64 startTime = st.value_or(0);
+            // current starttime before serving cached attribution. Read
+            // lazily on the pid's FIRST socket fd: most pids (kernel
+            // threads, socket-less daemons) own none, and reading their
+            // /proc/<pid>/stat was pure waste on every refresh.
+            std::optional<quint64> startTime;
             while (auto *fde = ::readdir(fdDir)) {
                 if (fde->d_name[0] == '.') continue;
                 char linkPath[96];
@@ -185,14 +171,16 @@ struct SockDiagResolver::Impl {
                     }
                     ++readlinkOk;
                     if (static_cast<size_t>(n) < linkBuf.size()) {
-                        const QString target = QString::fromUtf8(linkBuf.data(),
-                                                                 int(n));
-                        if (auto inode = sockdiag::parseSocketLink(target)) {
+                        if (auto inode = sockdiag::parseSocketLinkBytes(
+                                linkBuf.data(), qsizetype(n))) {
                             // If the pid is already gone, store 0 — resolvePid
                             // will reject it when the guard cannot re-read the
                             // same starttime.
-                            inodeToPid.insert(*inode, { qint32(pid), startTime });
-                            pidToStartTime.insert(qint32(pid), startTime);
+                            if (!startTime)
+                                startTime = procsnap::pidStartTime(qint32(pid))
+                                                .value_or(0);
+                            inodeToPid.insert(*inode, { qint32(pid), *startTime });
+                            pidToStartTime.insert(qint32(pid), *startTime);
                         }
                         break;
                     }
@@ -364,8 +352,12 @@ std::optional<ProcessInfo> SockDiagResolver::enrichPid(qint32 pid)
     ProcessInfo info;
     info.pid = pid;
     readProcStatus(info.pid, info.comm, info.uid);
-    info.cmdline = readProcCmdline(info.pid);
-    info.exe     = readProcExe(info.pid);
+    // cmdline / exe are deliberately NOT read here. This runs per pid on
+    // every tick, while those fields never ride the wire (toDto drops them)
+    // and no consumer reads ProcessInfo::cmdline/exe — UIs fetch them on
+    // demand via GetProcessDetails / readProcessDetails ("default-cheap
+    // pipeline", AGENTS.md §4). Reading them was an 8 KiB cmdline read +
+    // exe readlink per pid per tick for nothing.
     return info;
 }
 
