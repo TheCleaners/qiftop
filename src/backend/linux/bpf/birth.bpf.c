@@ -209,7 +209,7 @@ int BPF_PROG(qiftop_udp_sendmsg, struct sock *sk)
 /* The prototype CHANGED in 6.10: (sk, int flags, int *err, bool kern) became
  * (sk, struct proto_accept_arg *arg). A fexit prog that declares the old
  * 4 args reads its return from ctx[4], which the verifier rejects on 6.10+
- * ("doesn't have 5-th argument") — and since load is whole-object, that would
+ * ("doesn't have 4-th argument") — and since load is whole-object, that would
  * disable EVERY probe. bpf_get_func_ret() (5.17+) fetches the return value
  * whatever the arg count, so one program loads on both prototypes. */
 SEC("fexit/inet_csk_accept")
