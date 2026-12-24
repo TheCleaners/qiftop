@@ -1163,7 +1163,8 @@ now encodes/works around):
   `cmake --install` and the `.rpm` path); the agent alone dies at startup with
   a loader error.
 
-It also asserts the `birth-attribution` token (§8b) before the container check.
+It also asserts the `birth-attribution` token (§8b) and, when `nft` is present,
+the unit's `inet qiftop` conntrack-shim table. Both fail silently in the unit.
 
 ### 6.5c The Fedora SELinux VM
 
@@ -1193,7 +1194,8 @@ Ubuntu path is byte-for-byte unchanged):
 
 * `QIFTOP_AGENT_RPM_DIR=<dir>` → install the agent from `<dir>/qiftop-agent-*.rpm`.
 * `QIFTOP_SELINUX_AUDIT=1` → after the attribution assertion, `ausearch
-  -m avc` for **qiftop** denials since the agent started. Under the
+  --input-logs -m avc` (without `--input-logs` it blocks on stdin under
+  ctest) for **qiftop** and unit-spawned `nft` denials since the agent started. Under the
   default `unconfined_service_t` domain (we ship no SELinux policy
   module yet) there should be **zero** — so a hit means the agent
   tripped SELinux. A clean run is the reassuring answer ("qiftop runs
@@ -1207,7 +1209,8 @@ Ubuntu path is byte-for-byte unchanged):
 SELinux enforcing is inherently a **VM-only** thing — GitHub Actions
 containers share the host kernel and can't `setenforce`, so there is no
 CI job for this; validate in the Fedora VM. The box defaults to
-`generic/fedora41` (good rsync/libvirt compat) and is overridable via
+Fedora's official 44 cloud image (fetched by URL with a pinned checksum;
+the Vagrant catalogue has no current Fedora libvirt box) and is overridable via
 `QIFTOP_FEDORA_BOX`. Multi-machine note: the machines are now named
 `ubuntu` / `fedora`; an old unnamed `default` VM from before this split
 can be dropped with `vagrant destroy default`.

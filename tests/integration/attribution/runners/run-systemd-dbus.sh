@@ -121,13 +121,16 @@ selinux_report() {
         echo "harness: ausearch not present; cannot audit SELinux (auditd installed?)" >&2
         return 0
     fi
-    denials="$(sudo ausearch -m avc,user_avc -ts "${AUDIT_SINCE:-recent}" 2>/dev/null \
-        | grep -i 'qiftop' || true)"
+    # --input-logs: without a tty (ctest) ausearch reads stdin instead of the
+    # audit logs and blocks forever. "(nft)" is the unit's ExecStartPre helper,
+    # which systemd execs under that comm.
+    denials="$(sudo ausearch --input-logs -m avc,user_avc -ts "${AUDIT_SINCE:-recent}" \
+        </dev/null 2>/dev/null | grep -iE 'qiftop|comm="\(?nft\)?"' || true)"
     if [[ -n "$denials" ]]; then
         echo "harness: ==== SELinux AVC denials involving qiftop ====" >&2
         echo "$denials" >&2
         echo "harness: =============================================" >&2
-        echo "harness: (inspect with: sudo ausearch -m avc -ts recent | audit2allow -R)" >&2
+        echo "harness: (inspect with: sudo ausearch --input-logs -m avc -ts recent | audit2allow -R)" >&2
         return 1
     fi
     echo "harness: SELinux audit clean — no qiftop AVC denials since ${AUDIT_SINCE:-recent}"
@@ -184,6 +187,20 @@ for _ in $(seq 1 30); do
     sleep 0.3
 done
 [[ $ready -eq 1 ]] || die "agent did not answer GetConnections after restart"
+
+# The conntrack shim (ExecStartPre) is best-effort too: a denied nft leaves the
+# unit running but IPv6 flows can go missing. Assert its table exists.
+if [[ -x /usr/sbin/nft ]]; then
+    if ! sudo nft list table inet qiftop >/dev/null 2>&1; then
+        echo "FAIL: nft is installed but the unit did not create 'inet qiftop'" >&2
+        sudo journalctl -u "$SVC" -n 20 --no-pager -o cat | grep -i nft >&2 || true
+        selinux_report || true
+        exit 1
+    fi
+    echo "harness: conntrack shim table installed by the unit"
+else
+    echo "harness: nft not installed; conntrack shim not checked"
+fi
 
 # eBPF birth attribution under the unit's sandbox. It is skip-safe by design,
 # so a hardening directive or missing capability that blocks bpf() degrades

@@ -12,8 +12,12 @@ ExecStart=/usr/bin/qiftop-agent
 # v6 `ct` references the IPv6 conntrack table stays empty (and qiftop
 # can't show v6 flows). The `-` prefix makes this best-effort: if `nft`
 # isn't installed we still start. ExecStopPost removes the table again.
-ExecStartPre=-/usr/sbin/nft -f /usr/share/qiftop/qiftop-conntrack.nft
-ExecStopPost=-/usr/sbin/nft delete table inet qiftop
+# The `+` prefix runs ONLY these two nft commands outside the sandbox below:
+# under SELinux, NoNewPrivileges=yes forbids the init_t -> iptables_t domain
+# transition, so on Fedora nft was denied (silently, given `-`) and the table
+# never appeared. The agent itself stays fully sandboxed.
+ExecStartPre=-+/usr/sbin/nft -f /usr/share/qiftop/qiftop-conntrack.nft
+ExecStopPost=-+/usr/sbin/nft delete table inet qiftop
 User=root
 # Capabilities the agent actually needs:
 #   CAP_NET_ADMIN       — open libnetfilter_conntrack, enable nf_conntrack_acct,

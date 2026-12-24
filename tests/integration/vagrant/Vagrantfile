@@ -8,12 +8,12 @@
 #       .github/workflows/integration.yml. Runs the full set of
 #       attribution runners (docker, podman, k3d, k8s, systemd-dbus).
 #
-#   fedora  (autostart: false)  generic/fedora41
+#   fedora  (autostart: false)  official Fedora 44 cloud image
 #       SELinux-ENFORCING host. Exists to exercise the two things the
 #       Ubuntu VM cannot: (a) the agent's systemd unit + DBus policy
 #       under SELinux, and (b) the real .rpm install path on Fedora.
 #       Scoped to the systemd-dbus runner. Override the box with
-#       QIFTOP_FEDORA_BOX (e.g. fedora/41-cloud-base — note: must
+#       QIFTOP_FEDORA_BOX (e.g. cloud-image/fedora-43 — note: must
 #       include rsync for the synced folder).
 #
 # Usage from the repo root (see scripts/local-integration.sh):
@@ -95,7 +95,18 @@ Vagrant.configure("2") do |config|
   # Fedora VM is summoned explicitly (`vagrant up fedora` /
   # `local-integration.sh --distro fedora`).
   config.vm.define "fedora", autostart: false do |node|
-    node.vm.box      = ENV.fetch("QIFTOP_FEDORA_BOX", "generic/fedora41")
+    if ENV["QIFTOP_FEDORA_BOX"]
+      node.vm.box = ENV["QIFTOP_FEDORA_BOX"]
+    else
+      # Fedora's own image, by URL: the Vagrant catalogue no longer carries a
+      # current Fedora libvirt box. Bump URL + checksum together (from the
+      # CHECKSUM file in the same directory); keep in step with CI's fedora:NN.
+      node.vm.box     = "fedora-44-cloud-base"
+      node.vm.box_url = "https://dl.fedoraproject.org/pub/fedora/linux/releases/44/Cloud/x86_64/images/" \
+                        "Fedora-Cloud-Base-Vagrant-libvirt-44-1.7.x86_64.vagrant.libvirt.box"
+      node.vm.box_download_checksum_type = "sha256"
+      node.vm.box_download_checksum = "4695d5ef2bfcc882649b98de0c545d04671d2064f6609e7e68e606718c8333dc"
+    end
     node.vm.hostname = "qiftop-fedora"
     configure_node.call(node, "provision-fedora.sh")
   end

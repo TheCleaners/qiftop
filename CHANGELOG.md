@@ -74,6 +74,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   toggle. Gauge scale math moved into the shared libqiftop
   `aggregate/BandwidthScale.h` so every frontend computes it identically.
 
+### Fixed
+- **IPv6 flows on SELinux systems (Fedora).** SELinux denied the agent unit's
+  `nft` helper because of the unit's own `NoNewPrivileges`, so the rule that
+  enables IPv6 connection tracking was silently never installed. Those two
+  `nft` commands now run outside the sandbox; the agent stays confined.
+
 ## [0.3.2] - 2026-06-18
 
 ### Added
