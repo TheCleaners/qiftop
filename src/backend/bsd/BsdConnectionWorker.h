@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QHash>
+#include <QElapsedTimer>
 #include <QHostAddress>
 #include <QList>
 #include <QSet>
@@ -41,6 +42,9 @@ struct FlowAcc {
     // misfires when peers use different local port ranges. Unknown until a
     // SYN-without-ACK is seen (e.g. UDP, or capture started mid-connection).
     Direction observedDir = Direction::Unknown;
+    FlowOwner owner; // kept after the process exits
+    int       eagerLookupsLeft = kEagerLookups;
+    static constexpr int kEagerLookups = 4;
 };
 
 // Runs inside the worker thread owned by BsdConnectionMonitor. Sniffs IP
@@ -79,6 +83,11 @@ private slots:
     void emitSnapshot();
 
 private:
+    // Look up the owners of just-opened flows now rather than at the next
+    // snapshot, by when a short-lived process is gone.
+    void resolveNewFlows();
+    void refreshOwners();
+
     void refreshLocalState();
     void openCaptures();
     void closeCaptures();
@@ -95,6 +104,10 @@ private:
     bool                 m_warned  = false;
     bool                 m_flowCapWarned = false;
     BsdSocketResolver    m_resolver;
+    QSet<QString>        m_newFlows;       // awaiting an early owner lookup
+    QTimer              *m_newFlowTimer = nullptr;
+    QElapsedTimer        m_sinceRefresh;
+    qint64               m_refreshCostUs = 0;
 };
 
 } // namespace qiftop::backend::bsd

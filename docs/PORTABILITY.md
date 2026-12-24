@@ -407,7 +407,8 @@ OS, so `BsdSocketResolver::refresh()` is `#if defined(__NetBSD__)` /
 `#elif defined(__FreeBSD__)` / `#else` (stub). Both build an exact 4-tuple map
 plus a local 2-tuple fallback (listeners / unconnected UDP, mirroring the Linux
 sock_diag 2-tuple path), keyed identically to the capture worker via
-`BsdFlowKey.h`. Reading other processes' sockets/fds needs privilege; qiftop's
+`BsdFlowKey.h`; the matching rules live in the platform-neutral `BsdFlowOwner.h`.
+Reading other processes' sockets/fds needs privilege; qiftop's
 capture already runs as root, so the resolver sees everything.
 
 **NetBSD** — the `sockstat(1)` join (`usr.bin/sockstat/sockstat.c`):
@@ -462,10 +463,51 @@ the length-prefixed, offset-stable `kinfo_file` path that `libprocstat`/
   so this only surfaced on FreeBSD's per-pid filedesc walk.)
 
 The resolver sysctls themselves work non-root; only the pcap capture needs
-root. Refresh once per snapshot tick — cheap, no per-flow cost (FreeBSD's
-per-pid filedesc walk is O(processes) sysctls but fine at a 1 s cadence, same
-as `sockstat`). OpenBSD/DragonFly will need their own branch (different
+root. Refresh once per snapshot tick (FreeBSD's per-pid filedesc walk is
+O(processes) sysctls but fine at a 1 s cadence, same as `sockstat`), plus early
+refreshes for new flows, below. OpenBSD/DragonFly will need their own branch (different
 `kinfo_*` layouts); until then they build with attribution stubbed.
+
+**Short-lived processes.** A once-per-second lookup never sees a process that
+comes and goes in between, so `BsdConnectionWorker`:
+
+* looks owners up as soon as a flow's first packets are captured (up to
+  `kEagerLookups` per flow, because an accepted connection has no socket yet
+  when its SYN arrives). Early refreshes are spaced by 5x their own measured
+  cost, so churn can't take more than about a fifth of a core, and are skipped
+  while polling is paused;
+* remembers the owner on the flow (`FlowOwner`) after the process exits. A
+  port-only match never replaces a connected-socket match, and a fresh SYN on
+  the same 5-tuple clears it;
+* also tries the wildcard address: an unbound `sendto()` socket is listed under
+  `0.0.0.0` / `::`, not under the flow's source address. A port shared by
+  several processes names nobody.
+
+* clears the owner when a UDP flow resumes sending after 2 s of silence: UDP has
+  no SYN to show that another process was given the same port.
+
+Share of processes named, measured with `tests/integration/bsd/measure.py`
+(about 40 connections/s to another host; "accepted" = a forked child serving an
+incoming connection). Before this, nothing living up to 20 ms was named beyond
+the odd 2%, and every name vanished once the process exited. Now names stay, and
+these runs never blamed a wrong process:
+
+| Process lifetime | aiBSD (NetBSD 11.99.19) | FreeBSD 14.0 |
+|---|---|---|
+| 0 ms | TCP 97%, UDP 73%, accepted 63% | TCP 97%, UDP 24-31%, accepted 13% |
+| 5 ms | 93-100% | 90-100% |
+| 20 ms | 97-100% | 97-100% |
+| 100 ms and up | 100% | 100% |
+
+The remaining misses are mostly processes gone within about a millisecond.
+Closing that would take DTrace's `fbt` provider, the BSD counterpart of the Linux
+eBPF probes (AGENTS.md §8b), at the price of hooking unstable kernel functions.
+
+How fast a refresh is decides how much gets named, so keep it cheap. On FreeBSD
+it went from about 4 ms to 0.3 ms by reusing one buffer, reading each table once
+instead of asking for its size first, and skipping zombies. `KERN_PROC_FILEDESC`
+silently leaves records out when the buffer is short; `readMib()` retries when it
+is nearly full.
 
 ### 7.8 DBus is optional on BSD
 

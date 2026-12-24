@@ -172,6 +172,9 @@ qiftop_add_test(test_birth_cache test_birth_cache.cpp)
 
 qiftop_add_test(test_bpf_birth_resolver test_bpf_birth_resolver.cpp)
 
+# BSD flow-ownership logic; header-only without BSD headers, so tested everywhere.
+qiftop_add_test(test_bsd_flow_owner test_bsd_flow_owner.cpp)
+
 qiftop_add_test(test_deep_worker
     test_deep_worker.cpp
     ${CMAKE_SOURCE_DIR}/src/backend/ResolverDeepWorker.cpp
@@ -308,4 +311,15 @@ option(QIFTOP_BUILD_ATTRIBUTION_INTEGRATION
        "Build per-runtime attribution integration tests (requires docker/podman/k3d/crio at runtime)" OFF)
 if(QIFTOP_BUILD_ATTRIBUTION_INTEGRATION)
     add_subdirectory(integration/attribution)
+endif()
+
+# Tools to measure how often the BSD backend names short-lived processes; see
+# tests/integration/bsd/measure.py. Needs root and a second host, so not a test.
+option(QIFTOP_BUILD_BSD_MEASURE "Build the BSD short-lived-process measuring tools" OFF)
+if(QIFTOP_BUILD_BSD_MEASURE AND QIFTOP_PLATFORM STREQUAL "bsd")
+    enable_language(C)
+    add_executable(qiftop-short-client integration/bsd/short-client.c)
+    add_executable(qiftop-flow-probe integration/bsd/flow-probe.cpp)
+    target_include_directories(qiftop-flow-probe PRIVATE ${CMAKE_SOURCE_DIR}/src)
+    target_link_libraries(qiftop-flow-probe PRIVATE qiftoplib)
 endif()

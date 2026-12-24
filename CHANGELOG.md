@@ -24,6 +24,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   listed; reports the container of a process that has already exited; and uses
   the observed direction of TCP connections instead of guessing from ports.
   When a kernel can't run it, the agent logs why at startup.
+- **BSD: short-lived processes are named.** Connections of processes that exit
+  within milliseconds now usually show their process (previously almost never),
+  and keep it after the process exits. Unconnected UDP (`sendto()`) is
+  attributed too, and incoming connections on a shared port are no longer
+  credited to another connection's process.
 - **Runtime attribution-eagerness controls in the GUI & TUI.** The agent's
   runtime eagerness override (added earlier in this cycle) now has a front end:
   the GUI gains an "Attribution:" toolbar dropdown (Default / Off / Balanced /
