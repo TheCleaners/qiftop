@@ -334,7 +334,8 @@ docker run --rm -v "$PWD:/src" -w /src fedora:44 bash -euxc '
     cmake ninja-build gcc-c++ pkgconf-pkg-config rpm-build \
     qt6-qtbase-devel qt6-qtbase-private-devel mesa-libGL-devel \
     libnl3-devel libnfnetlink-devel libnetfilter_conntrack-devel \
-    ncurses-devel dbus-daemon systemd shadow-utils
+    ncurses-devel clang bpftool libbpf-devel \
+    dbus-daemon systemd shadow-utils
   cmake -S . -B build-rpm -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \
     -DQIFTOP_BUILD_TESTS=OFF \

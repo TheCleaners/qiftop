@@ -1445,6 +1445,11 @@ can be dropped with `vagrant destroy default`.
   block in `CMakeLists.txt` that sets `debug_package %{nil}` +
   `__strip /bin/true` to neutralise rpmbuild's brp-strip / debuginfo
   split. Both jobs must pass `-DCPACK_STRIP_FILES=${strip_files}`.
+* **Release packages must include eBPF birth attribution (§8b).** The build
+  silently disables it when `clang`/`bpftool`/`libbpf` are missing, so both
+  release jobs install the toolchain as a hard requirement and then fail
+  unless the finished library package (`libqiftop0` / `qiftop-libs`)
+  depends on libbpf.
 * **No source packages.** CPack emits binary `.deb`/`.rpm` only — there
   is no Debian source package (`.dsc`/`Sources` index) or SRPM, so
   `apt source qiftop` / `dnf download --source qiftop` do not work. The
