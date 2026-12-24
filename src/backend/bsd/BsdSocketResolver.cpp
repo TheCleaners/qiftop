@@ -1,5 +1,4 @@
 #include "BsdSocketResolver.h"
-#include "BsdFlowKey.h"
 
 #include "util/Logging.h"
 
@@ -13,6 +12,7 @@
 
 #include <cerrno>
 #include <cstring>
+#include <span>
 #include <vector>
 
 #include <QtEndian>
@@ -21,6 +21,7 @@
 #include <sys/file.h>      // DTYPE_SOCKET
 // kinfo_pcb is in <sys/socket.h>; kinfo_file/KERN_FILE2 in <sys/sysctl.h>.
 #elif defined(__FreeBSD__)
+#include <sys/proc.h>      // SZOMB
 #include <sys/user.h>      // kinfo_proc, kinfo_file, KF_TYPE_SOCKET
 #include <sys/jail.h>      // jail_get (jid → name)
 #include <sys/uio.h>       // struct iovec
@@ -30,6 +31,7 @@ namespace qiftop::backend::bsd {
 
 namespace {
 
+#if defined(__NetBSD__)
 // Fetch a variable-size sysctl array, growing the buffer until it fits.
 // A size-probe (oldp == NULL) returns 0 and reports the needed size in `sz`
 // (NOT ENOMEM), so we must keep iterating after the probe and only stop once
@@ -57,6 +59,7 @@ std::vector<char> suckMib(int *name, u_int namelen)
     buf.resize(sz);
     return buf;
 }
+#endif
 
 Endpoint endpointFromSockaddr(const sockaddr *sa)
 {
@@ -82,22 +85,6 @@ Endpoint endpointFromSockaddr(const sockaddr *sa)
 #endif // __NetBSD__ || __FreeBSD__
 
 namespace qiftop::backend::bsd {
-
-// Shared lookup: exact 4-tuple first, then the local 2-tuple fallback. On
-// platforms without a resolver implementation both maps are empty, so this
-// safely returns a default (invalid) Attribution.
-BsdSocketResolver::Attribution
-BsdSocketResolver::lookup(L4Proto proto, const Endpoint &local,
-                          const Endpoint &remote) const
-{
-    if (auto it = m_exact.constFind(flowKeyExact(proto, local, remote));
-        it != m_exact.constEnd())
-        return it.value();
-    if (auto it = m_local.constFind(flowKeyLocal(proto, local));
-        it != m_local.constEnd())
-        return it.value();
-    return {};
-}
 
 #if defined(__NetBSD__)
 
@@ -144,8 +131,7 @@ QHash<quint64, qint32> buildSocketPid()
 
 void BsdSocketResolver::refresh()
 {
-    m_exact.clear();
-    m_local.clear();
+    m_index.clear();
 
     const QHash<qint32, ProcessInfo> pidInfo   = buildPidInfo();
     const QHash<quint64, qint32>     socketPid = buildSocketPid();
@@ -185,15 +171,7 @@ void BsdSocketResolver::refresh()
                 reinterpret_cast<const sockaddr *>(&pcb.ki_src));
             const Endpoint remote = endpointFromSockaddr(
                 reinterpret_cast<const sockaddr *>(&pcb.ki_dst));
-            if (local.address.isNull())
-                continue;
-
-            const Attribution attr{infoIt.value(), ContainerInfo{}};
-            if (!remote.address.isNull() && remote.port != 0)
-                m_exact.insert(flowKeyExact(pl.proto, local, remote), attr);
-            const QString lk = flowKeyLocal(pl.proto, local);
-            if (!m_local.contains(lk))
-                m_local.insert(lk, attr);
+            m_index.add(pl.proto, local, remote, Attribution{infoIt.value(), ContainerInfo{}});
         }
     }
 }
@@ -213,10 +191,36 @@ void BsdSocketResolver::refresh()
 // Reading another process's fds requires privilege; qiftop's capture already
 // runs as root (for /dev/bpf), so the resolver sees every process.
 
+namespace {
+
+// Read a sysctl table into `buf`, which only ever grows and is reused: this
+// runs once per process, many times a second while connections are churning.
+//
+// KERN_PROC_FILEDESC doesn't fail when the buffer is short, it silently leaves
+// records out. So a nearly full buffer also counts as too small.
+std::span<const char> readMib(int *name, u_int namelen, std::vector<char> &buf)
+{
+    constexpr size_t kMinSize  = 256 * 1024;
+    constexpr size_t kMaxSize  = 256 * 1024 * 1024;
+    constexpr size_t kHeadroom = 2 * sizeof(struct kinfo_file);
+    if (buf.size() < kMinSize)
+        buf.resize(kMinSize);
+    for (;;) {
+        size_t sz = buf.size();
+        const int rc = sysctl(name, namelen, buf.data(), &sz, nullptr, 0);
+        if (rc == 0 && sz + kHeadroom <= buf.size())
+            return {buf.data(), sz};
+        if ((rc != 0 && errno != ENOMEM) || buf.size() >= kMaxSize)
+            return {}; // typically ESRCH: the process just exited
+        buf.resize(buf.size() * 2);
+    }
+}
+
+} // namespace
+
 void BsdSocketResolver::refresh()
 {
-    m_exact.clear();
-    m_local.clear();
+    m_index.clear();
 
     // 0. Enumerate jails (jid → name) so jailed processes can be tagged with a
     //    ContainerInfo{runtime="jail"}. jail_get with a "lastjid" in-param walks
@@ -248,7 +252,7 @@ void BsdSocketResolver::refresh()
     QHash<qint32, Attribution> pidAttr;
     {
         int mib[3] = {CTL_KERN, KERN_PROC, KERN_PROC_PROC};
-        const std::vector<char> buf = suckMib(mib, 3);
+        const auto buf = readMib(mib, 3, m_buf);
         const char *p = buf.data();
         const char *end = p + buf.size();
         while (p + static_cast<long>(sizeof(int)) <= end) {
@@ -256,6 +260,9 @@ void BsdSocketResolver::refresh()
             const int sz = kp->ki_structsize;
             if (sz <= 0)
                 break;
+            p += sz;
+            if (kp->ki_stat == SZOMB) // exited: has no sockets left
+                continue;
             Attribution a;
             a.process.pid  = static_cast<qint32>(kp->ki_pid);
             a.process.uid  = static_cast<quint32>(kp->ki_ruid);
@@ -266,7 +273,6 @@ void BsdSocketResolver::refresh()
                 a.container.name    = jailNames.value(kp->ki_jid);
             }
             pidAttr.insert(a.process.pid, a);
-            p += sz;
         }
     }
 
@@ -275,7 +281,7 @@ void BsdSocketResolver::refresh()
     for (auto it = pidAttr.constBegin(); it != pidAttr.constEnd(); ++it) {
         const qint32 pid = it.key();
         int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_FILEDESC, pid};
-        const std::vector<char> buf = suckMib(mib, 4);
+        const auto buf = readMib(mib, 4, m_buf);
         if (buf.empty())
             continue;
         const char *p = buf.data();
@@ -302,15 +308,7 @@ void BsdSocketResolver::refresh()
                 reinterpret_cast<const sockaddr *>(&kf->kf_sa_local));
             const Endpoint remote = endpointFromSockaddr(
                 reinterpret_cast<const sockaddr *>(&kf->kf_sa_peer));
-            if (local.address.isNull())
-                continue;
-
-            const Attribution &attr = it.value();
-            if (!remote.address.isNull() && remote.port != 0)
-                m_exact.insert(flowKeyExact(proto, local, remote), attr);
-            const QString lk = flowKeyLocal(proto, local);
-            if (!m_local.contains(lk))
-                m_local.insert(lk, attr);
+            m_index.add(proto, local, remote, it.value());
         }
     }
 }

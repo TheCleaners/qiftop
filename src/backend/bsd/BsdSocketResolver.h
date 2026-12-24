@@ -1,9 +1,8 @@
 #pragma once
 
-#include <QHash>
+#include <vector>
 
-#include "backend/Connection.h"
-#include "backend/ProcessResolver.h" // ProcessInfo, ContainerInfo
+#include "backend/bsd/BsdFlowOwner.h"
 
 namespace qiftop::backend::bsd {
 
@@ -22,25 +21,19 @@ namespace qiftop::backend::bsd {
 // unattributed). See docs/PORTABILITY.md §7.7.
 class BsdSocketResolver {
 public:
-    // Process + (optional) container attribution for one flow.
-    struct Attribution {
-        ProcessInfo   process;
-        ContainerInfo container;
-    };
-
     // Rebuild the maps from a fresh set of sysctls. Cheap enough to call once
     // per snapshot tick; the cost amortises against the conntrack-free design.
     void refresh();
 
-    // Exact 4-tuple match first, then the local 2-tuple fallback. Returns a
-    // default Attribution (invalid process/container) when the flow can't be
-    // attributed.
-    [[nodiscard]] Attribution lookup(L4Proto proto, const Endpoint &local,
-                                     const Endpoint &remote) const;
+    [[nodiscard]] OwnerMatch lookup(L4Proto proto, const Endpoint &local,
+                                    const Endpoint &remote) const
+    {
+        return m_index.lookup(proto, local, remote);
+    }
 
 private:
-    QHash<QString, Attribution> m_exact;
-    QHash<QString, Attribution> m_local;
+    SocketIndex       m_index; // stays empty where refresh() is a stub
+    std::vector<char> m_buf;   // sysctl scratch space, kept between refreshes
 };
 
 } // namespace qiftop::backend::bsd

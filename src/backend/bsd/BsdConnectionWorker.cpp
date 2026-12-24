@@ -32,6 +32,15 @@ constexpr qint64 kFlowTtlMs      = 30000; // prune flows unseen this long
 constexpr int    kMaxFlows       = 16384; // hard cap on tracked flows
 constexpr int    kSnapshotCap    = 4096;  // top-N by bytes per emitted snapshot
 
+// A socket-table refresh costs a few sysctls over every open file. Under
+// connection churn, space the extra ones so they use at most ~1/5 of a core.
+constexpr qint64 kMinRefreshGapMs     = 1;
+constexpr qint64 kRefreshGapPerCost   = 5;
+
+// UDP has no SYN to mark a new connection. After this much silence, a send may
+// come from another process that was given the same port.
+constexpr qint64 kUdpReuseIdleMs      = 2000;
+
 // Read an L4 (TCP/UDP) port pair from the start of the transport header.
 bool readPorts(const quint8 *p, quint32 avail, quint16 *sport, quint16 *dport)
 {
@@ -210,6 +219,10 @@ void BsdConnectionWorker::start()
 
     m_timer = new QTimer(this);
     connect(m_timer, &QTimer::timeout, this, &BsdConnectionWorker::emitSnapshot);
+    m_newFlowTimer = new QTimer(this);
+    m_newFlowTimer->setSingleShot(true);
+    m_newFlowTimer->setTimerType(Qt::PreciseTimer);
+    connect(m_newFlowTimer, &QTimer::timeout, this, &BsdConnectionWorker::resolveNewFlows);
     m_timer->start(1000);
     emitSnapshot();
 }
@@ -219,9 +232,12 @@ void BsdConnectionWorker::stop()
     if (m_timer) {
         m_timer->stop();
         m_timer = nullptr;
+        m_newFlowTimer->stop();
+        m_newFlowTimer = nullptr;
     }
     closeCaptures();
     m_flows.clear();
+    m_newFlows.clear();
 }
 
 void BsdConnectionWorker::setPollIntervalMs(int ms)
@@ -261,6 +277,41 @@ void BsdConnectionWorker::onReadable(int fd)
     std::pair<BsdConnectionWorker *, const CaptureHandle *> ctx{this, target};
     pcap_dispatch(target->pcap, -1, &Trampoline::cb,
                   reinterpret_cast<u_char *>(&ctx));
+    resolveNewFlows();
+}
+
+void BsdConnectionWorker::refreshOwners()
+{
+    QElapsedTimer cost;
+    cost.start();
+    m_resolver.refresh();
+    m_refreshCostUs = cost.nsecsElapsed() / 1000;
+    m_sinceRefresh.start();
+}
+
+void BsdConnectionWorker::resolveNewFlows()
+{
+    if (m_newFlows.isEmpty())
+        return;
+    if (!m_timer || !m_timer->isActive()) { // paused: stay idle
+        m_newFlows.clear();
+        return;
+    }
+    const qint64 gapMs = std::max(kMinRefreshGapMs,
+                                  kRefreshGapPerCost * m_refreshCostUs / 1000);
+    if (m_sinceRefresh.isValid() && m_sinceRefresh.elapsed() < gapMs) {
+        if (!m_newFlowTimer->isActive())
+            m_newFlowTimer->start(static_cast<int>(gapMs - m_sinceRefresh.elapsed()));
+        return;
+    }
+    refreshOwners();
+    for (const QString &key : std::as_const(m_newFlows)) {
+        if (auto it = m_flows.find(key); it != m_flows.end()) {
+            --it->eagerLookupsLeft;
+            it->owner.update(m_resolver.lookup(it->proto, it->local, it->remote));
+        }
+    }
+    m_newFlows.clear();
 }
 
 void BsdConnectionWorker::handlePacket(const CaptureHandle &h, const quint8 *data,
@@ -378,7 +429,19 @@ void BsdConnectionWorker::handlePacket(const CaptureHandle &h, const quint8 *dat
     FlowAcc &acc = it.value();
     if (isTx) { acc.txBytes += wireLen; ++acc.txPackets; }
     else      { acc.rxBytes += wireLen; ++acc.rxPackets; }
-    acc.lastSeenMs = QDateTime::currentMSecsSinceEpoch();
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+    const bool resumed = proto == L4Proto::Udp && isTx && ls && acc.lastSeenMs != 0
+                      && nowMs - acc.lastSeenMs > kUdpReuseIdleMs;
+    acc.lastSeenMs = nowMs;
+
+    if (pureSyn || resumed) {
+        acc.owner.reset();
+        acc.eagerLookupsLeft = FlowAcc::kEagerLookups;
+    }
+    // The first packets of a flow each get a chance: an accepted connection has
+    // no socket yet when its SYN arrives. Forwarded flows have no owner here.
+    if (acc.eagerLookupsLeft > 0 && (ls || ld) && !acc.owner.settled(proto))
+        m_newFlows.insert(key);
 
     // A SYN-without-ACK identifies the initiator: if its source is this host
     // we opened the connection (outbound); otherwise the peer did (inbound).
@@ -390,7 +453,8 @@ void BsdConnectionWorker::handlePacket(const CaptureHandle &h, const quint8 *dat
 void BsdConnectionWorker::emitSnapshot()
 {
     refreshLocalState();
-    m_resolver.refresh(); // rebuild socket→process map for this tick
+    refreshOwners();
+    m_newFlows.clear(); // this pass covers them
 
     const qint64 now = QDateTime::currentMSecsSinceEpoch();
     QList<Connection> out;
@@ -418,9 +482,9 @@ void BsdConnectionWorker::emitSnapshot()
             ? a.observedDir
             : qiftop::heuristics::inferDirection(
                   c, m_localAddrs, m_loopbackAddrs, m_ephLow, m_ephHigh);
-        const auto attr = m_resolver.lookup(c.proto, c.local, c.remote);
-        c.process   = attr.process;
-        c.container = attr.container;
+        a.owner.update(m_resolver.lookup(c.proto, c.local, c.remote));
+        c.process   = a.owner.get().process;
+        c.container = a.owner.get().container;
         out.append(std::move(c));
         ++it;
     }
