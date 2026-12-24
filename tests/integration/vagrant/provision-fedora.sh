@@ -24,6 +24,7 @@ dnf -y --setopt=install_weak_deps=False install \
     libnl3-devel libnfnetlink-devel libnetfilter_conntrack-devel \
     iproute iputils nmap-ncat conntrack-tools \
     rpm-build \
+    clang bpftool libbpf-devel \
     moby-engine \
     podman netavark \
     rsync python3 \

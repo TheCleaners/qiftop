@@ -78,22 +78,31 @@ die()  { echo "harness: $1" >&2; exit 70; }
 # Set QIFTOP_AGENT_RPM_DIR to a dir containing qiftop-agent-*.rpm to opt in.
 install_agent() {
     if [[ -n "${QIFTOP_AGENT_RPM_DIR:-}" ]]; then
-        local rpm
+        local rpm libs
         rpm="$(ls "${QIFTOP_AGENT_RPM_DIR}"/qiftop-agent-*.rpm 2>/dev/null | head -1 || true)"
         [[ -n "$rpm" ]] \
             || die "QIFTOP_AGENT_RPM_DIR=${QIFTOP_AGENT_RPM_DIR} but no qiftop-agent-*.rpm there"
-        echo "harness: installing qiftop-agent via rpm: $rpm"
+        # The agent links libqiftop.so.0, which ships in its own package.
+        libs="$(ls "${QIFTOP_AGENT_RPM_DIR}"/qiftop-libs-*.rpm 2>/dev/null | head -1 || true)"
+        [[ -n "$libs" ]] \
+            || die "QIFTOP_AGENT_RPM_DIR=${QIFTOP_AGENT_RPM_DIR} but no qiftop-libs-*.rpm there"
+        echo "harness: installing qiftop-agent via rpm: $rpm (+ $libs)"
         # remove-then-install so a rebuilt SAME-version rpm is actually
         # reinstalled (dnf install of an already-present version is a
         # no-op) AND both scriptlets (postun on remove, post on install)
         # get exercised every run.
-        sudo dnf -y remove qiftop-agent >/dev/null 2>&1 || true
-        sudo dnf -y --setopt=install_weak_deps=False install "$rpm" >/dev/null \
+        sudo dnf -y remove qiftop-agent qiftop-libs >/dev/null 2>&1 || true
+        sudo dnf -y --setopt=install_weak_deps=False install "$libs" "$rpm" >/dev/null \
             || die "dnf install of $rpm failed"
     else
-        echo "harness: installing qiftop-agent component from ${BUILD_DIR}"
-        sudo cmake --install "$BUILD_DIR" --component qiftop-agent --prefix /usr >/dev/null \
-            || die "cmake --install of qiftop-agent failed (is the target built?)"
+        # The agent links libqiftop.so.0, so its runtime component goes in too.
+        local comp
+        for comp in libqiftop qiftop-agent; do
+            echo "harness: installing ${comp} component from ${BUILD_DIR}"
+            sudo cmake --install "$BUILD_DIR" --component "$comp" --prefix /usr >/dev/null \
+                || die "cmake --install of ${comp} failed (is the target built?)"
+        done
+        sudo ldconfig
     fi
 }
 
@@ -112,13 +121,16 @@ selinux_report() {
         echo "harness: ausearch not present; cannot audit SELinux (auditd installed?)" >&2
         return 0
     fi
-    denials="$(sudo ausearch -m avc,user_avc -ts "${AUDIT_SINCE:-recent}" 2>/dev/null \
-        | grep -i 'qiftop' || true)"
+    # --input-logs: without a tty (ctest) ausearch reads stdin instead of the
+    # audit logs and blocks forever. "(nft)" is the unit's ExecStartPre helper,
+    # which systemd execs under that comm.
+    denials="$(sudo ausearch --input-logs -m avc,user_avc -ts "${AUDIT_SINCE:-recent}" \
+        </dev/null 2>/dev/null | grep -iE 'qiftop|comm="\(?nft\)?"' || true)"
     if [[ -n "$denials" ]]; then
         echo "harness: ==== SELinux AVC denials involving qiftop ====" >&2
         echo "$denials" >&2
         echo "harness: =============================================" >&2
-        echo "harness: (inspect with: sudo ausearch -m avc -ts recent | audit2allow -R)" >&2
+        echo "harness: (inspect with: sudo ausearch --input-logs -m avc -ts recent | audit2allow -R)" >&2
         return 1
     fi
     echo "harness: SELinux audit clean — no qiftop AVC denials since ${AUDIT_SINCE:-recent}"
@@ -175,6 +187,39 @@ for _ in $(seq 1 30); do
     sleep 0.3
 done
 [[ $ready -eq 1 ]] || die "agent did not answer GetConnections after restart"
+
+# The conntrack shim (ExecStartPre) is best-effort too: a denied nft leaves the
+# unit running but IPv6 flows can go missing. Assert its table exists.
+if [[ -x /usr/sbin/nft ]]; then
+    if ! sudo nft list table inet qiftop >/dev/null 2>&1; then
+        echo "FAIL: nft is installed but the unit did not create 'inet qiftop'" >&2
+        sudo journalctl -u "$SVC" -n 20 --no-pager -o cat | grep -i nft >&2 || true
+        selinux_report || true
+        exit 1
+    fi
+    echo "harness: conntrack shim table installed by the unit"
+else
+    echo "harness: nft not installed; conntrack shim not checked"
+fi
+
+# eBPF birth attribution under the unit's sandbox. It is skip-safe by design,
+# so a hardening directive or missing capability that blocks bpf() degrades
+# SILENTLY to conntrack-only; only the capability token shows it. Assert it
+# whenever this build embeds the program and the kernel ships BTF.
+if [[ -f "$(find "$BUILD_DIR" -name birth.skel.h -print -quit)" \
+      && -r /sys/kernel/btf/vmlinux ]]; then
+    if ! sudo busctl --system get-property "$BUS_NAME" "$IFACE_PATH" \
+            "$IFACE_IFACE" Capabilities 2>/dev/null | grep -q '"birth-attribution"'; then
+        echo "FAIL: eBPF is built in and the kernel has BTF, but the systemd agent" >&2
+        echo "      does not advertise birth-attribution — the unit's sandbox or" >&2
+        echo "      capability set is blocking the program load/attach." >&2
+        selinux_report || true
+        exit 1
+    fi
+    echo "harness: agent advertises birth-attribution (eBPF loaded in the sandbox)"
+else
+    echo "harness: eBPF birth not checked (not built in, or kernel has no BTF)"
+fi
 
 # Sanity: without netns-scan the agent cannot attribute container flows, so
 # a failure below would be misleading. Surface it as a skip.

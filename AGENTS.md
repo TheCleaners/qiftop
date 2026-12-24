@@ -370,6 +370,7 @@ older agents. Tokens currently emitted:
 | `process-attribution` | Resolver chain provides per-flow PID / comm / uid (Linux `SockDiagResolver`). UI-visible once `ConnectionDtoV2` lands. |
 | `container-attribution` | Resolver chain provides per-PID container runtime + id + name (Linux `CgroupClassifier`). |
 | `container-chain`     | Resolver chain exposes the full OUTER→INNER container nesting via `ProcessResolver::resolveContainerChainForPid` (Linux `CgroupClassifier`). Single-attribution consumers can ignore this and keep calling `resolveContainerForPid`. |
+| `birth-attribution`   | The eBPF socket-birth program is loaded and feeding the resolver chain (Linux `BpfBirthSource`, §8b), so flows of already-exited processes can still attribute. Absent ⇒ conntrack+sock_diag only. Informational; clients need not gate on it. |
 | `netns-scan`          | Resolver chain dumps sock_diag in every non-host network namespace (Linux `NetnsScanner`, requires `CAP_SYS_ADMIN`). |
 | `process-attribution-wire` | `ConnectionDto` carries `pid`, `uid`, `comm` populated server-side. Implies the agent has a `process-attribution`-capable resolver wired. Mirror token so non-resolver-aware clients gate UI on this rather than poking attribution fields blindly. |
 | `container-attribution-wire` | `ConnectionDto` carries `containerRuntime`, `containerId`, `containerName` populated server-side. Implies `container-attribution` resolver capability. |
@@ -933,7 +934,7 @@ are an integration-tier follow-up, not part of the pure `bench/` set.
    CI runner with `CAP_NET_ADMIN` or a privileged container.
 3. **Tier-2 attribution: more runtimes.** Docker + rootful podman + k3d +
    naked k8s (k0s) runners shipped (`tests/integration/attribution/runners/`).
-   Only docker + podman run in CI on push-to-main / dispatch / release —
+   Only docker + podman run in CI on push-to-master / dispatch / release —
    k3d/k8s are local-only via the Vagrant harness (cold bring-up is
    several minutes; the chain shapes are pinned by Tier-1 unit fixtures).
    cri-o runner still pending — the probe binary contract is reusable,
@@ -1038,7 +1039,7 @@ non-gating (`continue-on-error`), configure/autogen-only, and routed through
 `scripts/run-clang-tidy.sh` so PRs get signal without surprise red lights.
 
 `.github/workflows/integration.yml` runs the Tier-2 attribution
-runners (docker + podman only) on push-to-main / dispatch / release.
+runners (docker + podman only) on push-to-master / dispatch / release.
 k3d and k8s runners exist but only run locally via the Vagrant
 harness — cold bring-up is 3–4 min each and the chain shapes are
 already pinned by Tier-1 unit tests
@@ -1151,15 +1152,19 @@ now encodes/works around):
   walks the `Networks` map first, then falls back to the top-level field.
   The devbox's older docker populated the top-level field, so this only
   surfaced in the VM.
-* **`qiftop-agent` has a `POST_BUILD` cpack hook that regenerates BOTH
-  `.deb`s**, which needs the `qiftop` GUI binary on disk. Under Ninja's
-  parallel scheduling the hook can fire the moment the agent links —
-  before the GUI target finishes — so a fresh `cmake --build --target
-  qiftop-agent` fails with `file INSTALL cannot find …/qiftop`. Both
-  driver scripts therefore build the **`qiftop` GUI target to completion
-  FIRST**, then the agent + probe. (On an incremental tree where the GUI
-  already exists, as on the devbox, the ordering is moot — which is why
-  this only bit on the VM's clean build.)
+* **`qiftop-agent` has a `POST_BUILD` cpack hook that regenerates ALL the
+  `.deb`s** (`QIFTOP_AUTO_PACKAGE`), so every packaged binary must already be
+  linked when it fires. `CMakeLists.txt` therefore makes the agent depend on
+  `qiftop`, `nqiftop` and `check_qiftop` while the hook is enabled; without
+  that, clean parallel builds fail with `file INSTALL cannot find …`. **A new
+  packaged executable must be added to that list.**
+* **The agent links `libqiftop.so.0`, a separate component/package.** The
+  runner installs `libqiftop` along with `qiftop-agent` (both the
+  `cmake --install` and the `.rpm` path); the agent alone dies at startup with
+  a loader error.
+
+It also asserts the `birth-attribution` token (§8b) and, when `nft` is present,
+the unit's `inet qiftop` conntrack-shim table. Both fail silently in the unit.
 
 ### 6.5c The Fedora SELinux VM
 
@@ -1189,7 +1194,8 @@ Ubuntu path is byte-for-byte unchanged):
 
 * `QIFTOP_AGENT_RPM_DIR=<dir>` → install the agent from `<dir>/qiftop-agent-*.rpm`.
 * `QIFTOP_SELINUX_AUDIT=1` → after the attribution assertion, `ausearch
-  -m avc` for **qiftop** denials since the agent started. Under the
+  --input-logs -m avc` (without `--input-logs` it blocks on stdin under
+  ctest) for **qiftop** and unit-spawned `nft` denials since the agent started. Under the
   default `unconfined_service_t` domain (we ship no SELinux policy
   module yet) there should be **zero** — so a hit means the agent
   tripped SELinux. A clean run is the reassuring answer ("qiftop runs
@@ -1203,7 +1209,8 @@ Ubuntu path is byte-for-byte unchanged):
 SELinux enforcing is inherently a **VM-only** thing — GitHub Actions
 containers share the host kernel and can't `setenforce`, so there is no
 CI job for this; validate in the Fedora VM. The box defaults to
-`generic/fedora41` (good rsync/libvirt compat) and is overridable via
+Fedora's official 44 cloud image (fetched by URL with a pinned checksum;
+the Vagrant catalogue has no current Fedora libvirt box) and is overridable via
 `QIFTOP_FEDORA_BOX`. Multi-machine note: the machines are now named
 `ubuntu` / `fedora`; an old unnamed `default` VM from before this split
 can be dropped with `vagrant destroy default`.
@@ -1568,11 +1575,18 @@ has none. This is augmenting, not a capture replacement.
   yields births from the rest (`start()` succeeds if ≥1 probe attaches; logs
   `attached N/M probes`). Load stays whole-object (CO-RE relocation/verification
   is per-object — if that fails nothing is attachable). `decodeBirth` is
-  unit-tested with hand-built events (`test_birth_decode`, no kernel). The remaining **factory wiring** — construct
-  `BpfBirthResolver` FIRST in `createProcessResolver`, point a `BpfBirthReader`
-  at its `onBirth`, `setLoaded(true)` on a successful attach, advertise the
-  `birth-attribution` token — lands in a follow-up PR. `BirthCache` /
-  `BpfBirthResolver` (the transport-neutral cores, `src/backend/`) already exist.
+  unit-tested with hand-built events (`test_birth_decode`, no kernel).
+* **Factory wiring** — `createProcessResolver` adds
+  `backend/linux/BpfBirthSource.h` FIRST in the composite. It owns a
+  `BpfBirthReader` plus the transport-neutral `BpfBirthResolver`
+  (`src/backend/`), feeds births into `onBirth`, and calls `setLoaded(true)`
+  only after a successful attach, which is what makes the chain advertise the
+  `birth-attribution` token. A failed `initialize()` leaves it out of the chain.
+* **The systemd sandbox can disable it silently.** Because loading is
+  skip-safe, a unit change that blocks `bpf()` (seccomp, capabilities) only
+  shows up as a missing `birth-attribution` token. The unit's `CAP_SYS_ADMIN`
+  covers `CAP_BPF`/`CAP_PERFMON`; `run-systemd-dbus.sh` asserts the token
+  whenever the program is built in and the kernel has BTF (§6.5b).
 * **PID-reuse guard serves GONE pids.** `BpfBirthResolver`'s guard rejects a
   cached birth only when a DIFFERENT live process now holds the pid
   (`live != 0 && live != captured`). A gone pid (`live == 0`) is STILL served:
