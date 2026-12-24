@@ -71,7 +71,15 @@ jobs:
             libnl-3-dev libnl-route-3-dev \
             libnetfilter-conntrack-dev \
             libncurses-dev \
+            clang libbpf-dev \
             file fakeroot lintian desktop-file-utils appstream
+          # bpftool has no standalone package on 24.04; it ships in the
+          # linux-tools package matching the running kernel. Unlike ci.yml this
+          # is NOT best-effort: releases must include eBPF birth attribution
+          # (enforced by "Verify eBPF is in the packages" below).
+          sudo apt-get install -y --no-install-recommends \
+            linux-tools-common "linux-tools-$(uname -r)"
+          sudo bpftool version
 
       - name: Configure
         # project() VERSION in CMakeLists.txt is the single source of truth
@@ -119,6 +127,17 @@ jobs:
         run: |
           cpack -G DEB -V
           ls -la *.deb
+
+      - name: Verify eBPF is in the packages
+        # A missing BPF toolchain silently disables the feature at configure
+        # time. The program lives in libqiftop, whose package depends on libbpf
+        # only when it is built in (the agent may not link libbpf directly).
+        working-directory: build
+        run: |
+          if ! dpkg-deb -f libqiftop0_*.deb Depends | grep -q libbpf1; then
+            echo "::error::libqiftop0 was built without eBPF birth attribution"
+            exit 1
+          fi
 
       - name: Validate desktop entries + AppStream metainfo
         run: |
@@ -231,6 +250,7 @@ jobs:
               qt6-qtbase-devel qt6-qtbase-private-devel mesa-libGL-devel \
               libnl3-devel libnfnetlink-devel libnetfilter_conntrack-devel \
               ncurses-devel \
+              clang bpftool libbpf-devel \
               dbus-daemon systemd shadow-utils
             # Build in a CONTAINER-LOCAL directory (/build-rpm), NOT inside the
             # bind-mounted /src. With an in-mount build dir, cmake configure
@@ -254,6 +274,10 @@ jobs:
             # job builds all targets the same way.
             cmake --build /build-rpm --parallel
             ( cd /build-rpm && cpack -G RPM -V )
+            # Fail rather than ship without eBPF birth attribution: the
+            # library package only requires libbpf when it is built in.
+            rpm -qpR /build-rpm/qiftop-libs-[0-9]*.rpm | grep -q "^libbpf\.so" \
+              || { echo "::error::qiftop-libs was built without eBPF birth attribution"; exit 1; }
             rm -rf /src/build-rpm && mkdir -p /src/build-rpm
             cp /build-rpm/*.rpm /src/build-rpm/
             ls -la /src/build-rpm/*.rpm
