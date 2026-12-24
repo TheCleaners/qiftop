@@ -5,13 +5,13 @@ name: integration
 #
 # Deliberately NOT triggered on pull_request or feature-branch push — it's
 # slow and the runners shell out to docker. Triggered ONLY on:
-#   - push to main
+#   - push to master
 #   - manual workflow_dispatch
 #   - release publication
 
 on:
   push:
-    branches: [main]
+    branches: [master]
   workflow_dispatch:
   release:
     types: [published]

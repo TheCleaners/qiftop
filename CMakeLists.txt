@@ -706,10 +706,10 @@ set(CPACK_DEBIAN_QIFTOP-AGENT_PACKAGE_DEPENDS    "libc6, libnl-3-200, libnl-rout
 # still installs on hosts that don't have it (the unit fails the
 # ExecStartPre silently in that case and you just don't get v6 visibility).
 #
-# libbpf is the runtime for the OPTIONAL eBPF socket-birth attribution path
-# (better attribution of short-lived processes). It is a Recommends, NOT a
-# Depends: the agent runs fine conntrack-only when libbpf or kernel BTF is
-# absent — so we never make the default install fail for want of it.
+# libbpf is the runtime for the OPTIONAL eBPF socket-birth attribution path.
+# When the program is built in (QIFTOP_HAVE_BPF) the binaries LINK libbpf, so
+# dpkg-shlibdeps adds the hard Depends by itself. Without kernel BTF or
+# privileges the agent still runs, conntrack-only.
 set(CPACK_DEBIAN_QIFTOP-AGENT_PACKAGE_RECOMMENDS "nftables, libbpf1")
 set(CPACK_DEBIAN_QIFTOP-AGENT_DESCRIPTION
 "Privileged DBus agent for qiftop.
@@ -894,6 +894,15 @@ cpack_add_component(check-qiftop
 option(QIFTOP_AUTO_PACKAGE
     "Run cpack -G DEB automatically after each build" ON)
 if(QIFTOP_AUTO_PACKAGE AND TARGET qiftop-agent)
+    # cpack installs EVERY component, so all packaged binaries must exist
+    # before the hook runs. Without this ordering a clean parallel build (or
+    # `--target qiftop-agent`) fires cpack before e.g. check_qiftop is linked
+    # and fails with "file INSTALL cannot find". Add new packaged targets here.
+    foreach(_pkg_target IN ITEMS qiftop nqiftop check_qiftop)
+        if(TARGET ${_pkg_target})
+            add_dependencies(qiftop-agent ${_pkg_target})
+        endif()
+    endforeach()
     add_custom_command(TARGET qiftop-agent POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E echo "[qiftop] regenerating .deb packages"
         COMMAND ${CMAKE_CPACK_COMMAND} -G DEB

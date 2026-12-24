@@ -99,7 +99,7 @@ sudo ctest --test-dir build -L attribution-integration --output-on-failure -V
 ## CI
 
 `.github/workflows/integration.yml` runs the docker runner on
-`push to main` + `workflow_dispatch` + published releases ONLY. It is
+`push to master` + `workflow_dispatch` + published releases ONLY. It is
 deliberately NOT triggered on every PR / feature-branch push — runners
 take minutes and require docker daemon access.
 

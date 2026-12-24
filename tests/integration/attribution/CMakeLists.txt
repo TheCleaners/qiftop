@@ -4,7 +4,7 @@
 # the platform is Linux. The probe binary is NOT registered with ctest by
 # default — it is driven by the shell runners under runners/, themselves
 # invoked manually from the devbox (scripts/integration-test.sh) or by
-# .github/workflows/integration.yml on push-to-main / release / dispatch.
+# .github/workflows/integration.yml on push-to-master / release / dispatch.
 #
 # Rationale: probe needs CAP_NET_ADMIN + CAP_SYS_ADMIN AND a working
 # container runtime to do anything meaningful, so wiring it into the

@@ -1,6 +1,6 @@
 [Unit]
 Description=qiftop privileged network statistics agent
-Documentation=https://github.com/ines/qiftop
+Documentation=https://github.com/TheCleaners/qiftop
 
 [Service]
 Type=dbus
