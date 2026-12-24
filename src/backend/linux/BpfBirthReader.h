@@ -7,6 +7,8 @@
 #include <thread>
 #include <vector>
 
+#include <QString>
+
 #include "backend/BirthCache.h"
 
 // Forward-declare the libbpf + generated-skeleton types so this header stays
@@ -47,9 +49,15 @@ public:
 
     [[nodiscard]] bool running() const { return m_running.load(); }
 
+    // Why start() returned false, in words an admin can act on.
+    [[nodiscard]] QString failureReason() const { return m_failure; }
+
 private:
     static int onRingEvent(void *ctx, void *data, size_t size); // ring_buffer_sample_fn
     void       drainLoop();
+    // Open + load the program; without its IPv6 probes if `skipIpv6`.
+    // Returns 0 or a negative errno.
+    int        loadProgram(bool skipIpv6);
 
     Sink              m_sink;
     qiftop_birth     *m_skel = nullptr;
@@ -59,6 +67,7 @@ private:
     std::atomic<bool> m_stop{false};
     std::atomic<bool> m_running{false};
     long              m_clkTck = 0;
+    QString           m_failure;
 };
 
 } // namespace qiftop::backend::linuximpl

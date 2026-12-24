@@ -4,6 +4,7 @@
 #include <memory>
 
 #include "backend/BpfBirthResolver.h"
+#include "backend/linux/BirthContainerLookup.h"
 #include "backend/linux/BpfBirthReader.h"
 #include "backend/linux/ProcSnapshot.h"
 
@@ -24,7 +25,8 @@ namespace qiftop::backend::linuximpl {
 
 class BpfBirthSource final : public ProcessResolver {
 public:
-    BpfBirthSource()
+    // captureContainers=false honours a config that disables that layer.
+    explicit BpfBirthSource(bool captureContainers = true)
         : m_resolver(std::make_unique<BpfBirthResolver>(
               // PID-reuse guard probe: the live /proc field-22 starttime, in
               // the same clock-tick units BirthDecode stored at capture.
@@ -34,9 +36,17 @@ public:
     {
         // Feed each drained birth into the resolver. The reader thread owns the
         // call; BpfBirthResolver::onBirth is internally synchronised.
+        if (captureContainers)
+            m_containers = std::make_unique<BirthContainerLookup>();
         m_reader = std::make_unique<BpfBirthReader>(
             [this](const BirthKey &k, const BirthRecord &r) {
-                m_resolver->onBirth(k, r);
+                if (!m_containers) {
+                    m_resolver->onBirth(k, r);
+                    return;
+                }
+                BirthRecord withScope = r;
+                withScope.containerChain = m_containers->chainFor(r.cgroupId, r.pid);
+                m_resolver->onBirth(k, withScope);
             });
     }
 
@@ -59,6 +69,8 @@ public:
         return true;
     }
 
+    [[nodiscard]] QString failureReason() const { return m_reader->failureReason(); }
+
     [[nodiscard]] QStringList capabilities() const override
     {
         return m_resolver->capabilities();
@@ -74,19 +86,28 @@ public:
         return m_resolver->enrichPid(pid);
     }
 
-    // Birth carries no container scope — the chain's CgroupClassifier handles
-    // that on the resolved pid. Delegate (returns nullopt) so the composite
-    // falls through.
     [[nodiscard]] std::optional<ContainerInfo>
         resolveContainerForPid(qint32 pid) override
     {
         return m_resolver->resolveContainerForPid(pid);
     }
 
+    [[nodiscard]] QList<ContainerInfo>
+        resolveContainerChainForPid(qint32 pid) override
+    {
+        return m_resolver->resolveContainerChainForPid(pid);
+    }
+
+    [[nodiscard]] Direction resolveDirection(const Connection &flow) override
+    {
+        return m_resolver->resolveDirection(flow);
+    }
+
 private:
     // Declaration order matters for teardown: the reader is destroyed first
     // (reverse order) so its thread is joined before the resolver it feeds.
     std::unique_ptr<BpfBirthResolver> m_resolver;
+    std::unique_ptr<BirthContainerLookup> m_containers; // reader thread only
     std::unique_ptr<BpfBirthReader>   m_reader;
 };
 

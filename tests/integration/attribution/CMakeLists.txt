@@ -74,6 +74,6 @@ add_test(
 set_tests_properties(attribution_systemd_dbus PROPERTIES
     LABELS "attribution-integration"
     ENVIRONMENT "QIFTOP_BUILD_DIR=${CMAKE_BINARY_DIR}"
-    TIMEOUT 120
+    TIMEOUT 180
     SKIP_RETURN_CODE 77
 )

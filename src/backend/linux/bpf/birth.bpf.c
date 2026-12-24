@@ -6,7 +6,7 @@
  * processes are ~100% unattributed: the owning process has EXITED by the time
  * the ~1 s snapshot + sock_diag walk runs. This program captures the owning
  * pid + direction + 5-tuple at flow BIRTH — the instant connect()/accept()/
- * first connected UDP send fires, synchronously in the owner's context, before
+ * first UDP send fires, synchronously in the owner's context, before
  * it can die — and pushes it to userspace over a ring buffer. The userspace
  * BpfBirthResolver looks each conntrack flow up here FIRST, recovering the pid
  * sock_diag would miss. The hybrid still gets BYTES from conntrack; birth has
@@ -16,7 +16,7 @@
  * It mirrors that validated probe set, but uses BPF trampolines (fentry/fexit)
  * instead of k(ret)probes:
  *   - fexit  tcp_v{4,6}_connect → outbound TCP (port assigned by return)
- *   - fentry udp_sendmsg        → outbound UDP (connected sends only)
+ *   - fentry udp{,v6}_sendmsg   → UDP, connected and unconnected (sendto)
  *   - fexit  inet_csk_accept    → inbound  TCP (return is the child sock)
  *
  * Why fexit and not the kretprobe the bench used: fexit reads args AND the
@@ -58,23 +58,25 @@ struct {
     __uint(max_entries, 1 << 20);
 } births SEC(".maps");
 
-/* Dedup connected-UDP births: udp_sendmsg fires per send, but a flow is born
- * once per (socket, peer). Keyed by the socket COOKIE — unique for the boot,
- * never reused — not the `struct sock *`, whose slab address the next socket
- * often inherits (a per-query DNS socket would then never emit). The value is
- * the peer the birth was emitted for, so a socket re-connect()ed to a new peer
- * is a new birth. LRU bounds it; closed sockets simply age out. */
-struct udp_peer {
-    __u8  daddr[16];   /* raw skc_daddr (v4, first 4 bytes) or skc_v6_daddr */
+/* Dedup UDP births: sendmsg fires per datagram, but a flow is born once per
+ * (socket, peer). Keyed by the socket COOKIE — unique for the boot, never
+ * reused — not the `struct sock *`, whose slab address the next socket often
+ * inherits (a per-query DNS socket would then never emit). The peer is part of
+ * the key because one unconnected socket talks to many peers in turn. LRU
+ * bounds it; closed sockets simply age out. */
+struct udp_flow {
+    __u64  cookie;
+    __u8   daddr[16];  /* network order, v4 in the first 4 bytes */
     __be16 dport;
-    __u16 pad;
+    __u16  family;
+    __u32  pad;
 };
 
 struct {
     __uint(type, BPF_MAP_TYPE_LRU_HASH);
-    __uint(max_entries, 8192);
-    __type(key, __u64);
-    __type(value, struct udp_peer);
+    __uint(max_entries, 32768);
+    __type(key, struct udp_flow);
+    __type(value, __u8);
 } udp_seen SEC(".maps");
 
 static __always_inline __u16 bswap16(__u16 v)
@@ -93,6 +95,8 @@ static __always_inline void fill_meta(struct qiftop_birth_event *e,
     e->uid       = (__u32)bpf_get_current_uid_gid();
     e->proto     = proto;
     e->direction = dir;
+    /* Captured now because /proc/<pid>/cgroup is gone once the process is. */
+    e->cgroup_id = bpf_get_current_cgroup_id();
 
     /* Identity of the PROCESS, not the calling thread: /proc/<tgid>/stat
      * field 22 and /proc/<tgid>/status Name are the thread-group leader's.
@@ -104,6 +108,13 @@ static __always_inline void fill_meta(struct qiftop_birth_event *e,
     e->start_boottime_ns = BPF_CORE_READ(leader, start_boottime);
     if (BPF_CORE_READ_STR_INTO(&e->comm, leader, comm) < 0)
         bpf_get_current_comm(&e->comm, sizeof(e->comm));
+}
+
+static __always_inline __u32 sock_netns(struct sock *sk)
+{
+    if (!bpf_core_field_exists(sk->__sk_common.skc_net.net))
+        return 0; /* CONFIG_NET_NS=n */
+    return BPF_CORE_READ(sk, __sk_common.skc_net.net, ns.inum);
 }
 
 /* Fill family + the 5-tuple from a `struct sock`. local = our bound end. */
@@ -140,6 +151,7 @@ static __always_inline int emit(struct sock *sk, __u8 proto, __u8 dir)
     __builtin_memset(e, 0, sizeof(*e));
     fill_meta(e, proto, dir);
     fill_tuple(e, sk);
+    e->netns = sock_netns(sk);
     bpf_ringbuf_submit(e, 0);
     return 0;
 }
@@ -166,42 +178,119 @@ int BPF_PROG(qiftop_tcp_v6_connect, struct sock *sk, void *uaddr, int addr_len,
     return emit(sk, IPPROTO_TCP, QIFTOP_BIRTH_DIR_OUTBOUND);
 }
 
-/* --- outbound UDP: connected sends only, deduped per sock -------------- */
+/* --- UDP sends, connected and unconnected, deduped per (socket, peer) -- */
 
-/* int udp_sendmsg(struct sock *sk, struct msghdr *msg, size_t len) */
-SEC("fentry/udp_sendmsg")
-int BPF_PROG(qiftop_udp_sendmsg, struct sock *sk)
+/* `f` holds the peer; the local end comes from the sock. Inet autobind has
+ * already run, so skc_num is set even for a never-bound socket. */
+static __always_inline int emit_udp(struct sock *sk, struct udp_flow *f,
+                                    __u8 dir)
 {
-    /* Unconnected sends carry the destination in the msghdr, not the sock, and
-     * leave skc_dport == 0 — skip them; we only attribute connected UDP. */
-    __be16 dport = BPF_CORE_READ(sk, __sk_common.skc_dport);
-    if (dport == 0)
+    __u16 lport = BPF_CORE_READ(sk, __sk_common.skc_num);
+    if (f->dport == 0 || lport == 0)
         return 0;
 
-    struct udp_peer peer = {};
-    peer.dport = dport;
-    if (BPF_CORE_READ(sk, __sk_common.skc_family) == AF_INET6) {
-        BPF_CORE_READ_INTO(&peer.daddr, sk,
-                           __sk_common.skc_v6_daddr.in6_u.u6_addr8);
+    /* An unconnected socket on a privileged port is a server answering its
+     * clients (DNS, NTP, QUIC…): potentially one new peer per packet, and
+     * long-lived, so sock_diag already attributes it. Don't pay for those. */
+    if (dir == QIFTOP_BIRTH_DIR_UNKNOWN && lport < 1024)
+        return 0;
+
+    f->cookie = bpf_get_socket_cookie(sk);
+    if (bpf_map_lookup_elem(&udp_seen, f))
+        return 0; /* already emitted this (socket, peer) birth */
+
+    struct qiftop_birth_event *e =
+        bpf_ringbuf_reserve(&births, sizeof(*e), 0);
+    if (!e)
+        return 0; /* ring full: not marked seen, so the next send retries */
+    __builtin_memset(e, 0, sizeof(*e));
+    fill_meta(e, IPPROTO_UDP, dir);
+    e->netns       = sock_netns(sk);
+    e->family      = (__u8)f->family;
+    e->local_port  = lport;
+    e->remote_port = bswap16(f->dport);
+    __builtin_memcpy(e->remote_addr, f->daddr, sizeof(e->remote_addr));
+    if (f->family == AF_INET6) {
+        BPF_CORE_READ_INTO(&e->local_addr, sk,
+                           __sk_common.skc_v6_rcv_saddr.in6_u.u6_addr8);
+    } else {
+        __be32 la = BPF_CORE_READ(sk, __sk_common.skc_rcv_saddr);
+        __builtin_memcpy(e->local_addr, &la, sizeof(la));
+    }
+    bpf_ringbuf_submit(e, 0);
+
+    __u8 one = 1;
+    bpf_map_update_elem(&udp_seen, f, &one, BPF_ANY);
+    return 0;
+}
+
+/* int udp_sendmsg(struct sock *sk, struct msghdr *msg, size_t len)
+ *
+ * All IPv4 traffic, including v4-mapped sends that udpv6_sendmsg hands over
+ * from an AF_INET6 socket — whose skc_daddr/skc_rcv_saddr are valid too. An
+ * unconnected send may be a client or a server's reply, so its direction is
+ * left unknown. */
+SEC("fentry/udp_sendmsg")
+int BPF_PROG(qiftop_udp_sendmsg, struct sock *sk, struct msghdr *msg)
+{
+    struct udp_flow f = {};
+    __u8 dir = QIFTOP_BIRTH_DIR_OUTBOUND;
+    void *name = BPF_CORE_READ(msg, msg_name);
+
+    f.family = AF_INET;
+    if (name) {
+        struct qiftop_sockaddr_in sin = {};
+        if (bpf_probe_read_kernel(&sin, sizeof(sin), name) < 0)
+            return 0;
+        __builtin_memcpy(f.daddr, sin.addr, sizeof(sin.addr));
+        f.dport = sin.port;
+        dir = QIFTOP_BIRTH_DIR_UNKNOWN;
     } else {
         __be32 da = BPF_CORE_READ(sk, __sk_common.skc_daddr);
-        __builtin_memcpy(peer.daddr, &da, sizeof(da));
+        __builtin_memcpy(f.daddr, &da, sizeof(da));
+        f.dport = BPF_CORE_READ(sk, __sk_common.skc_dport);
     }
+    return emit_udp(sk, &f, dir);
+}
 
-    __u64 cookie = bpf_get_socket_cookie(sk);
-    struct udp_peer *seen = bpf_map_lookup_elem(&udp_seen, &cookie);
-    if (seen && seen->dport == peer.dport) {
-        int same = 1;
-#pragma unroll
-        for (int i = 0; i < 16; i++)
-            if (seen->daddr[i] != peer.daddr[i])
-                same = 0;
-        if (same)
-            return 0; /* already emitted this (socket, peer) birth */
+static __always_inline int is_v4_mapped(const __u8 *a)
+{
+    __u32 w[3];
+    __builtin_memcpy(w, a, sizeof(w));
+    return w[0] == 0 && w[1] == 0 && a[8] == 0 && a[9] == 0 &&
+           a[10] == 0xff && a[11] == 0xff;
+}
+
+/* int udpv6_sendmsg(struct sock *sk, struct msghdr *msg, size_t len)
+ *
+ * Native IPv6 never reaches udp_sendmsg. IPv4 destinations do (this function
+ * delegates to it), so skip them here rather than emit twice. */
+SEC("fentry/udpv6_sendmsg")
+int BPF_PROG(qiftop_udpv6_sendmsg, struct sock *sk, struct msghdr *msg)
+{
+    struct udp_flow f = {};
+    __u8 dir = QIFTOP_BIRTH_DIR_OUTBOUND;
+    void *name = BPF_CORE_READ(msg, msg_name);
+    struct qiftop_sockaddr_in6 sin6 = {};
+
+    if (name && bpf_probe_read_kernel(&sin6, sizeof(sin6), name) < 0)
+        return 0;
+    if (sin6.family == AF_INET)
+        return 0;
+
+    f.family = AF_INET6;
+    if (sin6.family == AF_INET6) {
+        __builtin_memcpy(f.daddr, sin6.addr, sizeof(sin6.addr));
+        f.dport = sin6.port;
+        dir = QIFTOP_BIRTH_DIR_UNKNOWN;
+    } else { /* no address, or AF_UNSPEC: the connected peer */
+        BPF_CORE_READ_INTO(&f.daddr, sk,
+                           __sk_common.skc_v6_daddr.in6_u.u6_addr8);
+        f.dport = BPF_CORE_READ(sk, __sk_common.skc_dport);
     }
-    bpf_map_update_elem(&udp_seen, &cookie, &peer, BPF_ANY);
-
-    return emit(sk, IPPROTO_UDP, QIFTOP_BIRTH_DIR_OUTBOUND);
+    if (is_v4_mapped(f.daddr))
+        return 0;
+    return emit_udp(sk, &f, dir);
 }
 
 /* --- inbound TCP: the freshly-accepted child sock --------------------- */

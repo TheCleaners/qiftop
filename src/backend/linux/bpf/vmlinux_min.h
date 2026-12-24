@@ -55,7 +55,20 @@ struct in6_addr {
     } in6_u;
 };
 
+struct ns_common {
+    unsigned int inum;
+};
+
+struct net {
+    struct ns_common ns;
+};
+
+typedef struct {
+    struct net *net;
+} possible_net_t;
+
 struct sock_common {
+    possible_net_t skc_net;
     __be32 skc_daddr;
     __be32 skc_rcv_saddr;
     __be16 skc_dport;
@@ -67,6 +80,13 @@ struct sock_common {
 
 struct sock {
     struct sock_common __sk_common;
+};
+
+/* msg_name was already copied into kernel memory by the time a protocol's
+ * sendmsg runs. */
+struct msghdr {
+    void *msg_name;
+    int   msg_namelen;
 };
 
 struct task_struct {
@@ -83,5 +103,19 @@ struct task_struct {
 };
 
 #pragma clang attribute pop
+
+/* UAPI socket addresses: fixed ABI layout, so no CO-RE relocation. */
+struct qiftop_sockaddr_in {
+    __u16  family;
+    __be16 port;
+    __u8   addr[4];
+};
+
+struct qiftop_sockaddr_in6 {
+    __u16  family;
+    __be16 port;
+    __be32 flowinfo;
+    __u8   addr[16];
+};
 
 #endif /* QIFTOP_VMLINUX_MIN_H */

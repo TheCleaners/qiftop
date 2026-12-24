@@ -51,6 +51,24 @@ struct BirthKey {
     };
 }
 
+// An unconnected UDP send from an unbound socket: the kernel hasn't chosen the
+// source address yet, so the birth carries 0.0.0.0 / :: as its local end.
+[[nodiscard]] inline bool isWildcardBirth(const BirthKey &k)
+{
+    return k.localAddress == QHostAddress(QHostAddress::AnyIPv4)
+        || k.localAddress == QHostAddress(QHostAddress::AnyIPv6);
+}
+
+// The key such a birth would have for this flow.
+[[nodiscard]] inline BirthKey wildcardBirthKeyOf(const Connection &c)
+{
+    BirthKey k = birthKeyOf(c);
+    k.localAddress = QHostAddress(
+        c.local.address.protocol() == QAbstractSocket::IPv6Protocol
+            ? QHostAddress::AnyIPv6 : QHostAddress::AnyIPv4);
+    return k;
+}
+
 inline size_t qHash(const BirthKey &k, size_t seed = 0) noexcept
 {
     return qHashMulti(seed,
@@ -72,8 +90,15 @@ struct BirthRecord {
     quint64   startTime = 0;          // jiffies since boot
     qint64    firstSeenMonoMs = 0;    // CLOCK_MONOTONIC ms at birth
     qint64    insertedMonoMs = 0;     // when we cached it (for TTL aging)
+    quint32   netns = 0;              // socket's netns inode (0 = unknown)
+    quint64   cgroupId = 0;           // cgroup v2 id at birth (0 = unknown)
+    // Container nesting at birth, outer → inner. Kept because the process's
+    // /proc/<pid>/cgroup disappears with it.
+    QList<ContainerInfo> containerChain;
+    bool      matched   = false;      // a conntrack flow has used this birth
+    bool      ambiguous = false;      // wildcard key claimed by several netns
 
-    [[nodiscard]] bool valid() const { return pid > 0; }
+    [[nodiscard]] bool valid() const { return pid > 0 && !ambiguous; }
 };
 
 // Bounded, TTL'd birth cache. Single-writer (the ring-buffer reader thread) /
@@ -83,7 +108,13 @@ struct BirthRecord {
 class BirthCache {
 public:
     static constexpr int   kDefaultMaxEntries = 65536; // hard cap (§8a rule 8)
-    static constexpr qint64 kDefaultTtlMs     = 30'000; // a birth never matched ages out
+    // Time since the birth was inserted or last matched a flow (see touch()).
+    // Must outlast conntrack's own linger for a closed flow (120 s for both
+    // TCP TIME_WAIT and UDP streams), or a still-listed flow whose process has
+    // exited turns unattributed again.
+    static constexpr qint64 kDefaultTtlMs     = 150'000;
+    // At the cap, births this old that never matched a flow go first.
+    static constexpr qint64 kPressureTtlMs    = 10'000;
 
     explicit BirthCache(int maxEntries = kDefaultMaxEntries,
                         qint64 ttlMs = kDefaultTtlMs)
@@ -93,19 +124,32 @@ public:
     }
 
     // Insert/replace a birth. `nowMs` is the current CLOCK_MONOTONIC ms (passed
-    // in so tests drive aging deterministically). On overflow the whole cache
-    // is cleared (clear-on-overflow per §8a rule 8 — at this scale LRU isn't
-    // worth it; the hot set repopulates from the next births). Returns true if
-    // an overflow-clear happened.
+    // in so tests drive aging deterministically). On overflow, births no flow
+    // ever matched are dropped first; if that doesn't free a quarter of the
+    // cache (so the scan can't repeat per insert) everything is cleared, per
+    // §8a rule 8. Returns true if such a full clear happened.
+    //
+    // A wildcard key says nothing about WHICH host sent the datagram, so when
+    // two network namespaces claim the same one it is marked ambiguous and
+    // attributes nobody — the next resolver answers instead of a guess.
     bool insert(const BirthKey &key, const BirthRecord &rec, qint64 nowMs)
     {
         bool cleared = false;
         if (!m_map.contains(key) && m_map.size() >= m_maxEntries) {
-            m_map.clear();
-            cleared = true;
+            evictUnmatched(nowMs);
+            if (m_map.size() > qint64(m_maxEntries) * 3 / 4) {
+                m_map.clear();
+                cleared = true;
+            }
         }
         BirthRecord r = rec;
         r.insertedMonoMs = nowMs;
+        if (isWildcardBirth(key)) {
+            const auto old = m_map.constFind(key);
+            if (old != m_map.constEnd() && nowMs - old->insertedMonoMs <= m_ttlMs
+                && (old->ambiguous || old->netns != r.netns))
+                r.ambiguous = true;
+        }
         m_map.insert(key, r);
         return cleared;
     }
@@ -128,6 +172,24 @@ public:
                                                   qint64 nowMs) const
     {
         return find(birthKeyOf(flow), nowMs);
+    }
+
+    // A live conntrack flow just used this birth: restart its TTL, so it lasts
+    // as long as the flow stays listed.
+    void touch(const BirthKey &key, qint64 nowMs)
+    {
+        if (auto it = m_map.find(key); it != m_map.end()) {
+            it->insertedMonoMs = nowMs;
+            it->matched        = true;
+        }
+    }
+
+    // The pid now belongs to another process: stop attributing this flow, but
+    // keep its direction, which stays true regardless.
+    void forgetPid(const BirthKey &key)
+    {
+        if (auto it = m_map.find(key); it != m_map.end())
+            it->pid = 0;
     }
 
     // Drop a consumed/stale birth (e.g. once a flow it matched has closed).
@@ -157,6 +219,14 @@ public:
     [[nodiscard]] qint64 ttlMs() const { return m_ttlMs; }
 
 private:
+    void evictUnmatched(qint64 nowMs)
+    {
+        m_map.removeIf([&](const auto &it) {
+            const qint64 age = nowMs - it.value().insertedMonoMs;
+            return age > m_ttlMs || (!it.value().matched && age > kPressureTtlMs);
+        });
+    }
+
     QHash<BirthKey, BirthRecord> m_map;
     int    m_maxEntries;
     qint64 m_ttlMs;

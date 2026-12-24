@@ -90,8 +90,9 @@ private slots:
         r.onBirth(birthKeyOf(mkFlow(5000)), mkRec(4242, "curl", 99));
 
         QCOMPARE(r.resolvePid(mkFlow(5000)), qint32(0));
-        // And the stale entry was evicted, so a second call is also a miss.
-        QCOMPARE(r.cacheSize(), 0);
+        // The pid is forgotten for good, but who opened the flow is still true.
+        QCOMPARE(r.resolvePid(mkFlow(5000)), qint32(0));
+        QCOMPARE(r.resolveDirection(mkFlow(5000)), Direction::Outbound);
     }
 
     // enrichPid sits FIRST in the composite, so it needs the same PID-reuse
@@ -155,7 +156,7 @@ private slots:
 
         now = 1000 + BirthCache::kDefaultTtlMs - 1;
         QCOMPARE(r.resolvePid(mkFlow(5000)), qint32(4242)); // within TTL
-        now = 1000 + BirthCache::kDefaultTtlMs + 1;
+        now += BirthCache::kDefaultTtlMs + 1; // the hit above restarted the TTL
         QCOMPARE(r.resolvePid(mkFlow(5000)), qint32(0));     // expired
     }
 
@@ -189,6 +190,82 @@ private slots:
         QVERIFY(chain.capabilities().contains(QStringLiteral("birth-attribution")));
         QVERIFY(chain.capabilities().contains(QStringLiteral("process-attribution")));
         Q_UNUSED(birthRaw);
+    }
+
+    // A flow that stays listed keeps its attribution past the TTL.
+    void listedFlowOutlivesTtl()
+    {
+        qint64 now = 0;
+        BpfBirthResolver r([](qint32){ return quint64(0); }, [&now]{ return now; });
+        r.setLoaded(true);
+        r.onBirth(birthKeyOf(mkFlow(5000)), mkRec(4242, "curl", 99));
+        for (int i = 0; i < 10; ++i) {
+            now += BirthCache::kDefaultTtlMs - 1;
+            QCOMPARE(r.resolvePid(mkFlow(5000)), qint32(4242));
+        }
+    }
+
+    void unconnectedUdpMatchesByWildcard()
+    {
+        BpfBirthResolver r([](qint32){ return quint64(0); });
+        r.setLoaded(true);
+        const auto flow = mkFlow(40000, "203.0.113.7", 53, L4Proto::Udp);
+        auto rec = mkRec(888, "dig", 99);
+        rec.netns = 1;
+        r.onBirth(wildcardBirthKeyOf(flow), rec);
+        QCOMPARE(r.resolvePid(flow), qint32(888));
+        QCOMPARE(r.resolvePid(mkFlow(40001, "203.0.113.7", 53, L4Proto::Udp)), qint32(0));
+
+        // Same port reused in the same netns: the newer process owns it.
+        auto newer = mkRec(889, "dig", 100);
+        newer.netns = 1;
+        r.onBirth(wildcardBirthKeyOf(flow), newer);
+        QCOMPARE(r.resolvePid(flow), qint32(889));
+
+        // Another netns claims the same key: can't tell them apart → nobody,
+        // and it stays that way when either sends again.
+        auto other = mkRec(900, "dig", 101);
+        other.netns = 2;
+        r.onBirth(wildcardBirthKeyOf(flow), other);
+        QCOMPARE(r.resolvePid(flow), qint32(0));
+        r.onBirth(wildcardBirthKeyOf(flow), other);
+        QCOMPARE(r.resolvePid(flow), qint32(0));
+
+        // An exact birth still wins.
+        r.onBirth(birthKeyOf(flow), newer);
+        QCOMPARE(r.resolvePid(flow), qint32(889));
+    }
+
+    void directionOnlyFromTcpBirths()
+    {
+        BpfBirthResolver r;
+        auto in = mkRec(1, "sshd", 9);
+        in.direction = Direction::Inbound;
+        r.onBirth(birthKeyOf(mkFlow(5000)), in);
+        QCOMPARE(r.resolveDirection(mkFlow(5000)), Direction::Unknown); // not loaded
+        r.setLoaded(true);
+        QCOMPARE(r.resolveDirection(mkFlow(5000)), Direction::Inbound);
+        QCOMPARE(r.resolveDirection(mkFlow(5001)), Direction::Unknown);
+        const auto udp = mkFlow(5000, "1.1.1.1", 443, L4Proto::Udp);
+        r.onBirth(birthKeyOf(udp), mkRec(2, "quic", 9));
+        QCOMPARE(r.resolveDirection(udp), Direction::Unknown);
+    }
+
+    void containerServedOnlyOnceProcessIsGone()
+    {
+        quint64 live = 99;
+        BpfBirthResolver r([&live](qint32){ return live; });
+        r.setLoaded(true);
+        auto rec = mkRec(4242, "curl", 99);
+        rec.containerChain = {{QStringLiteral("kubernetes"), QStringLiteral("pod"), {}},
+                              {QStringLiteral("containerd"), QStringLiteral("cid"), {}}};
+        r.onBirth(birthKeyOf(mkFlow(5000)), rec);
+        QVERIFY(!r.resolveContainerForPid(4242));   // alive: CgroupClassifier's job
+        live = 0;
+        QCOMPARE(r.resolveContainerForPid(4242)->runtime, QStringLiteral("containerd"));
+        QCOMPARE(r.resolveContainerChainForPid(4242).size(), 2);
+        live = 12345;                                // recycled
+        QVERIFY(!r.resolveContainerForPid(4242));
     }
 
     void udpBirthResolves()

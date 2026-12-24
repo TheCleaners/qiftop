@@ -12,6 +12,7 @@ add_library(backend_linux STATIC
     NetnsScanner.cpp
     ProcDetails.cpp
     BpfBirthReader.cpp
+    BirthContainerLookup.cpp
 )
 
 target_include_directories(backend_linux

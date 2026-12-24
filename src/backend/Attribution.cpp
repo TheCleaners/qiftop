@@ -51,6 +51,10 @@ void attributeFlows(QList<Connection> &flows,
     QHash<PidKey, QList<ContainerInfo>>   chainByPid;
 
     for (auto &c : flows) {
+        // 0. A direction the resolver witnessed beats one inferred from ports.
+        if (const Direction d = resolver->resolveDirection(c); d != Direction::Unknown)
+            c.direction = d;
+
         // 1. Process attribution. resolvePid is the cheap socket-table
         //    lookup; enrichPid does the expensive /proc reads and is
         //    memoised per tick by (pid, starttime).

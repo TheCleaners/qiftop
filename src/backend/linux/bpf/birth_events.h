@@ -23,7 +23,8 @@
 /*
  * One captured socket birth, pushed through the ring buffer. Addresses are RAW
  * NETWORK-ORDER bytes (v4 occupies [0..4), v6 the full 16); ports are HOST
- * order. `start_boottime_ns` is task->start_boottime (the field /proc/<pid>/stat
+ * order. local_addr is all-zero for an UNCONNECTED UDP send from an unbound
+ * socket: the kernel picks the source address later, per route. `start_boottime_ns` is task->start_boottime (the field /proc/<pid>/stat
  * field 22 is derived from) — the userspace reader converts it to clock ticks
  * for the PID-reuse guard (AGENTS.md §8a rule 2).
  *
@@ -33,8 +34,11 @@
 struct qiftop_birth_event {
     __u64 ts_ns;              /* bpf_ktime_get_ns() at birth (CLOCK_MONOTONIC)   */
     __u64 start_boottime_ns;  /* task->start_boottime — PID-reuse guard          */
+    __u64 cgroup_id;          /* cgroup v2 id of the calling task (0 = unknown)  */
     __u32 pid;                /* tgid (the userspace-visible PID)                */
     __u32 uid;                /* real uid of the owning task                     */
+    __u32 netns;              /* the socket's network namespace inode (0 = n/a)  */
+    __u32 _pad0;
     __u16 local_port;         /* host byte order                                */
     __u16 remote_port;        /* host byte order                                */
     __u8  proto;              /* IPPROTO_TCP (6) / IPPROTO_UDP (17)             */
