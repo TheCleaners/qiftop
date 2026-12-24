@@ -66,6 +66,7 @@ public:
             en.info.comm = rec.comm;
             en.info.uid  = rec.uid;
             en.startTime = rec.startTime;
+            en.containerChain = rec.containerChain;
             m_enrichByPid.insert(rec.pid, en);
             if (m_enrichByPid.size() > m_cache.maxEntries())
                 m_enrichByPid.clear(); // clear-on-overflow, mirrors the cache
@@ -103,10 +104,11 @@ public:
     {
         if (!m_loaded)
             return 0;
+        BirthKey key;
         std::optional<BirthRecord> rec;
         {
             std::scoped_lock lock(m_mu);
-            rec = m_cache.find(flow, m_clockMs());
+            rec = findAndTouch(flow, key);
         }
         if (!rec || !rec->valid())
             return 0;
@@ -127,7 +129,7 @@ public:
             const quint64 live = m_startTimeProbe(rec->pid);
             if (live != 0 && live != rec->startTime) {
                 std::scoped_lock lock(m_mu);
-                m_cache.remove(birthKeyOf(flow));
+                m_cache.forgetPid(key);
                 return 0;
             }
         }
@@ -170,10 +172,39 @@ public:
         return en.info;
     }
 
-    // Birth carries no container scope; the chain's CgroupClassifier handles
-    // that on the resolved pid. Return nullopt so the composite falls through.
+    // connect() vs accept() settles the direction of a TCP flow; ports only
+    // hint at it. UDP births can't tell a client from a replying server.
+    [[nodiscard]] Direction resolveDirection(const Connection &flow) override
+    {
+        if (!m_loaded || flow.proto != L4Proto::Tcp)
+            return Direction::Unknown;
+        std::scoped_lock lock(m_mu);
+        BirthKey key;
+        const auto rec = findAndTouch(flow, key);
+        return rec ? rec->direction : Direction::Unknown;
+    }
+
+    // Container scope captured at birth, served ONLY once the process is gone.
+    // While it lives, the chain's CgroupClassifier reads the current cgroup.
+    [[nodiscard]] QList<ContainerInfo>
+        resolveContainerChainForPid(qint32 pid) override
+    {
+        if (!m_loaded || pid <= 0 || !m_startTimeProbe || m_startTimeProbe(pid) != 0)
+            return {};
+        std::scoped_lock lock(m_mu);
+        const auto it = m_enrichByPid.constFind(pid);
+        return it == m_enrichByPid.constEnd() ? QList<ContainerInfo>{}
+                                              : it->containerChain;
+    }
+
     [[nodiscard]] std::optional<ContainerInfo>
-        resolveContainerForPid(qint32) override { return std::nullopt; }
+        resolveContainerForPid(qint32 pid) override
+    {
+        const auto chain = resolveContainerChainForPid(pid);
+        if (chain.isEmpty())
+            return std::nullopt;
+        return chain.last();
+    }
 
     // Prune expired births (called periodically by the reader thread).
     void prune()
@@ -189,6 +220,22 @@ public:
     }
 
 private:
+    // Exact 5-tuple first; then, for UDP, a birth whose source address the
+    // kernel hadn't chosen yet. Caller holds m_mu. `key` is set on a hit.
+    std::optional<BirthRecord> findAndTouch(const Connection &flow, BirthKey &key)
+    {
+        const qint64 now = m_clockMs();
+        key = birthKeyOf(flow);
+        auto rec = m_cache.find(key, now);
+        if (!rec && flow.proto == L4Proto::Udp) {
+            key = wildcardBirthKeyOf(flow);
+            rec = m_cache.find(key, now);
+        }
+        if (rec && !rec->ambiguous)
+            m_cache.touch(key, now);
+        return rec;
+    }
+
     static constexpr int kPruneInterval = 4096; // inserts between TTL reaps
 
     mutable std::mutex                 m_mu;
@@ -196,6 +243,7 @@ private:
     struct EnrichEntry {
         ProcessInfo info;          // comm/uid captured at birth
         quint64     startTime = 0; // the process's starttime at birth (reuse guard)
+        QList<ContainerInfo> containerChain; // scope at birth, outer → inner
     };
     QHash<qint32, EnrichEntry>         m_enrichByPid; // pid → comm/uid from birth
     std::function<quint64(qint32)>     m_startTimeProbe;

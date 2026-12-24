@@ -61,6 +61,8 @@ src/
 │   │   ├── CgroupClassifier.{h,cpp}, CgroupParse.h         # pid → container runtime/id/chain
 │   │   ├── NetnsScanner.{h,cpp}                            # per-netns socket dump (setns)
 │   │   ├── ProcDetails.{h,cpp}                             # on-demand /proc/<pid> reads
+│   │   ├── BpfBirthReader.{h,cpp}, BpfBirthSource.h, BirthDecode.h  # eBPF births → resolver (§8b)
+│   │   ├── BirthContainerLookup.{h,cpp}                    # cgroup id → container chain
 │   │   ├── ProcSnapshot.h                                  # /proc/<pid>/stat starttime parser
 │   │   └── bpf/                                            # CO-RE eBPF socket-birth program
 │   │       ├── birth.bpf.c                                 # fexit/fentry probes → ring buffer
@@ -911,8 +913,8 @@ are an integration-tier follow-up, not part of the pure `bench/` set.
 | `test_flow_topk`           | `qiftop::backend::linux::admitFlowTopK` (FlowTopK.h) — the bounded top-K-by-bytes min-heap that caps the in-process `ConntrackMonitor` snapshot at the loudest 4096 (mirrors the agent cap): below-cap keeps all, at-cap keeps the loudest regardless of arrival order, ranks by rx+tx total, strictly-greater admission (ties keep the incumbent), `cap<=0` is unbounded, and the min-heap front invariant holds after every op. Pure — no live conntrack handle. |
 | `test_services`            | `ConnectionsService` / `InterfacesService` driven in-process via the fake monitors (no real D-Bus bus): snapshot cap (4099→4096 top-by-bytes), dropped-flow skip, process/container/chain attribution, server-side direction; interface-stat caching. v0.4 §5 deep pass: a `FakeDeepWorker` proves weak (NoLocalSocket) flows are enqueued, `AttributionChanged` patches `m_last` on refine (with the real post-direction key), stale/unknown-key and no-new-info updates are dropped, and a runtime `off` hint suppresses enqueue; plus the `attribution-async-refinement` token gate. |
 | `test_deep_queue`          | `DeepAttributionQueue` discipline: dedup by key (latest generation wins, attempts carried forward), priority-by-bytes dequeue (top talkers first), hard-cap drops the quietest, `clear`, and zero-capacity keeps/admits nothing. Pure. |
-| `test_birth_cache`         | `BirthCache` (eBPF birth+conntrack hybrid): insert/find by the direction-AGNOSTIC 5-tuple `BirthKey` (matches a conntrack flow whose direction/ifIndex differ from the birth); proto-sensitive miss; TTL expiry; `prune` reaps expired; clear-on-overflow at the cap; re-inserting the same key updates in place without overflow; `remove`. Pure data structure — no kernel, births injected. |
-| `test_bpf_birth_resolver`  | `BpfBirthResolver`: inert until `setLoaded(true)` (empty caps, resolvePid=0 → clean conntrack-only chain on unsupported kernels); resolves a cached birth + enriches comm/uid from birth (no `/proc`); rejects a recycled PID via the injected starttime probe (and evicts the stale entry); **serves a GONE pid** (`live==0` → the short-lived process exited but its captured attribution is historically correct — the primary hybrid case); cache miss → 0; TTL expiry via injected clock; `enrichPid` applies the same reuse guard (serves a gone pid, drops a recycled one so the next resolver in the chain answers — `enrichRejectsRecycledPid`); UDP vs TCP tuple isolation; and the production chain shape via `CompositeResolver` (birth FIRST wins for the flow it saw, sock_diag-like stub attributes the rest, caps union includes `birth-attribution`). No kernel/BPF. |
+| `test_birth_cache`         | `BirthCache` (eBPF birth+conntrack hybrid): insert/find by the direction-AGNOSTIC 5-tuple `BirthKey` (matches a conntrack flow whose direction/ifIndex differ from the birth); proto-sensitive miss; TTL expiry; `prune` reaps expired; clear-on-overflow at the cap; re-inserting the same key updates in place without overflow; `touch` restarting the TTL; overflow dropping unmatched births first; `remove`. Pure data structure — no kernel, births injected. |
+| `test_bpf_birth_resolver`  | `BpfBirthResolver`: inert until `setLoaded(true)` (empty caps, resolvePid=0 → clean conntrack-only chain on unsupported kernels); resolves a cached birth + enriches comm/uid from birth (no `/proc`); rejects a recycled PID via the injected starttime probe (forgetting the pid but keeping the direction); **serves a GONE pid** (`live==0` → the short-lived process exited but its captured attribution is historically correct — the primary hybrid case); cache miss → 0; TTL expiry via injected clock; `enrichPid` applies the same reuse guard (serves a gone pid, drops a recycled one so the next resolver in the chain answers — `enrichRejectsRecycledPid`); UDP vs TCP tuple isolation; and the production chain shape via `CompositeResolver` (birth FIRST wins for the flow it saw, sock_diag-like stub attributes the rest, caps union includes `birth-attribution`); a listed flow outliving the TTL; the unconnected-UDP wildcard fallback incl. cross-netns ambiguity; direction from TCP births only; the birth's container chain served only once the pid is gone. No kernel/BPF. |
 | `test_birth_decode`        | `decodeBirth` (`backend/linux/BirthDecode.h`): the pure eBPF-wire-event → `BirthKey`/`BirthRecord` decoder. v4/v6 network-order bytes → `QHostAddress`; v4-mapped v6 (`::ffff:a.b.c.d`) → plain IPv4 matching the conntrack flow's `BirthKey`, while `::`, `::1` and near-misses stay IPv6; host-order ports; IANA proto → `L4Proto`; direction byte → `Direction`; `start_boottime_ns` → `/proc` field-22 clock ticks tracking `sysconf(_SC_CLK_TCK)` (100/250/1000, and 0 → 0); `ts_ns` → mono ms; comm NUL-bounded + never over-reads a full-16 unterminated comm. Hand-built events, no kernel/libbpf. |
 | `test_deep_worker`         | `ResolverDeepWorker` (v0.4 §5): retries weakly-attributed flows on a fast coalescing timer and emits exactly one `refined()` once a fake resolver finally attributes the flow (reason → Resolved), drains afterward; ages out an unresolvable flow at `deepMaxAttempts` without emitting; an inactive worker ignores enqueue; with `deepDemandNetnsScan` on it nudges the resolver's `requestDeepScan()` for flows that resist, and never does so when the flag is off. Drives a real event loop. |
 | `test_cgroup_parse`        | `classifyPathChain` + `classifyPath` synthetic-path coverage of every supported regex (docker systemd + cgroupfs + legacy, containerd, cri-o, podman rootful/rootless, lxd/lxc, nspawn, k3d nested chain, naked k8s cgroupfs/systemd drivers, /user.slice exclusion). Tier-1 regex-shape protection. |
@@ -1164,7 +1166,15 @@ now encodes/works around):
   a loader error.
 
 It also asserts the `birth-attribution` token (§8b) and, when `nft` is present,
-the unit's `inet qiftop` conntrack-shim table. Both fail silently in the unit.
+the unit's `inet qiftop` conntrack-shim table. Neither failure stops the unit.
+
+With eBPF active it additionally runs `runners/check-ebpf-birth.sh` alongside
+the container test: millisecond-lived processes (TCP, connected UDP and
+`sendto()`, each over IPv4 and IPv6; an accepted connection; a `--rm`
+container) talk to a peer in a throwaway netns, and after they are dead the
+agent must still report their name, pid, TCP direction and container. TCP rows
+are re-checked 40 s later. It verifies the pids are gone first, so sock_diag
+can't be what passes the test. No internet needed.
 
 ### 6.5c The Fedora SELinux VM
 
@@ -1511,15 +1521,19 @@ it can die — with a CO-RE eBPF program, and looking conntrack flows up
 against those births FIRST. conntrack still provides the **bytes**; birth
 has none. This is augmenting, not a capture replacement.
 
-* **Kernel program** — `src/backend/linux/bpf/birth.bpf.c`. Four BPF
+* **Kernel program** — `src/backend/linux/bpf/birth.bpf.c`. Five BPF
   trampoline probes, mirroring the validated bench
   `bench/integration/bpf-eval/birth.bt`:
   `fexit/tcp_v{4,6}_connect` (outbound TCP — at RETURN the ephemeral
   source port is assigned; the `inet_sock_set_state` SYN_SENT tracepoint
-  fires too early and reports `local_port=0`), `fentry/udp_sendmsg`
-  (outbound connected UDP, deduped per (socket COOKIE, peer) in an LRU map —
-  never the `struct sock *`, whose slab address the next socket inherits, and
-  a socket re-`connect()`ed to a new peer is a new birth),
+  fires too early and reports `local_port=0`), `fentry/udp_sendmsg` +
+  `fentry/udpv6_sendmsg` (UDP; native IPv6 never reaches `udp_sendmsg`, while
+  v4-mapped sends go through both, so the v6 probe skips them). UDP is deduped
+  per (socket COOKIE, peer) in an LRU map — never the `struct sock *`, whose
+  slab address the next socket inherits. The peer comes from `msg_name` for an
+  unconnected `sendto()`, else from the sock. Unconnected sends from a local
+  port < 1024 are skipped: those are servers answering clients, long-lived
+  (sock_diag has them) and potentially one new peer per packet. And
   `fexit/inet_csk_accept` (inbound TCP — the return value is the child
   sock). `inet_csk_accept`'s prototype changed in 6.10 (4 args → `(sk,
   struct proto_accept_arg *)`), so that program takes the raw `ctx` and
@@ -1586,7 +1600,32 @@ has none. This is augmenting, not a capture replacement.
   `BpfBirthReader` plus the transport-neutral `BpfBirthResolver`
   (`src/backend/`), feeds births into `onBirth`, and calls `setLoaded(true)`
   only after a successful attach, which is what makes the chain advertise the
-  `birth-attribution` token. A failed `initialize()` leaves it out of the chain.
+  `birth-attribution` token. A failed `initialize()` leaves it out of the chain,
+  and a root process logs one `qWarning` with the reason
+  (`BpfBirthReader::failureReason()`: no BTF, not permitted, program rejected,
+  nothing attachable); unprivileged frontends only log it under `--verbose`.
+  Loading is retried without the two IPv6 probes, whose target functions don't
+  exist on a kernel built without IPv6.
+* **Unconnected UDP uses a wildcard key.** At `sendto()` time an unbound socket
+  has no source address, so the birth's local end is `0.0.0.0` / `::`. The
+  resolver tries the exact 5-tuple, then `wildcardBirthKeyOf(flow)` (UDP only).
+  The event carries the socket's netns inode: if two namespaces claim the same
+  wildcard key it becomes ambiguous and attributes nobody.
+* **Birth lifetime.** The TTL (`BirthCache::kDefaultTtlMs`, 150 s) must exceed
+  conntrack's 120 s linger for closed flows, and restarts whenever a listed
+  flow matches, so a flow doesn't lose its process while still on screen. At
+  the cap, never-matched births older than 10 s are dropped before resorting to
+  clear-on-overflow.
+* **Direction.** `ProcessResolver::resolveDirection()` returns the witnessed
+  direction for TCP births (connect vs accept); `attributeFlows` lets it
+  override the port heuristic. UDP births never set it — a `sendto()` may be a
+  server's reply. It survives PID reuse, so a row's key doesn't flip.
+* **Container of an exited process.** The event carries the cgroup v2 id;
+  `backend/linux/BirthContainerLookup` turns it into a path on the reader thread
+  (`open_by_handle_at`, needs `CAP_DAC_READ_SEARCH`; cached per id, falling back
+  to `/proc/<pid>/cgroup`) and classifies it like `CgroupClassifier`. The
+  resolver serves that chain ONLY when the pid is gone; a live process's current
+  cgroup is `CgroupClassifier`'s job. Skipped when `container=false`.
 * **The systemd sandbox can disable it silently.** Because loading is
   skip-safe, a unit change that blocks `bpf()` (seccomp, capabilities) only
   shows up as a missing `birth-attribution` token. The unit's `CAP_SYS_ADMIN`

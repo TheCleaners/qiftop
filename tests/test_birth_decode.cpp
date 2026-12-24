@@ -38,6 +38,42 @@ class TestBirthDecode : public QObject
     }
 
 private slots:
+    void carriesNetnsAndCgroup()
+    {
+        auto e = v4Tcp();
+        e.netns     = 4026531840u;
+        e.cgroup_id = 0x1234567890ULL;
+        const DecodedBirth d = decodeBirth(e, 100, 0);
+        QCOMPARE(d.rec.netns, 4026531840u);
+        QCOMPARE(d.rec.cgroupId, quint64(0x1234567890ULL));
+    }
+
+    // An all-zero local address must decode to the key a flow lookup builds.
+    void unboundLocalMatchesWildcardKey()
+    {
+        auto e = v4Tcp();
+        e.proto = 17;
+        std::memset(e.local_addr, 0, sizeof(e.local_addr));
+        Connection c;
+        c.proto  = L4Proto::Udp;
+        c.local  = {QHostAddress(QStringLiteral("192.168.1.10")), 54321};
+        c.remote = {QHostAddress(QStringLiteral("93.184.216.34")), 443};
+        const auto k4 = decodeBirth(e, 100, 0).key;
+        QVERIFY(isWildcardBirth(k4));
+        QVERIFY(k4 == wildcardBirthKeyOf(c));
+        QCOMPARE(qHash(k4), qHash(wildcardBirthKeyOf(c)));
+
+        e.family = AF_INET6;
+        std::memset(e.remote_addr, 0, sizeof(e.remote_addr));
+        e.remote_addr[0] = 0xfd; e.remote_addr[15] = 1;
+        c.local.address  = QHostAddress(QStringLiteral("fd00::2"));
+        c.remote.address = QHostAddress(QStringLiteral("fd00::1"));
+        const auto k6 = decodeBirth(e, 100, 0).key;
+        QVERIFY(isWildcardBirth(k6));
+        QVERIFY(k6 == wildcardBirthKeyOf(c));
+        QCOMPARE(qHash(k6), qHash(wildcardBirthKeyOf(c)));
+    }
+
     void v4OutboundTcp()
     {
         const DecodedBirth d = decodeBirth(v4Tcp(), /*clkTck*/ 100, /*nowMonoMs*/ 999);

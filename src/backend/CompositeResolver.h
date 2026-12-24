@@ -3,6 +3,7 @@
 #include <memory>
 #include <vector>
 
+#include "Connection.h"
 #include "ProcessResolver.h"
 
 namespace qiftop::backend {
@@ -94,6 +95,15 @@ public:
             if (!chain.isEmpty()) return chain;
         }
         return {};
+    }
+
+    [[nodiscard]] Direction resolveDirection(const Connection &flow) override
+    {
+        for (auto &c : m_children) {
+            const Direction d = c->resolveDirection(flow);
+            if (d != Direction::Unknown) return d;
+        }
+        return Direction::Unknown;
     }
 
 private:

@@ -19,6 +19,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the eBPF program loads — so a kernel without BPF/BTF degrades cleanly to the
   existing conntrack-only attribution. The CO-RE program and its loader are
   wired in on Linux; the agent advertises `birth-attribution` when active.
+  It covers TCP in both directions and UDP over IPv4 and IPv6, including
+  unconnected `sendto()`; keeps a flow's process for as long as the flow is
+  listed; reports the container of a process that has already exited; and uses
+  the observed direction of TCP connections instead of guessing from ports.
+  When a kernel can't run it, the agent logs why at startup.
 - **Runtime attribution-eagerness controls in the GUI & TUI.** The agent's
   runtime eagerness override (added earlier in this cycle) now has a front end:
   the GUI gains an "Attribution:" toolbar dropdown (Default / Off / Balanced /

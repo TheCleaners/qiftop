@@ -7,7 +7,8 @@
 
 #include <optional>
 
-struct Connection;  // forward-decl breaks the cycle with Connection.h
+struct Connection;  // forward-decls break the cycle with Connection.h
+enum class Direction : quint8;
 
 namespace qiftop::backend {
 
@@ -302,6 +303,14 @@ public:
     {
         if (auto ci = resolveContainerForPid(pid)) return { *ci };
         return {};
+    }
+
+    // Which end opened `flow`, when this resolver KNOWS it (it saw the
+    // connect() or accept()). Unknown — the default — means "no better than
+    // the port heuristic", and the caller keeps what it inferred.
+    [[nodiscard]] virtual Direction resolveDirection(const Connection &)
+    {
+        return Direction{}; // Direction::Unknown (incomplete enum here)
     }
 };
 

@@ -68,8 +68,23 @@ readonly CONN_IFACE="org.qiftop.NetworkAgent1.Connections"
 readonly IFACE_PATH="/org/qiftop/NetworkAgent1/Interfaces"
 readonly IFACE_IFACE="org.qiftop.NetworkAgent1.Interfaces"
 
-skip() { echo "harness: $1; SKIPPING" >&2; exit 77; }
+skip() { echo "harness: $1; SKIPPING" >&2; birth_join || exit 1; exit 77; }
 die()  { echo "harness: $1" >&2; exit 70; }
+
+# The short-lived-process check runs alongside the container test. Its verdict
+# counts even when the container test has to skip.
+BIRTH_PID=""
+BIRTH_LOG=""
+birth_join() {
+    [[ -n "$BIRTH_PID" ]] || return 0
+    local rc=0
+    wait "$BIRTH_PID" || rc=$?
+    BIRTH_PID=""
+    cat "$BIRTH_LOG"
+    rm -f "$BIRTH_LOG"
+    [[ $rc -eq 0 ]] || echo "FAIL: short-lived processes were not attributed (rc=$rc)" >&2
+    return "$rc"
+}
 
 # Install the agent either from a freshly-built .rpm (Fedora SELinux VM
 # path) or via `cmake --install` (default Ubuntu path). The rpm path
@@ -217,6 +232,14 @@ if [[ -f "$(find "$BUILD_DIR" -name birth.skel.h -print -quit)" \
         exit 1
     fi
     echo "harness: agent advertises birth-attribution (eBPF loaded in the sandbox)"
+    if command -v ip >/dev/null 2>&1; then
+        BIRTH_LOG="$(mktemp)"
+        QIFTOP_BIRTH_IMAGE="$IMAGE" \
+            "$(dirname "${BASH_SOURCE[0]}")/check-ebpf-birth.sh" >"$BIRTH_LOG" 2>&1 &
+        BIRTH_PID=$!
+    else
+        echo "harness: iproute2 missing; short-lived processes not checked"
+    fi
 else
     echo "harness: eBPF birth not checked (not built in, or kernel has no BTF)"
 fi
@@ -246,7 +269,11 @@ TARGET_IP="$(getent ahostsv4 "$TARGET_HOST" 2>/dev/null | awk '{print $1; exit}'
 [[ -n "$TARGET_IP" ]] || skip "could not resolve ${TARGET_HOST} to an IPv4 address"
 
 # --- bring up a container holding ONE long-lived external flow ------------
-cleanup() { docker rm -f "$NAME" >/dev/null 2>&1 || true; rm -f "${JSON_FILE:-}"; }
+cleanup() {
+    [[ -n "$BIRTH_PID" ]] && kill "$BIRTH_PID" 2>/dev/null || true
+    docker rm -f "$NAME" >/dev/null 2>&1 || true
+    rm -f "${JSON_FILE:-}" "${BIRTH_LOG:-}"
+}
 trap cleanup EXIT
 
 # `sleep <big> | nc <ip> 22` keeps nc's stdin open (never EOFs) so the
@@ -355,7 +382,8 @@ for _ in $(seq 1 40); do
             && [[ -s "$JSON_FILE" ]]; then
         if out="$(parse_and_check "$JSON_FILE")"; then
             echo "harness: $out"
-            echo "PASS: systemd agent attributed the container flow over DBus"
+            echo "harness: systemd agent attributed the container flow over DBus"
+            birth_join || exit 1
             # Attribution worked; now make sure SELinux didn't merely *warn*
             # while letting it through (gated; no-op off the Fedora path).
             if ! selinux_report; then
@@ -364,6 +392,7 @@ for _ in $(seq 1 40); do
                      "adjustment before it can run confined." >&2
                 exit 1
             fi
+            echo "PASS"
             exit 0
         fi
         last="$out"

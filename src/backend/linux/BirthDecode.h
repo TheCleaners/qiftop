@@ -77,6 +77,8 @@ decodeBirth(const qiftop_birth_event &e, long clkTck, qint64 nowMonoMs)
 
     d.rec.pid = static_cast<qint32>(e.pid);
     d.rec.uid = e.uid;
+    d.rec.netns    = e.netns;
+    d.rec.cgroupId = e.cgroup_id;
 
     const auto *comm = reinterpret_cast<const char *>(e.comm);
     d.rec.comm = QString::fromUtf8(comm,

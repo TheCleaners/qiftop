@@ -137,6 +137,39 @@ private slots:
         QCOMPARE(cache.find(flow, 1200)->pid, qint32(2));
     }
 
+    void touchKeepsAMatchedBirthAlive()
+    {
+        BirthCache cache(100, 5000);
+        const auto flow = mkFlow(L4Proto::Udp, "10.0.0.1", 5000, "1.1.1.1", 443);
+        cache.insert(birthKeyOf(flow), mkRec(7, "x", 1), 1000);
+        cache.touch(birthKeyOf(flow), 5000);
+        QVERIFY(cache.find(flow, 9999).has_value());    // 5 s from the touch
+        QVERIFY(!cache.find(flow, 10001).has_value());
+    }
+
+    // Conntrack lists a closed flow for up to 120 s; the birth must outlast it.
+    void defaultTtlOutlastsConntrackLinger()
+    {
+        QVERIFY(BirthCache::kDefaultTtlMs > 120'000);
+    }
+
+    void overflowPrefersDroppingUnmatchedBirths()
+    {
+        BirthCache cache(/*maxEntries=*/4, /*ttlMs=*/100000);
+        const auto key = [](quint16 port) {
+            return birthKeyOf(mkFlow(L4Proto::Tcp, "10.0.0.1", port, "2.2.2.2", 9));
+        };
+        for (quint16 p = 1; p <= 4; ++p)
+            cache.insert(key(p), mkRec(p, "a", p), 1000);
+        cache.touch(key(1), 1000);
+        const qint64 later = 1000 + BirthCache::kPressureTtlMs + 1;
+        QVERIFY(!cache.insert(key(5), mkRec(5, "e", 5), later));
+        QCOMPARE(cache.size(), 2);
+        QVERIFY(cache.find(key(1), later).has_value());  // listed flow kept
+        QVERIFY(cache.find(key(5), later).has_value());
+        QVERIFY(!cache.find(key(2), later).has_value());
+    }
+
     void removeDropsEntry()
     {
         BirthCache cache;

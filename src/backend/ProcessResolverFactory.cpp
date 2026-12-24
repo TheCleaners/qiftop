@@ -28,6 +28,7 @@
 #  endif
 #  ifdef QIFTOP_HAVE_BPF
 #    include "linux/BpfBirthSource.h"
+#    include <unistd.h>
 #  endif
 #endif
 
@@ -56,13 +57,20 @@ createProcessResolver(const ProcessResolverConfig &cfg)
     // program can't load/attach (no BTF / trampolines / CAP_BPF) the source's
     // initialize() returns false and we just don't add it (conntrack-only).
     if (cfg.processAttribution) {
-        auto r = std::make_unique<linuximpl::BpfBirthSource>();
+        auto r = std::make_unique<linuximpl::BpfBirthSource>(cfg.containerAttribution);
         if (r->initialize()) {
             qCInfo(lcVerbose) << "ProcessResolverFactory: BpfBirthSource added (eBPF birth, first)";
             composite->add(std::move(r));
         } else {
-            qCInfo(lcVerbose) << "ProcessResolverFactory: eBPF birth unavailable "
-                                 "(no BTF/trampoline/CAP_BPF) — conntrack-only attribution";
+            // Everything still works, just worse, so say why once — but not to
+            // unprivileged frontends, where it is expected.
+            const QString msg = QStringLiteral(
+                "eBPF birth attribution is off: %1. Connections of short-lived "
+                "processes may show no process.").arg(r->failureReason());
+            if (::geteuid() == 0)
+                qWarning().noquote() << msg;
+            else
+                qCInfo(lcVerbose).noquote() << msg;
         }
     }
 #  endif

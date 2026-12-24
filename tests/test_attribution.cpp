@@ -71,6 +71,10 @@ public:
         return {};
     }
 
+    Direction resolveDirection(const Connection &flow) override
+    { return directionByLocalPort.value(flow.local.port, Direction::Unknown); }
+    QHash<quint16, Direction> directionByLocalPort;
+
     void setCapabilities(QStringList c) { m_caps = std::move(c); }
     void setProcessForLocalPort(quint16 p, ProcessInfo info)
     {
@@ -119,6 +123,21 @@ Connection makeFlow(quint16 localPort)
 class TestAttribution : public QObject {
     Q_OBJECT
 private slots:
+    // A witnessed direction overrides the inferred one, even with no pid;
+    // "unknown" leaves the inferred one alone.
+    void witnessedDirectionWins()
+    {
+        FakeResolver r;
+        r.directionByLocalPort.insert(1, Direction::Inbound);
+        Connection a, b;
+        a.local.port = 1; a.direction = Direction::Outbound;
+        b.local.port = 2; b.direction = Direction::Outbound;
+        QList<Connection> flows{a, b};
+        qiftop::backend::attributeFlows(flows, &r, {});
+        QCOMPARE(flows[0].direction, Direction::Inbound);
+        QCOMPARE(flows[1].direction, Direction::Outbound);
+    }
+
     void nullResolverIsNoop()
     {
         QList<Connection> flows = { makeFlow(8080), makeFlow(8081) };

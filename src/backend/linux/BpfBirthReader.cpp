@@ -5,6 +5,7 @@
 #include <cerrno>
 #include <cstdarg>
 #include <cstdio>
+#include <cstring>
 #include <ctime>
 #include <mutex>
 #include <unistd.h>
@@ -13,6 +14,7 @@
 #include <bpf/libbpf.h>
 
 #include <QElapsedTimer>
+#include <QStringList>
 
 #include "backend/linux/BirthDecode.h"
 #include "backend/linux/bpf/birth_events.h"
@@ -61,6 +63,23 @@ BpfBirthReader::~BpfBirthReader()
     stop();
 }
 
+int BpfBirthReader::loadProgram(bool skipIpv6)
+{
+    m_skel = qiftop_birth__open();
+    if (!m_skel)
+        return errno ? -errno : -EINVAL;
+    if (skipIpv6) {
+        bpf_program__set_autoload(m_skel->progs.qiftop_tcp_v6_connect, false);
+        bpf_program__set_autoload(m_skel->progs.qiftop_udpv6_sendmsg, false);
+    }
+    const int err = qiftop_birth__load(m_skel);
+    if (err != 0) {
+        qiftop_birth__destroy(m_skel);
+        m_skel = nullptr;
+    }
+    return err;
+}
+
 bool BpfBirthReader::start()
 {
     if (m_running.load())
@@ -69,17 +88,28 @@ bool BpfBirthReader::start()
     static std::once_flag once;
     std::call_once(once, [] { libbpf_set_print(libbpfPrint); });
 
-    m_skel = qiftop_birth__open();
-    if (!m_skel) {
-        qCWarning(lcVerbose) << "bpf birth: skeleton open failed "
-                                "(no kernel BTF / libbpf?) — conntrack-only";
+    if (::access("/sys/kernel/btf/vmlinux", R_OK) != 0) {
+        m_failure = QStringLiteral("the kernel has no BTF type information "
+                                   "(needs CONFIG_DEBUG_INFO_BTF=y)");
         return false;
     }
-    if (qiftop_birth__load(m_skel) != 0) {
-        qCWarning(lcVerbose) << "bpf birth: program load failed "
-                                "(kernel BTF / verifier?) — conntrack-only";
-        qiftop_birth__destroy(m_skel);
-        m_skel = nullptr;
+
+    // Loading is all-or-nothing, and fails if a traced function doesn't exist.
+    // Kernels without IPv6 lack two of them, so retry with the IPv4 probes.
+    int err = loadProgram(/*skipIpv6=*/false);
+    if (err != 0 && err != -EPERM) {
+        err = loadProgram(/*skipIpv6=*/true);
+        if (err == 0)
+            qInfo() << "eBPF birth attribution covers IPv4 only: "
+                       "the kernel did not accept the IPv6 probes";
+    }
+    if (err != 0) {
+        m_failure = (err == -EPERM)
+            ? QStringLiteral("not permitted to load BPF programs "
+                             "(needs root or CAP_BPF + CAP_PERFMON)")
+            : QStringLiteral("the kernel rejected the program (%1); it may be too old "
+                             "or lack BPF trampoline support")
+                  .arg(QString::fromLocal8Bit(std::strerror(-err)));
         return false;
     }
 
@@ -90,30 +120,38 @@ bool BpfBirthReader::start()
     // is necessarily whole-object — CO-RE relocation/verification is per-object;
     // if THAT fails nothing is attachable anyway.)
     int total = 0;
+    int attachErr = 0;
+    QStringList failed;
     bpf_program *prog = nullptr;
     bpf_object__for_each_program(prog, m_skel->obj) {
+        if (!bpf_program__autoload(prog))
+            continue;
         ++total;
         bpf_link *link = bpf_program__attach(prog);
         if (!link) {
-            qCWarning(lcVerbose).noquote()
-                << "bpf birth: probe" << QString::fromUtf8(bpf_program__name(prog))
-                << "attach failed — skipped (other probes continue)";
+            attachErr = errno;
+            failed << QString::fromUtf8(bpf_program__name(prog));
             continue;
         }
         m_links.push_back(link);
     }
     if (m_links.empty()) {
-        qCWarning(lcVerbose) << "bpf birth: no probes attached "
-                                "(CAP_BPF / CONFIG_FUNCTION_TRACER?) — conntrack-only";
+        m_failure = QStringLiteral("no probe could be attached (%1); the kernel "
+                                   "needs CONFIG_FUNCTION_TRACER=y")
+                        .arg(QString::fromLocal8Bit(std::strerror(attachErr)));
         qiftop_birth__destroy(m_skel);
         m_skel = nullptr;
         return false;
     }
 
+    if (!failed.isEmpty())
+        qWarning().noquote() << "eBPF birth attribution is partial; probes not attached:"
+                             << failed.join(QStringLiteral(", "));
+
     m_rb = ring_buffer__new(bpf_map__fd(m_skel->maps.births),
                             &BpfBirthReader::onRingEvent, this, nullptr);
     if (!m_rb) {
-        qCWarning(lcVerbose) << "bpf birth: ring_buffer__new failed — conntrack-only";
+        m_failure = QStringLiteral("could not set up the event ring buffer");
         for (bpf_link *l : m_links)
             bpf_link__destroy(l);
         m_links.clear();
