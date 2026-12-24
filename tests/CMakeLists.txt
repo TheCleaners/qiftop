@@ -292,7 +292,8 @@ endif()
 # QIFTOP_BUILD_INTEGRATION_TESTS=ON. CI enables it explicitly.
 option(QIFTOP_BUILD_INTEGRATION_TESTS
        "Build integration tests (require a running session DBus)" ON)
-if(QIFTOP_BUILD_INTEGRATION_TESTS)
+# The agent is Linux-only so far; elsewhere there is nothing to spawn.
+if(QIFTOP_BUILD_INTEGRATION_TESTS AND TARGET qiftop-agent)
     qiftop_add_test(test_agent_integration test_agent_integration.cpp)
     target_link_libraries(test_agent_integration PRIVATE Qt6::DBus)
     target_compile_definitions(test_agent_integration PRIVATE

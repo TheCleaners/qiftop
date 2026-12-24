@@ -98,7 +98,7 @@ Useful overrides:
 | `CMAKE_BUILD_TYPE`              | (empty) | `Debug`, `Release`, `RelWithDebInfo`.                |
 | `CMAKE_INSTALL_PREFIX`          | `/usr/local` | Where `cmake --install` lands. Use `/usr` for `.deb`. |
 | `QIFTOP_BUILD_TESTS`            | `ON`    | Build the QtTest suite under `tests/`. |
-| `QIFTOP_BUILD_INTEGRATION_TESTS` | `ON`   | Include the session-bus `test_agent_integration` test. Only matters when tests are enabled. |
+| `QIFTOP_BUILD_INTEGRATION_TESTS` | `ON`   | Include the session-bus `test_agent_integration` test. Only matters when tests are enabled; ignored where the agent isn't built (non-Linux). |
 | `QIFTOP_BUILD_TUI`              | `ON`    | Build `nqiftop` when ncursesw is found (`libncurses-dev` / `ncurses-devel`). |
 | `QIFTOP_BUILD_DEMO`             | `OFF`   | Build the synthetic GUI/TUI demo harnesses under `docs/demo/`. |
 | `QIFTOP_BUILD_ATTRIBUTION_INTEGRATION` | `OFF` | Build Tier-2 runtime attribution tests. Requires root + container runtimes; leave off for normal dev. |
