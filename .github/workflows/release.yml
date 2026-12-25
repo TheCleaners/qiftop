@@ -370,10 +370,11 @@ jobs:
             if [[ "$REF" != *-* ]]; then
               echo "![qiftop demo](https://github.com/$REPO/releases/download/$MEDIA_TAG/demo.gif)"
               echo
+              echo "*Synthetic data (reserved documentation addresses and"
+              echo "\`example.*\` hostnames).*"
+              echo
             fi
-            echo "*Animated walkthrough driven by synthetic data (reserved"
-            echo "documentation addresses + \`example.*\` hostnames). Build / usage"
-            echo "docs are in the [README](https://github.com/$REPO/blob/$REF/README.md).*"
+            echo "Build and usage docs are in the [README](https://github.com/$REPO/blob/$REF/README.md)."
             echo
             echo "**Packages:** \`.deb\` (Debian/Ubuntu) and \`.rpm\` (Fedora) for \`amd64\`/\`x86_64\`."
             echo
