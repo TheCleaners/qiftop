@@ -219,7 +219,10 @@ snapshot was sent; attribution runs in between). Monitors hand it on as the
 `sampleMs` argument of `statsUpdated` / `connectionsUpdated`, and the
 aggregators compute rates from it through `SampleClock`. A `Get*()` reply has
 no stamp, so it arrives as `kUnknownAge`: shown, but never a rate baseline
-(`hasRates()` stays false until two stamped snapshots exist). This is
+(`hasRates()` stays false until two stamped snapshots exist). A flow that wasn't
+in the previous snapshot counts from zero (short flows are never listed twice),
+unless it may be an old one: after a full (4096) or empty list, or when row keys
+changed (`ConnectionAggregator::m_newRowsUnknown`). This is
 the canonical timestamp for downstream rate computation (libqiftop
 history, Prometheus exporter, alerts): it's immune to wall-clock
 jumps and to DBus delivery jitter. It is NOT comparable across agent

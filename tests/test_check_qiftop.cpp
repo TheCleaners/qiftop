@@ -81,11 +81,13 @@ private slots:
                 QString::fromLatin1(kPath),
                 QStringLiteral("org.qiftop.NetworkAgent1.Connections"),
                 QStringLiteral("ConnectionsChanged"));
-            // 4 MB/s and 2 MB/s, to the same peer.
+            // 4 MB/s and 2 MB/s, to the same peer; and 1 MB/s from a new port
+            // each time, never listed twice.
             msg << qulonglong(m_n * 100)
                 << QVariant::fromValue(ConnectionDtoList{
                        udp(40000, 10, "dig", m_n * 400'000),
-                       udp(51820, 20, "other", m_n * 200'000)});
+                       udp(51820, 20, "other", m_n * 200'000),
+                       udp(quint16(1024 + m_n), 30, "stub", 100'000)});
             QDBusConnection::sessionBus().send(msg);
         });
         m_ticks.start(100);
@@ -98,7 +100,8 @@ private slots:
         QTest::newRow("process")       << "comm=other"  << 2e6;
         QTest::newRow("other process") << "comm=dig"    << 4e6;
         QTest::newRow("local port")    << "sport=51820" << 2e6;
-        QTest::newRow("both")          << "dport=53"    << 6e6;
+        QTest::newRow("both")          << "dport=53"    << 7e6;
+        QTest::newRow("short flows")   << "comm=stub"   << 1e6;
     }
     void udpFlowsOfOnePeerAreSeparate()
     {

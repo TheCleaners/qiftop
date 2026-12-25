@@ -152,6 +152,10 @@ private:
     qint64                     m_lastElapsedMs = 0;
     qiftop::backend::SampleClock m_clock;
     bool                       m_hasRates = false;
+    // The agent and the in-process backend list at most this many flows.
+    static constexpr qsizetype kSnapshotCap = 4096;
+    // Snapshots for which a new row isn't known to be a new flow.
+    int                        m_newRowsUnknown = 0;
 
     struct Counters {
         quint64 rxBytes = 0, txBytes = 0, rxPackets = 0, txPackets = 0;

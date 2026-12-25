@@ -5,6 +5,7 @@
 #include "util/ConnectionHeuristics.h"
 
 #include <algorithm>
+#include <optional>
 #include <tuple>
 #include <utility>
 
@@ -111,6 +112,7 @@ void ConnectionAggregator::setLocalAddresses(QSet<QHostAddress> addrs)
     addrs.remove(QHostAddress(QHostAddress::LocalHostIPv6));
     if (addrs == m_localAddrs) return;
     m_localAddrs = std::move(addrs);
+    m_newRowsUnknown = 2; // directions, part of a row's key, may change with them
     if (!m_rows.isEmpty() && m_resolveEnabled && m_aliasIfaceAddrsAsLocalhost)
         emit viewDataChanged();
 }
@@ -368,6 +370,7 @@ void ConnectionAggregator::setUdpAggregateByPeer(bool v)
     if (v != m_udpAggregateByPeer) {
         m_udpMembers.clear();
         m_udpAgg.clear();
+        m_newRowsUnknown = 1; // the same flows get new keys
     }
     m_udpAggregateByPeer = v;
 }
@@ -379,6 +382,7 @@ void ConnectionAggregator::updateConnections(QList<Connection> connections, qint
     m_lastElapsedMs        = nowMs;
     const double deltaSecs = deltaMs / 1000.0;
     m_hasRates             = deltaMs > 0;
+    const qsizetype listed = connections.size();
 
     // --- compute Direction (heuristic fallback when wire says Unknown) ---
     for (Connection &c : connections) {
@@ -420,8 +424,73 @@ void ConnectionAggregator::updateConnections(QList<Connection> connections, qint
             *it = c;
     }
 
+    // What a flow had moved when the previous snapshot was taken; nothing if
+    // that can't be known. A flow that wasn't listed then has moved all its
+    // bytes since: many are over before a second snapshot could show them.
+    const auto baseline = [&](const FlowKey &k, const Connection &c,
+                              const Row *stale) -> std::optional<Counters> {
+        if (deltaMs <= 0)
+            return std::nullopt;
+        const auto of = [](const Connection &p) { return Counters{p.rxBytes, p.txBytes, 0, 0}; };
+        if (const auto p = m_prev.constFind(k); p != m_prev.constEnd())
+            return of(*p);
+        FlowKey other = k; // the same flow, its direction now known better
+        for (const Direction d : {Direction::Unknown, Direction::Outbound, Direction::Inbound}) {
+            other.direction = d;
+            if (const auto p = m_prev.constFind(other); d != k.direction && p != m_prev.constEnd())
+                return of(*p);
+        }
+        if (m_newRowsUnknown > 0)
+            return std::nullopt;
+        // Back after missing from some snapshots, unless it is a new flow with
+        // an old one's ports.
+        if (stale && c.rxBytes >= stale->current.rxBytes && c.txBytes >= stale->current.txBytes)
+            return of(stale->current);
+        return Counters{};
+    };
+
     // --- update existing rows / mark survivors as stale ---
     const qint64 windowCutoff = nowMs - m_windowMs;
+    const auto applyRates = [&](Row &r, const Connection &c, const std::optional<Counters> &from) {
+        const auto rate = [&](quint64 now, quint64 before) {
+            return now >= before ? static_cast<double>(now - before) / deltaSecs : 0.0;
+        };
+        const double rawRx = from ? rate(c.rxBytes, from->rxBytes) : 0.0;
+        const double rawTx = from ? rate(c.txBytes, from->txBytes) : 0.0;
+        r.rxRaw = rawRx;
+        r.txRaw = rawTx;
+        if (m_rateSmoothingMs > 0) {
+            if (deltaMs > 0) {
+                r.rxTarget = qiftop::heuristics::emaUpdate(
+                    r.rxTarget, rawRx, double(deltaMs), double(m_rateSmoothingMs));
+                r.txTarget = qiftop::heuristics::emaUpdate(
+                    r.txTarget, rawTx, double(deltaMs), double(m_rateSmoothingMs));
+            } else {
+                r.rxTarget = rawRx;
+                r.txTarget = rawTx;
+            }
+            const int durRise = m_pollIntervalMs > 0 ? m_pollIntervalMs : 1000;
+            const int durFall = std::max(100, durRise / 3);
+            r.rxAnimFrom    = r.rxRate;
+            r.rxAnimStartMs = nowMs;
+            r.rxAnimDurMs   = (r.rxTarget < r.rxRate) ? durFall : durRise;
+            r.txAnimFrom    = r.txRate;
+            r.txAnimStartMs = nowMs;
+            r.txAnimDurMs   = (r.txTarget < r.txRate) ? durFall : durRise;
+        } else {
+            r.rxRate    = rawRx;
+            r.txRate    = rawTx;
+            r.rxTarget  = rawRx;
+            r.txTarget  = rawTx;
+            r.rxAnimDurMs = 0;
+            r.txAnimDurMs = 0;
+        }
+        addSample(r.rxSamples, {nowMs, rawRx}, windowCutoff);
+        addSample(r.txSamples, {nowMs, rawTx}, windowCutoff);
+        r.rxSum += rawRx;
+        r.txSum += rawTx;
+        ++r.samples;
+    };
     RowUpdateRuns updatedRows;
     for (qsizetype i = 0; i < m_rows.size(); ++i) {
         Row &r = m_rows[i];
@@ -429,47 +498,7 @@ void ConnectionAggregator::updateConnections(QList<Connection> connections, qint
         auto it = incoming.constFind(k);
         if (it != incoming.constEnd()) {
             const Connection &c = it.value();
-            double rawRx = 0.0;
-            double rawTx = 0.0;
-            if (auto p = m_prev.constFind(k); deltaMs > 0 && p != m_prev.constEnd()) {
-                rawRx = c.rxBytes >= p->rxBytes
-                    ? static_cast<double>(c.rxBytes - p->rxBytes) / deltaSecs : 0.0;
-                rawTx = c.txBytes >= p->txBytes
-                    ? static_cast<double>(c.txBytes - p->txBytes) / deltaSecs : 0.0;
-            }
-            r.rxRaw = rawRx;
-            r.txRaw = rawTx;
-            if (m_rateSmoothingMs > 0) {
-                if (deltaMs > 0) {
-                    r.rxTarget = qiftop::heuristics::emaUpdate(
-                        r.rxTarget, rawRx, double(deltaMs), double(m_rateSmoothingMs));
-                    r.txTarget = qiftop::heuristics::emaUpdate(
-                        r.txTarget, rawTx, double(deltaMs), double(m_rateSmoothingMs));
-                } else {
-                    r.rxTarget = rawRx;
-                    r.txTarget = rawTx;
-                }
-                const int durRise = m_pollIntervalMs > 0 ? m_pollIntervalMs : 1000;
-                const int durFall = std::max(100, durRise / 3);
-                r.rxAnimFrom    = r.rxRate;
-                r.rxAnimStartMs = nowMs;
-                r.rxAnimDurMs   = (r.rxTarget < r.rxRate) ? durFall : durRise;
-                r.txAnimFrom    = r.txRate;
-                r.txAnimStartMs = nowMs;
-                r.txAnimDurMs   = (r.txTarget < r.txRate) ? durFall : durRise;
-            } else {
-                r.rxRate    = rawRx;
-                r.txRate    = rawTx;
-                r.rxTarget  = rawRx;
-                r.txTarget  = rawTx;
-                r.rxAnimDurMs = 0;
-                r.txAnimDurMs = 0;
-            }
-            addSample(r.rxSamples, {nowMs, rawRx}, windowCutoff);
-            addSample(r.txSamples, {nowMs, rawTx}, windowCutoff);
-            r.rxSum += rawRx;
-            r.txSum += rawTx;
-            ++r.samples;
+            applyRates(r, c, baseline(k, c, r.stale ? &r : nullptr));
 
             r.current    = c;
             r.lastSeenMs = nowMs;
@@ -536,6 +565,8 @@ void ConnectionAggregator::updateConnections(QList<Connection> connections, qint
         emit rowsAboutToBeInserted(firstNew, firstNew + int(additions.size()) - 1);
         for (const Connection &c : std::as_const(additions)) {
             Row r;
+            if (const auto from = baseline(c.flowKey(), c, nullptr))
+                applyRates(r, c, from);
             r.current    = c;
             r.lastSeenMs = nowMs;
             m_rows.append(std::move(r));
@@ -561,6 +592,11 @@ void ConnectionAggregator::updateConnections(QList<Connection> connections, qint
     }
 
     m_prev = std::move(incoming);
+    // The next snapshot's new rows may be old flows if this one was cut off, or
+    // empty because connections couldn't be read.
+    if (m_newRowsUnknown > 0) --m_newRowsUnknown;
+    if (listed == 0 || listed >= kSnapshotCap)
+        m_newRowsUnknown = std::max(m_newRowsUnknown, 1);
 }
 
 void ConnectionAggregator::applyAttributionPatch(const QList<Connection> &patch)

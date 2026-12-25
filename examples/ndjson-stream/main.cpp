@@ -64,7 +64,7 @@ int main(int argc, char **argv)
                      agg,     &InterfaceAggregator::updateStats);
 
     const auto emitSnapshot = [agg, once, &app] {
-        if (once && !agg->hasRates())
+        if (!agg->hasRates())
             return;     // rates need two samples
         QJsonArray ifaces;
         for (const InterfaceAggregator::Row &r : agg->rows()) {

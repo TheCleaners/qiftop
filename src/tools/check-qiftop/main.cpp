@@ -461,8 +461,8 @@ int main(int argc, char **argv)
         if (finished) return;
         finished = true;
         // No data: a value of 0 would look like a measurement in graphs.
-            printNagiosLine(code, message, opts.part, value, opts.warning, opts.critical,
-                            code != Unknown);
+        printNagiosLine(code, message, opts.part, value, opts.warning, opts.critical,
+                        code != Unknown);
         app.exit(code);
     };
     QObject::connect(monitor, &NetworkMonitor::statsUpdated, &app, [&] {

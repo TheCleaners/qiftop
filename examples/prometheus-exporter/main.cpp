@@ -147,12 +147,14 @@ QString buildMetrics(const InterfaceAggregator *ifAgg, const ConnectionAggregato
     perIface("qiftop_interface_tx_bytes_total", "counter",
              "Total bytes transmitted on the interface (kernel counter).",
              [](const IfRow &r) { return QString::number(r.current.txBytes); });
-    perIface("qiftop_interface_rx_rate_bytes", "gauge",
-             "Current receive rate on the interface (bytes/sec).",
-             [](const IfRow &r) { return rate(r.rxRate); });
-    perIface("qiftop_interface_tx_rate_bytes", "gauge",
-             "Current transmit rate on the interface (bytes/sec).",
-             [](const IfRow &r) { return rate(r.txRate); });
+    if (ifAgg->hasRates()) {       // unknown is not 0
+        perIface("qiftop_interface_rx_rate_bytes", "gauge",
+                 "Current receive rate on the interface (bytes/sec).",
+                 [](const IfRow &r) { return rate(r.rxRate); });
+        perIface("qiftop_interface_tx_rate_bytes", "gauge",
+                 "Current transmit rate on the interface (bytes/sec).",
+                 [](const IfRow &r) { return rate(r.txRate); });
+    }
     perIface("qiftop_interface_up", "gauge",
              "1 if the interface is administratively up, else 0.",
              [](const IfRow &r) { return QString::number(r.current.isUp ? 1 : 0); });
@@ -188,16 +190,20 @@ QString buildMetrics(const InterfaceAggregator *ifAgg, const ConnectionAggregato
     const auto rx    = [](const Bucket &b) { return rate(b.rxRate); };
     const auto tx    = [](const Bucket &b) { return rate(b.txRate); };
     const auto flows = [](const Bucket &b) { return QString::number(b.flows); };
-    perBucket(byContainer, "runtime", "container", "qiftop_container_rx_rate_bytes",
-              "Aggregated receive rate for the container (bytes/sec).", rx);
-    perBucket(byContainer, "runtime", "container", "qiftop_container_tx_rate_bytes",
-              "Aggregated transmit rate for the container (bytes/sec).", tx);
+    if (connAgg->hasRates()) {
+        perBucket(byContainer, "runtime", "container", "qiftop_container_rx_rate_bytes",
+                  "Aggregated receive rate for the container (bytes/sec).", rx);
+        perBucket(byContainer, "runtime", "container", "qiftop_container_tx_rate_bytes",
+                  "Aggregated transmit rate for the container (bytes/sec).", tx);
+    }
     perBucket(byContainer, "runtime", "container", "qiftop_container_active_flows",
               "Number of active flows attributed to the container.", flows);
-    perBucket(byProcess, "comm", "uid", "qiftop_process_rx_rate_bytes",
-              "Aggregated receive rate for the process (bytes/sec).", rx);
-    perBucket(byProcess, "comm", "uid", "qiftop_process_tx_rate_bytes",
-              "Aggregated transmit rate for the process (bytes/sec).", tx);
+    if (connAgg->hasRates()) {
+        perBucket(byProcess, "comm", "uid", "qiftop_process_rx_rate_bytes",
+                  "Aggregated receive rate for the process (bytes/sec).", rx);
+        perBucket(byProcess, "comm", "uid", "qiftop_process_tx_rate_bytes",
+                  "Aggregated transmit rate for the process (bytes/sec).", tx);
+    }
 
     return out;
 }

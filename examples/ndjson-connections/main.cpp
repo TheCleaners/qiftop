@@ -97,7 +97,7 @@ int main(int argc, char **argv)
                      agg,     &ConnectionAggregator::updateConnections);
 
     const auto emitSnapshot = [agg, once, intervalMs, &app, last = QElapsedTimer()]() mutable {
-        if (once && !agg->hasRates())
+        if (!agg->hasRates())
             return;     // rates need two samples
         // Other clients, or its configuration, may have the agent send more often.
         if (last.isValid() && last.elapsed() < intervalMs * 9 / 10)
