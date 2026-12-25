@@ -164,22 +164,31 @@ void crashHandler(int sig)
 
 // Messages would be drawn across the screen when stderr is the same terminal:
 // keep them until it is ours no longer. The backends log from their threads.
-QMutex      g_logMutex;
-QStringList g_heldLog;
+struct HeldLog {
+    QMutex      mutex;
+    QStringList lines;
+};
+HeldLog &heldLog()
+{
+    static HeldLog log;
+    return log;
+}
 void holdMessage(QtMsgType type, const QMessageLogContext &ctx, const QString &msg)
 {
-    const QMutexLocker lock(&g_logMutex);
-    if (g_heldLog.size() >= 200)
-        g_heldLog.removeFirst();
-    g_heldLog << qFormatLogMessage(type, ctx, msg);
+    HeldLog &log = heldLog();
+    const QMutexLocker lock(&log.mutex);
+    if (log.lines.size() >= 200)
+        log.lines.removeFirst();
+    log.lines << qFormatLogMessage(type, ctx, msg);
 }
 void releaseMessages()
 {
     qInstallMessageHandler(nullptr);
-    const QMutexLocker lock(&g_logMutex);
-    for (const QString &line : std::as_const(g_heldLog))
+    HeldLog &log = heldLog();
+    const QMutexLocker lock(&log.mutex);
+    for (const QString &line : std::as_const(log.lines))
         std::fprintf(stderr, "%s\n", qPrintable(line));
-    g_heldLog.clear();
+    log.lines.clear();
 }
 
 int usageError(const QString &msg)

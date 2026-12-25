@@ -33,7 +33,7 @@ constexpr int kMinCacheTtlMs = 100;
 // Any local user can open (or dup) huge numbers of fds. Bound what one walk
 // visits, per process so a single hog can't use up everyone else's share.
 constexpr int    kMaxFdsPerPid  = 65536;
-constexpr qint64 kMaxFdsPerWalk = 512 * 1024;
+constexpr qint64 kMaxFdsPerWalk = 524'288;
 
 // When a refresh that took `costMs` may run again. Counted from its END: this
 // is called per flow, so a refresh slower than the TTL would otherwise be due
