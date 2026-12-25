@@ -202,6 +202,9 @@ protected:
     // lazily from the agent's GetProcessDetails RPC; the group proxy
     // reads it for ByProcess group tooltips.
     QHash<qint32, qiftop::backend::ProcessDetails> m_procDetails;
+    // Interfaces selection, kept across a model reset.
+    QStringList         m_selectedIfaces;
+    QPair<QString, int> m_currentIface;
     QTreeView             *m_connView      = nullptr;
     ConnectionFlowDelegate *m_connFlowDelegate = nullptr;
     QFrame                *m_connBanner    = nullptr; // shown on EPERM

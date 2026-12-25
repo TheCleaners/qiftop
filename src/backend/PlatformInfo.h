@@ -37,6 +37,12 @@ namespace qiftop::platform {
 // All loopback addresses currently assigned (127.0.0.0/8 + ::1).
 [[nodiscard]] QSet<QHostAddress> loopbackAddresses();
 
+// Both of the above, and the broadcast addresses of the attached networks,
+// from one query. Listing interfaces costs milliseconds on a host with
+// hundreds of them.
+struct HostAddresses { QSet<QHostAddress> local, loopback, broadcast; };
+[[nodiscard]] HostAddresses hostAddresses();
+
 // Kernel-configured ephemeral source-port range for outgoing
 // connections, as (low, high). On Linux this is sysctl
 // `net.ipv4.ip_local_port_range` (the IPv6 stack mirrors it). On

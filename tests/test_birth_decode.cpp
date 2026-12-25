@@ -101,6 +101,10 @@ private slots:
         QCOMPARE(decodeBirth(e, 100,  0).rec.startTime, quint64(100));
         QCOMPARE(decodeBirth(e, 250,  0).rec.startTime, quint64(250));
         QCOMPARE(decodeBirth(e, 1000, 0).rec.startTime, quint64(1000));
+        // 1000 days of uptime: no overflow on the way.
+        e.start_boottime_ns = 1000ULL * 86'400 * 1'000'000'000;
+        QCOMPARE(decodeBirth(e, 1000, 0).rec.startTime, quint64(1000ULL * 86'400 * 1000));
+        e.start_boottime_ns = 1'000'000'000ULL;
         // Degenerate clkTck → 0 (guard then never false-rejects on starttime).
         QCOMPARE(decodeBirth(e, 0, 0).rec.startTime, quint64(0));
     }

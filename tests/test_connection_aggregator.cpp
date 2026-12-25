@@ -87,8 +87,8 @@ private slots:
         patch.process.comm = QStringLiteral("curl");
         patch.reason       = AttributionReason::Resolved;
 
-        QSignalSpy spy(&agg, &ConnectionAggregator::viewDataChanged);
-        agg.applyAttributionPatch({patch});
+        QSignalSpy spy(&agg, &ConnectionAggregator::rowsUpdated);
+        agg.applyAttributionPatch({patch, patch});
 
         QCOMPARE(agg.rowAt(0).current.process.pid, qint32(4242));
         QCOMPARE(agg.rowAt(0).current.process.comm, QStringLiteral("curl"));
@@ -348,6 +348,62 @@ private slots:
         for (int i = 0; i < agg.rowCount(); ++i)
             moving += agg.rowAt(i).rxRaw > 0.0 ? 1 : 0;
         QCOMPARE(moving, 1); // rates were not cross-wired between the twins
+    }
+
+    // Conntrack zones can list one tuple twice.
+    void duplicateTuplesCountOnce()
+    {
+        ConnectionAggregator agg;
+        agg.setUdpAggregateByPeer(true);
+        const auto quiet = makeFlow(L4Proto::Udp, "10.0.0.1", 40001, "8.8.8.8", 53, 10, 5, Direction::Outbound);
+        const auto loud  = makeFlow(L4Proto::Udp, "10.0.0.1", 40001, "8.8.8.8", 53, 100, 50, Direction::Outbound);
+        for (const auto &order : {QList{quiet, loud}, QList{loud, quiet}}) {
+            agg.updateConnections(order);
+            QCOMPARE(agg.rowCount(), 1);
+            QCOMPARE(agg.rowAt(0).current.rxBytes, 100u);
+        }
+        ConnectionAggregator tcp;
+        auto a = quiet, b = loud;
+        a.proto = b.proto = L4Proto::Tcp;
+        tcp.updateConnections({b, a});
+        QCOMPARE(tcp.rowCount(), 1);
+        QCOMPARE(tcp.rowAt(0).current.rxBytes, 100u);
+    }
+
+    // The process shown for a combined row doesn't change with the order in
+    // which the kernel happens to list its flows.
+    void combinedRowNamesAStableProcess()
+    {
+        ConnectionAggregator agg;
+        agg.setUdpAggregateByPeer(true);
+        auto a = makeFlow(L4Proto::Udp, "10.0.0.1", 40001, "8.8.8.8", 53, 1, 1, Direction::Outbound);
+        auto b = makeFlow(L4Proto::Udp, "10.0.0.1", 40002, "8.8.8.8", 53, 1, 1, Direction::Outbound);
+        auto c = makeFlow(L4Proto::Udp, "10.0.0.1", 40003, "8.8.8.8", 53, 1, 1, Direction::Outbound);
+        b.process.pid = 11; b.process.comm = QStringLiteral("b");
+        c.process.pid = 12; c.process.comm = QStringLiteral("c");
+        agg.updateConnections({a, b, c});
+        const qint32 pid = agg.rowAt(0).current.process.pid;
+        QVERIFY(pid != 0);
+        agg.updateConnections({c, b, a});
+        QCOMPARE(agg.rowAt(0).current.process.pid, pid);
+    }
+
+    void combinedTotalsSurviveChurn()
+    {
+        ConnectionAggregator agg;
+        agg.setUdpAggregateByPeer(true);
+        quint64 last = 0;
+        for (int tick = 0; tick < 50; ++tick) {
+            QList<Connection> flows;
+            for (quint16 i = 0; i < 20; ++i)
+                flows << makeFlow(L4Proto::Udp, "10.0.0.1", quint16(40000 + tick * 10 + i),
+                                  "8.8.8.8", 53, 100, 50, Direction::Outbound);
+            agg.updateConnections(flows, 1000 * (tick + 1));
+            QCOMPARE(agg.rowCount(), 1);
+            const quint64 now = agg.rowAt(0).current.rxBytes;
+            QCOMPARE(now - last, tick == 0 ? 2000u : 1000u);  // ten new ones each
+            last = now;
+        }
     }
 };
 

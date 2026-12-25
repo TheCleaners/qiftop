@@ -102,6 +102,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the command line are no longer saved.
 - **The package repositories carry stable releases only.**
 - The agent's systemd unit is more tightly sandboxed.
+- **Less CPU.** The agent uses about 40% less on a typical desktop: it looks
+  through a process's open files only when a listed connection needs an owner.
+  The GUI's Connections tab no longer measures every row on each update, which
+  could take most of a core with thousands of connections. Conntrack dumps on
+  very large tables and BSD packet capture are cheaper too.
+- **Filters.** IPv6 addresses need no quotes, and `\` in a quoted regular
+  expression is kept (`"^10\.0\."`).
 
 ### Fixed
 - **Rates.** Computed from when the counters were read, not from when a message
@@ -113,22 +120,42 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Published container ports** are attributed to the container's process.
 - **A stopped or hung agent is noticed.** The GUI and `nqiftop` say so and
   recover by themselves, instead of showing the last numbers forever.
+- **Wrong process.** A program listening on all addresses is no longer credited
+  with connections routed through this machine or belonging to a container, and
+  a connection accepted by one process and handed to another shows the latter.
+- **Hosts with more than about 20,000 TCP connections** no longer lose the
+  process of some of them.
+- **`poll.base_interval_ms`** applies from the start, not only after the first
+  change.
+- **Multicast, broadcast and IPv6 link-local traffic** is not called "forwarded".
+- **Filters** with more than 64 `and`/`or` terms work, a badly behaved regular
+  expression can't freeze the program, and `uid=0` no longer matches connections
+  whose owner is unknown. CSV and JSON exports leave their pid and uid empty.
+- **Host names** stay when thousands of connections are listed, and quitting
+  doesn't hang while a DNS server is down.
 - **BSD capture.** Packets seen on several interfaces (VLANs, bridges) count
   once; fragments no longer appear as connections with random ports; IPv4
   connections of IPv6 sockets show their process; interfaces that appear later
-  are picked up.
+  are picked up. A larger buffer loses fewer packets, and lost ones are
+  reported; virtual interfaces (`epair`, `tap`, `vxlan`) don't count in totals.
 - **`nqiftop`.** Works in narrow terminals, with wide and unprintable
   characters, and with more terminals' function keys; the cursor stays on its
   row while the list re-sorts; the terminal is restored after a crash; long
-  help and detail panels scroll.
+  help and detail panels scroll; it can be ended while the terminal is blocked.
 - **GUI.** Colours and details stay readable on light themes; group totals line
-  up with their flows; long interface details no longer wrap. Grouped view keeps selection and expansion when groups come and go;
+  up with their flows; long interface details no longer wrap. Grouped view keeps selection and expansion when groups come and go, and when
+  a connection's process becomes known; the Interfaces selection survives new
+  interfaces; the Menu key opens the menu of the current row; the permission
+  notice goes away once connections can be read; long details scroll; names with
+  control characters can't garble the display;
   the filter bar no longer disappears into the toolbar's overflow menu;
   `--help` and `--version` work without a display; with `--tray` but no tray
   the window appears minimized.
 - **Tools.** `check_qiftop` and the examples keep the agent awake, wait for a
   real rate, and reject invalid options; the Prometheus exporter reports
-  `qiftop_up 0` instead of repeating old rates, and refuses a bad `--bind`.
+  `qiftop_up 0` instead of repeating old rates, refuses a bad `--bind`, and
+  can't be locked out by idle clients. `--once` gives up after 10 s without an
+  agent, and closed connections aren't exported.
 - **Upgrading the RPM restarts the agent**, as the Debian package already did.
 - **IPv6 flows on SELinux systems (Fedora).** SELinux denied the agent unit's
   `nft` helper because of the unit's own `NoNewPrivileges`, so the rule that

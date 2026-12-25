@@ -15,17 +15,44 @@
 
 namespace qiftop::heuristics {
 
+// This host's addresses and the broadcast addresses of its networks, from
+// interface addresses written as "address/prefix length".
+struct LinkAddresses {
+    QSet<QHostAddress> local, broadcast;
+
+    void add(const QString &cidr)
+    {
+        const qsizetype slash = cidr.indexOf(QLatin1Char('/'));
+        const QHostAddress a(cidr.left(slash));
+        if (a.isNull()) return;
+        local.insert(a);
+        bool ok = false;
+        const int bits = slash < 0 ? -1 : cidr.mid(slash + 1).toInt(&ok);
+        if (ok && a.protocol() == QAbstractSocket::IPv4Protocol && bits > 0 && bits < 31)
+            broadcast.insert(QHostAddress(a.toIPv4Address() | (0xffffffffU >> bits)));
+    }
+};
+
 // Returns true iff neither end of the flow is one of "this host"'s own
 // addresses (loopback or any local interface address). Such flows are
 // being routed *through* this host (NAT/masquerade, IP forwarding) and
 // the inbound/outbound concept relative to "us" is meaningless.
 [[nodiscard]] inline bool isForwardedFlow(const Connection &c,
                                           const QSet<QHostAddress> &localAddrs,
-                                          const QSet<QHostAddress> &loopbackAddrs)
+                                          const QSet<QHostAddress> &loopbackAddrs,
+                                          const QSet<QHostAddress> &broadcastAddrs = {})
 {
     const auto isOurs = [&](const QHostAddress &a) {
         return loopbackAddrs.contains(a) || localAddrs.contains(a);
     };
+    // We are among the receivers of these, or they never cross a router. (IPv4
+    // link-local does: containers reach a cloud's 169.254.169.254 through us.)
+    const auto staysOnLink = [&](const QHostAddress &a) {
+        return a.isMulticast() || a.isBroadcast() || broadcastAddrs.contains(a)
+            || (a.isLinkLocal() && a.protocol() == QAbstractSocket::IPv6Protocol);
+    };
+    if (staysOnLink(c.local.address) || staysOnLink(c.remote.address))
+        return false;
     return !isOurs(c.local.address) && !isOurs(c.remote.address);
 }
 
@@ -37,11 +64,12 @@ namespace qiftop::heuristics {
 [[nodiscard]] inline AttributionReason attributionReason(
     const Connection &c,
     const QSet<QHostAddress> &localAddrs,
-    const QSet<QHostAddress> &loopbackAddrs)
+    const QSet<QHostAddress> &loopbackAddrs,
+    const QSet<QHostAddress> &broadcastAddrs = {})
 {
     if (c.process.pid > 0)
         return AttributionReason::Resolved;
-    if (isForwardedFlow(c, localAddrs, loopbackAddrs))
+    if (isForwardedFlow(c, localAddrs, loopbackAddrs, broadcastAddrs))
         return AttributionReason::Forwarded;
     if (c.proto == L4Proto::Tcp) {
         switch (c.tcpState) {

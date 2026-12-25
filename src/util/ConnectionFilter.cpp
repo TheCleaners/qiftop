@@ -269,6 +269,9 @@ bool evalPredicate(const Predicate &p, const Context &ctx)
     };
 
     if (isNumericField(p.field) && p.hasNumeric) {
+        // Nobody known isn't root.
+        if (p.field == Field::Uid && !ctx.c.process.valid())
+            return p.op == Op::NotEquals;
         if (p.field == Field::Port) {
             // "port:80" or "port=80" → match either end. Order/inequalities
             // also resolve against either end (any-match semantics).
@@ -344,6 +347,14 @@ bool evalPredicate(const Predicate &p, const Context &ctx)
 // depth on a default 8 MiB stack.
 static constexpr int kMaxExprDepth = 64;
 
+// `a or b or c …` nests to the left, one level per term. That isn't what the
+// depth limit is about, so it has its own (generous) one, checked when parsing.
+static constexpr int kMaxTerms = 1000;
+
+// Matching runs in the UI thread for every row. This stops a pattern like
+// (a+)+$ after a few microseconds, and no sensible one gets near it.
+static constexpr auto kRegexLimit = "(*LIMIT_MATCH=5000)";
+
 bool evalExpr(const ExprPtr &e, const Context &ctx, int depth = 0)
 {
     if (!e) return true;
@@ -355,9 +366,9 @@ bool evalExpr(const ExprPtr &e, const Context &ctx, int depth = 0)
         else if constexpr (std::is_same_v<T, Not>)
             return !evalExpr(n.child, ctx, depth + 1);
         else if constexpr (std::is_same_v<T, And>)
-            return evalExpr(n.lhs, ctx, depth + 1) && evalExpr(n.rhs, ctx, depth + 1);
+            return evalExpr(n.lhs, ctx, depth) && evalExpr(n.rhs, ctx, depth + 1);
         else if constexpr (std::is_same_v<T, Or>)
-            return evalExpr(n.lhs, ctx, depth + 1) || evalExpr(n.rhs, ctx, depth + 1);
+            return evalExpr(n.lhs, ctx, depth) || evalExpr(n.rhs, ctx, depth + 1);
         return true;
     }, e->node);
 }
@@ -378,12 +389,28 @@ class Lexer {
 public:
     explicit Lexer(QString src) : m_src(std::move(src)) {}
 
+    // After an operator a colon is part of the value: dst=fe80::1
+    Token nextValue()
+    {
+        skipWs();
+        const int start = m_pos;
+        if (m_pos < m_src.size() && m_src[m_pos] != QLatin1Char('"')
+            && m_src[m_pos] != QLatin1Char('\'')) {
+            const QString word = takeUntil(QStringLiteral("()<>=!~&|"));
+            if (!word.isEmpty())
+                return {TokType::Ident, word, start};
+        }
+        return next();
+    }
+
     Token next()
     {
         skipWs();
         if (m_pos >= m_src.size()) return {TokType::End, {}, m_pos};
         const int start = m_pos;
         const QChar ch = m_src[m_pos];
+        if (looksLikeIPv6())
+            return {TokType::Ident, takeUntil(QStringLiteral("()<>=!~&|")), start};
 
         if (ch == QLatin1Char('(')) { ++m_pos; return {TokType::LParen, QStringLiteral("("), start}; }
         if (ch == QLatin1Char(')')) { ++m_pos; return {TokType::RParen, QStringLiteral(")"), start}; }
@@ -425,7 +452,9 @@ public:
             ++m_pos;
             QString s;
             while (m_pos < m_src.size() && m_src[m_pos] != quote) {
-                if (m_src[m_pos] == QLatin1Char('\\') && m_pos + 1 < m_src.size()) {
+                // Other backslashes stay, for regular expressions.
+                if (m_src[m_pos] == QLatin1Char('\\') && m_pos + 1 < m_src.size()
+                    && (m_src[m_pos + 1] == quote || m_src[m_pos + 1] == QLatin1Char('\\'))) {
                     s += m_src[m_pos + 1];
                     m_pos += 2;
                 } else {
@@ -439,14 +468,7 @@ public:
         // Bareword / identifier / number. Read until whitespace or operator-
         // significant char. The parser decides whether it's a field name,
         // a value, a boolean keyword, etc.
-        QString word;
-        while (m_pos < m_src.size()) {
-            const QChar c = m_src[m_pos];
-            if (c.isSpace()) break;
-            if (QString("()<>=!~:&|").contains(c)) break;
-            word += c;
-            ++m_pos;
-        }
+        const QString word = takeUntil(QStringLiteral("()<>=!~:&|"));
         // Keywords.
         const QString lw = word.toLower();
         if (lw == QLatin1String("and")) return {TokType::And, word, start};
@@ -457,6 +479,29 @@ public:
     }
 
 private:
+    QString takeUntil(const QString &stops)
+    {
+        const int start = m_pos;
+        while (m_pos < m_src.size() && !m_src[m_pos].isSpace() && !stops.contains(m_src[m_pos]))
+            ++m_pos;
+        return m_src.mid(start, m_pos - start);
+    }
+    // An address (or the start of one) typed as a word: two colons at least,
+    // which `field:value` doesn't have.
+    [[nodiscard]] bool looksLikeIPv6() const
+    {
+        int colons = 0;
+        for (int i = m_pos; i < m_src.size(); ++i) {
+            const QChar c = m_src[i];
+            if (c == QLatin1Char(':'))
+                ++colons;
+            else if (c == QLatin1Char('%') || c.isSpace() || c == QLatin1Char(')'))
+                break;
+            else if (!QStringLiteral("0123456789abcdefABCDEF.").contains(c))
+                return false;
+        }
+        return colons >= 2;
+    }
     void skipWs()
     {
         while (m_pos < m_src.size() && m_src[m_pos].isSpace()) ++m_pos;
@@ -499,6 +544,7 @@ private:
     QString m_src;
     QString m_error;
     int     m_errorPos = -1;
+    int     m_terms    = 0;
 
     void advance() { m_cur = m_lex.next(); }
     void fail(const QString &msg, int pos)
@@ -582,6 +628,10 @@ private:
     }
     ExprPtr parsePredicate()
     {
+        if (++m_terms > kMaxTerms) {
+            fail(QStringLiteral("too many terms (max %1)").arg(kMaxTerms), m_cur.pos);
+            return {};
+        }
         if (m_cur.type == TokType::String)
             return bareWord();
         if (m_cur.type != TokType::Ident) {
@@ -616,7 +666,7 @@ private:
         else if (opStr == QLatin1String(">"))  op = Op::Gt;
         else if (opStr == QLatin1String(">=")) op = Op::Ge;
         else { fail(QStringLiteral("unknown operator '%1'").arg(opStr), opPos); return {}; }
-        advance();
+        m_cur = m_lex.nextValue();
         if (m_cur.type != TokType::Ident && m_cur.type != TokType::String) {
             fail(QStringLiteral("expected value after operator"), m_cur.pos);
             return {};
@@ -639,7 +689,8 @@ private:
             p.hasNumeric = true;
         }
         if (op == Op::Regex) {
-            p.rx = QRegularExpression(val, QRegularExpression::CaseInsensitiveOption);
+            p.rx = QRegularExpression(QLatin1String(kRegexLimit) + val,
+                                      QRegularExpression::CaseInsensitiveOption);
             if (!p.rx.isValid()) {
                 fail(QStringLiteral("invalid regex: %1").arg(p.rx.errorString()), valPos);
                 return {};

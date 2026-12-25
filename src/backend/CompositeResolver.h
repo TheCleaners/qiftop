@@ -63,9 +63,12 @@ public:
 
     [[nodiscard]] qint32 resolvePid(const Connection &flow) override
     {
-        for (auto &c : m_children) {
-            const qint32 pid = c->resolvePid(flow);
-            if (pid > 0) return pid;
+        for (const bool fallbacks : {false, true}) {
+            for (auto &c : m_children) {
+                if (c->isFallbackFor(flow) != fallbacks) continue;
+                const qint32 pid = c->resolvePid(flow);
+                if (pid > 0) return pid;
+            }
         }
         return 0;
     }

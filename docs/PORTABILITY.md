@@ -92,7 +92,9 @@ plus a pure-sysctl socket→PID resolver (run with elevated privileges for
 as containers (`runtime="jail"`), so group-by-container and the `runtime:jail`
 filter work. The `backend/bsd` code is shared across the whole BSD family; only
 the process/jail-attribution sysctl layer is per-OS (NetBSD and FreeBSD
-implemented; OpenBSD/DragonFly build with attribution stubbed). Remaining gap:
+implemented; OpenBSD/DragonFly build with attribution stubbed). On a busy link the kernel may
+drop packets we don't fetch in time; the backend asks for a 4 MB buffer (the
+kernel limits it to `net.bpf.maxbufsize`) and warns when that happens. Remaining gap:
 a privileged agent. The `qiftop-agent` remains Linux-only; on BSD the
 in-process backend is the natural, DBus-free path.
 

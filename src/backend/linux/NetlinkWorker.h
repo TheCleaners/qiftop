@@ -18,6 +18,8 @@ public:
     explicit NetlinkWorker(QObject *parent = nullptr);
     ~NetlinkWorker() override;
 
+    void setInitialIntervalMs(int ms) { m_intervalMs = ms; } // before start()
+
 public slots:
     void start();
     void stop();
@@ -36,4 +38,5 @@ private:
     QTimer   *m_timer     = nullptr;
     qint64    m_lastPollMs = 0;
     bool      m_pollQueued = false;
+    int       m_intervalMs = 1000;
 };

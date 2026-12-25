@@ -28,6 +28,12 @@ struct FlowMinHeapByBytes {
     }
 };
 
+// Whether admitFlowTopK() would keep a flow of this size.
+[[nodiscard]] inline bool wouldAdmit(const QList<Connection> &heap, quint64 bytes, int cap)
+{
+    return cap <= 0 || heap.size() < cap || bytes > flowBytesTotal(heap.constFirst());
+}
+
 // Offer one flow to a bounded top-K min-heap.
 //   * cap <= 0  → unbounded: just append (no heap maintained).
 //   * heap not full → append + sift up.
@@ -46,7 +52,7 @@ inline void admitFlowTopK(QList<Connection> &heap, const Connection &c, int cap)
     if (heap.size() < cap) {
         heap.append(c);
         std::push_heap(heap.begin(), heap.end(), FlowMinHeapByBytes{});
-    } else if (flowBytesTotal(c) > flowBytesTotal(heap.constFirst())) {
+    } else if (wouldAdmit(heap, flowBytesTotal(c), cap)) {
         std::pop_heap(heap.begin(), heap.end(), FlowMinHeapByBytes{}); // min → back
         heap.back() = c;
         std::push_heap(heap.begin(), heap.end(), FlowMinHeapByBytes{});

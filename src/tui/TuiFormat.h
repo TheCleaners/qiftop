@@ -20,6 +20,7 @@
 #include "backend/Connection.h"
 #include "backend/ProcessDetails.h"
 #include "tui/TuiTheme.h"
+#include "util/Printable.h"
 #include "util/Units.h"
 
 namespace qiftop::tui {
@@ -30,15 +31,8 @@ enum class View { Interfaces, Connections };
 // Process, container and host names are not ours: they can hold double-width
 // characters, combining marks and control characters.
 
-// Characters a terminal would act on instead of showing (escape sequences,
-// newlines, text-direction overrides).
-inline bool isUnprintable(char32_t c)
-{
-    const auto cat = QChar::category(c);
-    return cat == QChar::Other_Control || cat == QChar::Other_Format
-        || cat == QChar::Other_Surrogate || cat == QChar::Separator_Line
-        || cat == QChar::Separator_Paragraph;
-}
+using util::isUnprintable;
+using util::printable;
 
 inline int charCells(char32_t c)
 {
@@ -72,19 +66,6 @@ inline int prefixForCells(const QString &s, int width)
         i += pair ? 2 : 1;
     }
     return i;
-}
-
-inline QString printable(QString s)
-{
-    for (int i = 0; i < s.size(); ++i) {
-        if (s[i].isHighSurrogate() && i + 1 < s.size() && s[i + 1].isLowSurrogate()) {
-            ++i;
-            continue;
-        }
-        if (isUnprintable(s[i].unicode()))
-            s[i] = QChar(QChar::ReplacementCharacter);
-    }
-    return s;
 }
 
 // `text` cut or padded to exactly `width` cells.
@@ -140,7 +121,7 @@ enum class GroupBy { None, Interface, Process, Container, Count };
 // Fixed widths for the numeric/status columns so the layout is STABLE as
 // values change (otherwise the columns jitter every tick). The name/flow
 // column (index 0) flexes to fill the rest.
-constexpr int kRateW   = 11; // "999.9 MiB/s"
+constexpr int kRateW   = 13; // "1023.99 KiB/s"
 constexpr int kTotalW  = 11; // "999.99 GiB"
 constexpr int kStateW  = 9;  // "lower-dn" / "dormant"
 constexpr int kMtuW    = 6;  // "65535"

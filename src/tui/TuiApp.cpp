@@ -77,8 +77,8 @@ public:
                 c.iface, r.rxRaw, r.txRaw,
                 static_cast<qulonglong>(c.rxBytes), static_cast<qulonglong>(c.txBytes),
                 c.process.valid() ? c.process.comm : QString(),
-                c.process.valid() ? c.process.pid : 0,
-                c.process.valid() ? static_cast<qint64>(c.process.uid) : 0,
+                c.process.valid() ? QVariant(c.process.pid) : QVariant(),
+                c.process.valid() ? QVariant(static_cast<qint64>(c.process.uid)) : QVariant(),
                 c.container.runtime, container};
     }
 private:
@@ -142,7 +142,8 @@ rowsForIndices(const QList<aggregate::ConnectionAggregator::Row> &rows,
     QList<aggregate::ConnectionAggregator::Row> out;
     out.reserve(indices.size());
     for (int i : indices)
-        out << rows[i];
+        if (!rows[i].stale)              // closed, only shown a little longer
+            out << rows[i];
     return out;
 }
 
@@ -347,7 +348,10 @@ void TuiApp::handleKey(int key)
         if (m_paused) {
             // Freeze the current view; the aggregators keep updating live so
             // unpausing shows fresh data.
-            if (m_ifaceAgg) m_frozenIfaceRows = m_ifaceAgg->rows();
+            if (m_ifaceAgg) {
+                m_frozenIfaceRows = m_ifaceAgg->rows();
+                m_frozenTotals    = m_ifaceAgg->totals();
+            }
             if (m_connAgg)  m_frozenConnRows  = m_connAgg->rows();
         } else {
             m_frozenIfaceRows.clear();
@@ -527,11 +531,15 @@ Frame TuiApp::buildFrame()
             f.rowRoles << rowRoleForInterface(row);
             const double cr = combinedRate(row);
             rates << cr;
-            maxRate = std::max(maxRate, cr);
-            aggRx += row.rxRate;
-            aggTx += row.txRate;
+            // As in the GUI, a busy loopback doesn't shrink everyone's gauge.
+            if (!row.current.isLoopback)
+                maxRate = std::max(maxRate, cr);
             m_rowRefs << RowRef{false, {}, row.current.name, {}};
         }
+        // Not the sum of the rows: most traffic passes more than one of them.
+        const auto totals = m_paused ? m_frozenTotals : m_ifaceAgg->totals();
+        aggRx = totals.rxRate;
+        aggTx = totals.txRate;
     } else {
         f.sortCol  = visualIndexForColumn(f.columns, m_connSortField);
         f.sortDesc = m_connSortDesc;

@@ -85,6 +85,8 @@ int main(int argc, char **argv)
             return;     // rates need two samples
         const qint64 t = QDateTime::currentMSecsSinceEpoch();
         for (const ConnectionAggregator::Row &r : agg->rows()) {
+            if (r.stale)
+                continue;       // closed; the aggregator keeps it for display
             const Connection &c = r.current;
             QJsonObject o{
                 {QStringLiteral("t"),        t},
@@ -130,6 +132,13 @@ int main(int argc, char **argv)
     QObject::connect(heartbeat, &QTimer::timeout, monitor,
                      [monitor, intervalMs] { monitor->setDesiredIntervalMs(intervalMs); });
     heartbeat->start(4000);
+
+    if (once) {
+        QTimer::singleShot(10'000, &app, [&app] {
+            std::fputs("qiftop-ndjson-connections: no data from qiftop-agent within 10 s\n", stderr);
+            app.exit(1);
+        });
+    }
 
     return app.exec();
 }

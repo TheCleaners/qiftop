@@ -1,21 +1,22 @@
 #include "SockDiagResolver.h"
-#include "SockDiagParse.h"
+#include "ProcFdWalk.h"
 #include "SockDiagDump.h"
 #include "ProcSnapshot.h"
 
 #include "backend/Connection.h"
+#include "backend/PlatformInfo.h"
 
-#include <QFile>
+#include <QSet>
 
 #include <algorithm>
-#include <array>
 #include <optional>
 
 #include <cerrno>
-#include <cstring>
-#include <vector>
+#include <cstdio>
+#include <cstdlib>
 
 #include <dirent.h>
+#include <fcntl.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -29,11 +30,6 @@ namespace {
 
 constexpr int kDefaultCacheTtlMs = 1000;
 constexpr int kMinCacheTtlMs = 100;
-
-// Any local user can open (or dup) huge numbers of fds. Bound what one walk
-// visits, per process so a single hog can't use up everyone else's share.
-constexpr int    kMaxFdsPerPid  = 65536;
-constexpr qint64 kMaxFdsPerWalk = 524'288;
 
 // When a refresh that took `costMs` may run again. Counted from its END: this
 // is called per flow, so a refresh slower than the TTL would otherwise be due
@@ -49,9 +45,12 @@ constexpr int safeCacheTtlMs(int raw) noexcept
     return raw >= kMinCacheTtlMs ? raw : kMinCacheTtlMs;
 }
 
-using sockdiag::makeFlowKey;
-// Local alias for the historical call site name.
-inline auto &makeKey = makeFlowKey;
+// Sockets nobody could be found for (the kernel's own, or processes we may not
+// look into) are looked for again after this long, then ever more rarely.
+constexpr int kFirstRetryMs = 2'000;
+constexpr int kMaxRetryMs   = 60'000;
+// Several processes can hold one socket. Now and then, look afresh at who does.
+constexpr qint64 kMaxWalkAgeMs = 30'000;
 
 } // namespace
 
@@ -63,17 +62,31 @@ struct SockDiagResolver::Impl {
 
     std::mutex                  mu;
     QHash<QByteArray, quint64>  keyToInode;     // 4-tuple -> kernel inode
-    // socket inode -> (owning pid, pid starttime jiffies). starttime is
-    // captured at enrollment so a later lookup can detect PID reuse
-    // (kernel hands out the same pid to a brand-new process) and skip
-    // reading /proc/<pid>/* for the unrelated process.
-    struct PidStamp { qint32 pid; quint64 startTime; };
-    QHash<quint64, PidStamp>    inodeToPid;
+    QSet<QHostAddress>          hostAddrs, broadcastAddrs; // as of the last dump
+    qint64                      dumpedAtMs = 0;
+    quint32                     dumpCount = 0;
+
+    // Who holds a socket. starttime is captured at enrollment so a later
+    // lookup can detect PID reuse (kernel hands out the same pid to a
+    // brand-new process) and skip reading /proc/<pid>/* for the unrelated
+    // process; `fd` lets us check that the process still has the socket.
+    struct Owner { qint32 pid; quint64 startTime; int fd; quint32 checkedInDump; };
+    QHash<quint64, Owner>       inodeToPid;
     QHash<qint32, quint64>      pidToStartTime;
+    QSet<qint32>                flowOwners;     // pids that listed flows belong to
+    struct Miss { qint64 retryAtMs; int waitMs; };
+    QHash<quint64, Miss>        ownerless;
+    qint64                      nextQuickWalkMs = 0;
     qint64                      nextProcWalkMs = 0;
+    qint64                      walkedAtMs = -1;  // start of the last full walk
     bool                        ready = false;
     bool                        warnedAboutEacces = false;
     bool                        warnedAboutCap = false;
+
+    [[nodiscard]] bool isToMany(const QHostAddress &a) const
+    {
+        return a.isMulticast() || a.isBroadcast() || broadcastAddrs.contains(a);
+    }
 
     // ----- netlink helpers (delegate to sockdiag:: free functions) ---------
 
@@ -92,127 +105,88 @@ struct SockDiagResolver::Impl {
     void refreshSocketTable()
     {
         keyToInode.clear();
-        dumpProto(AF_INET,  IPPROTO_TCP);
-        dumpProto(AF_INET6, IPPROTO_TCP);
-        dumpProto(AF_INET,  IPPROTO_UDP);
-        dumpProto(AF_INET6, IPPROTO_UDP);
-        sockdiag::readPingSockets(keyToInode);
+        dumpedAtMs = clock.elapsed();
+        ++dumpCount;
+        sockdiag::dumpAllSockets(nlFd, keyToInode);
+        auto addrs = platform::hostAddresses();
+        hostAddrs = std::move(addrs.local.unite(addrs.loopback));
+        broadcastAddrs = std::move(addrs.broadcast);
         qCInfo(lcVerbose) << "SockDiagResolver: socket table refreshed,"
                           << keyToInode.size() << "entries";
     }
 
-    void refreshProcWalk()
+    // Reading the links of every process's open files is by far the most
+    // expensive thing the agent does (~1 µs each, 10,000 on a plain desktop).
+    // It only happens when a listed flow has a socket whose owner isn't known.
+
+    void enrol(ProcFdWalk &walk, long pid)
     {
-        // Repopulate from scratch — PIDs reuse + socket churn make
-        // partial diffs error-prone, and a full walk on a typical
-        // desktop is < 5 ms. Uses raw POSIX readdir/readlink because
-        // Qt's QDir filters skip /proc/<pid>/fd/* entries — they
-        // symlink to magic targets like "socket:[N]" that don't
-        // resolve to a real inode, so QDir::Files (S_ISREG of target)
-        // excludes them.
+        // Read lazily on the pid's FIRST socket fd: most pids (kernel threads,
+        // socket-less daemons) own none. 0 if the pid is already gone; the
+        // guard in resolvePid then rejects it.
+        std::optional<quint64> startTime;
+        walk.visit(pid, [&](quint64 inode, int fd) {
+            if (!startTime)
+                startTime = procsnap::pidStartTime(qint32(pid)).value_or(0);
+            if (inodeToPid.size() >= sockdiag::kMaxSocketEntries && !inodeToPid.contains(inode))
+                return;
+            inodeToPid.insert(inode, {qint32(pid), *startTime, fd, dumpCount});
+            pidToStartTime.insert(qint32(pid), *startTime);
+        });
+    }
+
+    // New flows mostly belong to processes that have others already.
+    void walkFlowOwners()
+    {
+        ProcFdWalk walk;
+        QList<qint32> pids(flowOwners.cbegin(), flowOwners.cend());
+        std::sort(pids.begin(), pids.end()); // as /proc lists them
+        for (const qint32 pid : std::as_const(pids))
+            enrol(walk, pid);
+    }
+
+    void walkAllProcesses()
+    {
+        // From scratch, so nothing about processes that are gone stays behind.
         inodeToPid.clear();
         pidToStartTime.clear();
+        flowOwners.clear();
         DIR *procDir = ::opendir("/proc");
         if (!procDir) return;
-        std::vector<char> linkBuf(256);
-        // Track readlink EACCES so we can warn ONCE per process lifetime
-        // if /proc/<pid>/fd is unreadable across the board (typical
-        // cause: agent has uid=0 but no CAP_SYS_PTRACE, so
-        // ptrace_may_access() rejects readlink on every non-root
-        // process's fd symlinks → inodeToPid stays empty → every flow
-        // reports pid=0 even though process-attribution capability is
-        // advertised. Silent until now; one warning is enough — the
-        // condition is steady-state, not a once-per-tick race).
-        int readlinkOk = 0;
-        int readlinkEacces = 0;
-        bool capped = false;
-        qint64 fdsSeen = 0;
+        ProcFdWalk walk;
         while (auto *de = ::readdir(procDir)) {
-            // M9: hard cap — a malicious fd flood (millions of socket
-            // fds) must not stall or OOM the root agent. Stop the walk
-            // at the cap; the maps are rebuilt from scratch next TTL,
-            // so this is the bounded-cache discipline of AGENTS.md §8a
-            // rule 8 applied to a per-tick map.
-            if (inodeToPid.size() >= sockdiag::kMaxSocketEntries
-                || fdsSeen >= kMaxFdsPerWalk) {
-                capped = true;
-                break;
-            }
             const char *name = de->d_name;
             if (name[0] < '0' || name[0] > '9') continue;
             char *endp = nullptr;
             const long pid = ::strtol(name, &endp, 10);
             if (endp == name || *endp != '\0' || pid <= 0) continue;
-
-            char fdPath[64];
-            std::snprintf(fdPath, sizeof(fdPath), "/proc/%ld/fd", pid);
-            DIR *fdDir = ::opendir(fdPath);
-            if (!fdDir) continue;
-            // Snapshot once per pid per refresh, then reuse for every socket fd
-            // owned by that pid. The resolve/enrich paths still re-check the
-            // current starttime before serving cached attribution. Read
-            // lazily on the pid's FIRST socket fd: most pids (kernel
-            // threads, socket-less daemons) own none, and reading their
-            // /proc/<pid>/stat was pure waste on every refresh.
-            std::optional<quint64> startTime;
-            int fdsOfPid = 0;
-            while (auto *fde = ::readdir(fdDir)) {
-                if (fde->d_name[0] == '.') continue;
-                ++fdsSeen;
-                if (++fdsOfPid > kMaxFdsPerPid) {
-                    capped = true;
-                    break;
-                }
-                char linkPath[96];
-                std::snprintf(linkPath, sizeof(linkPath),
-                              "/proc/%ld/fd/%s", pid, fde->d_name);
-                for (;;) {
-                    const ssize_t n = ::readlink(linkPath, linkBuf.data(),
-                                                 linkBuf.size());
-                    if (n < 0) {
-                        if (errno == EACCES) ++readlinkEacces;
-                        break;
-                    }
-                    ++readlinkOk;
-                    if (static_cast<size_t>(n) < linkBuf.size()) {
-                        if (auto inode = sockdiag::parseSocketLinkBytes(
-                                linkBuf.data(), qsizetype(n))) {
-                            // If the pid is already gone, store 0 — resolvePid
-                            // will reject it when the guard cannot re-read the
-                            // same starttime.
-                            if (!startTime)
-                                startTime = procsnap::pidStartTime(qint32(pid))
-                                                .value_or(0);
-                            inodeToPid.insert(*inode, { qint32(pid), *startTime });
-                            pidToStartTime.insert(qint32(pid), *startTime);
-                        }
-                        break;
-                    }
-                    linkBuf.resize(linkBuf.size() * 2);
-                }
-            }
-            ::closedir(fdDir);
+            enrol(walk, pid);
         }
         ::closedir(procDir);
-        if (capped && !warnedAboutCap) {
-            qWarning("SockDiagResolver: /proc fd walk hit a cap (%d sockets, "
-                     "%d fds per process, %lld fds in total); flows owned by "
+        const bool full = inodeToPid.size() >= sockdiag::kMaxSocketEntries;
+        if ((walk.capped() || full) && !warnedAboutCap) {
+            qWarning("SockDiagResolver: /proc fd walk hit a cap (%d sockets; %d fds "
+                     "per process, %lld per user, %lld in total); flows owned by "
                      "unwalked fds will report pid=0 (warning once; "
                      "suppressing repeats).",
-                     sockdiag::kMaxSocketEntries, kMaxFdsPerPid,
-                     static_cast<long long>(kMaxFdsPerWalk));
+                     sockdiag::kMaxSocketEntries, ProcFdWalk::kMaxPerPid,
+                     static_cast<long long>(ProcFdWalk::kMaxPerUser),
+                     static_cast<long long>(ProcFdWalk::kMaxTotal));
             warnedAboutCap = true;
         }
-        if (!warnedAboutEacces && readlinkOk == 0 && readlinkEacces > 0) {
+        // Typical cause: uid 0 but no CAP_SYS_PTRACE, so ptrace_may_access()
+        // rejects the read for every other user's process and every flow
+        // reports pid=0 although process-attribution is advertised. Steady
+        // state, hence once.
+        if (!warnedAboutEacces && walk.allDenied()) {
             qWarning("SockDiagResolver: every /proc/<pid>/fd readlink failed "
-                     "with EACCES (%d attempts). Process attribution will "
+                     "with EACCES. Process attribution will "
                      "report pid=0 for every flow. Most likely cause: the "
                      "agent has uid=0 but the systemd unit's "
                      "CapabilityBoundingSet excludes CAP_SYS_PTRACE — "
                      "ptrace_may_access() requires either matching uid "
                      "or CAP_SYS_PTRACE to follow /proc/<pid>/fd/N symlinks "
-                     "for other users' processes.",
-                     readlinkEacces);
+                     "for other users' processes.");
             warnedAboutEacces = true;
         }
         qCInfo(lcVerbose) << "SockDiagResolver: /proc walk refreshed,"
@@ -227,12 +201,58 @@ struct SockDiagResolver::Impl {
             const qint64 end = clock.elapsed();
             nextDumpMs = nextRefreshAt(end, end - now, cacheTtlMs);
         }
-        if (now >= nextProcWalkMs) {
-            const qint64 start = clock.elapsed();
-            refreshProcWalk();
-            const qint64 end = clock.elapsed();
-            nextProcWalkMs = nextRefreshAt(end, end - start, cacheTtlMs);
+    }
+
+    // The known owner, unless it has closed or handed on the socket since.
+    // Checked once per socket table.
+    [[nodiscard]] const Owner *knownOwner(quint64 inode)
+    {
+        const auto it = inodeToPid.find(inode);
+        if (it == inodeToPid.end()) return nullptr;
+        if (it->checkedInDump != dumpCount) {
+            char path[64];
+            std::snprintf(path, sizeof(path), "/proc/%d/fd/%d", it->pid, it->fd);
+            if (socketInodeAt(AT_FDCWD, path) != inode) {
+                inodeToPid.erase(it);
+                return nullptr;
+            }
+            it->checkedInDump = dumpCount;
         }
+        return &*it;
+    }
+
+    // `inode` is in the socket table, so the socket exists.
+    [[nodiscard]] const Owner *findOwner(quint64 inode)
+    {
+        const qint64 now   = clock.elapsed();
+        const Owner *owner = knownOwner(inode);
+        if (owner && now - walkedAtMs < kMaxWalkAgeMs) return owner;
+
+        const auto miss = ownerless.constFind(inode);
+        if (!owner && miss != ownerless.constEnd() && now < miss->retryAtMs) return nullptr;
+
+        if (!owner && now >= nextQuickWalkMs && !flowOwners.isEmpty()) {
+            walkFlowOwners();
+            const qint64 end = clock.elapsed();
+            nextQuickWalkMs  = nextRefreshAt(end, end - now, cacheTtlMs);
+            owner = knownOwner(inode);
+            if (owner) return owner;
+        }
+        if (const qint64 start = clock.elapsed(); start >= nextProcWalkMs) {
+            walkedAtMs = start;
+            walkAllProcesses();
+            const qint64 end = clock.elapsed();
+            nextProcWalkMs   = nextRefreshAt(end, end - start, cacheTtlMs);
+            owner = knownOwner(inode); // walking invalidated the pointer
+        }
+        // The walk came after the socket was seen: nobody has it.
+        if (!owner && walkedAtMs >= dumpedAtMs) {
+            if (ownerless.size() >= sockdiag::kMaxSocketEntries) ownerless.clear();
+            Miss &m   = ownerless[inode];
+            m.waitMs    = std::clamp(m.waitMs * 2, kFirstRetryMs, kMaxRetryMs);
+            m.retryAtMs = now + m.waitMs;
+        }
+        return owner;
     }
 };
 
@@ -254,6 +274,7 @@ void SockDiagResolver::setTuning(const ResolverTuning &tuning)
     const qint64 soonest = m_d->clock.elapsed() + m_d->cacheTtlMs;
     m_d->nextDumpMs     = std::min(m_d->nextDumpMs, soonest);
     m_d->nextProcWalkMs = std::min(m_d->nextProcWalkMs, soonest);
+    m_d->nextQuickWalkMs = std::min(m_d->nextQuickWalkMs, soonest);
 }
 
 SockDiagResolver::~SockDiagResolver()
@@ -289,6 +310,14 @@ QStringList SockDiagResolver::capabilities() const
     return { QStringLiteral("process-attribution") };
 }
 
+bool SockDiagResolver::isFallbackFor(const Connection &flow) const
+{
+    if (flow.proto != L4Proto::Udp) return false;
+    std::scoped_lock lock(m_d->mu);
+    return m_d->isToMany(flow.socketRemote().address)
+        && !m_d->hostAddrs.contains(flow.socketLocal().address);
+}
+
 qint32 SockDiagResolver::resolvePid(const Connection &flow)
 {
     if (!m_d->ready) return 0;
@@ -309,26 +338,34 @@ qint32 SockDiagResolver::resolvePid(const Connection &flow)
     const Endpoint &remote = flow.socketRemote();
     quint64 inode = sockdiag::kAmbiguousLocalInode;
     if (const auto it = m_d->keyToInode.constFind(
-            makeKey(proto, local.address, local.port, remote.address, remote.port));
+            sockdiag::makeFlowKey(proto, local.address, local.port, remote.address, remote.port));
         it != m_d->keyToInode.constEnd()) {
         inode = *it;
     } else if (proto != IPPROTO_TCP) {
-        inode = sockdiag::lookupLocalInode(m_d->keyToInode, proto, local.address,
-                                           local.port, flow.ifIndex);
+        // A socket bound to "any address" means any of THIS host's. A flow
+        // merely passing through from the same port isn't its business, but a
+        // multicast or broadcast one that we receive is.
+        const Endpoint *here = &local;
+        if (!m_d->hostAddrs.contains(local.address))
+            here = m_d->isToMany(remote.address) ? &remote : nullptr;
+        if (here)
+            inode = sockdiag::lookupLocalInode(m_d->keyToInode, proto, here->address,
+                                               here->port, flow.ifIndex);
     }
     if (sockdiag::isAmbiguousLocalInode(inode)) return 0;
-    auto itPid = m_d->inodeToPid.constFind(inode);
-    if (itPid == m_d->inodeToPid.constEnd()) return 0;
+    const auto *owner = m_d->findOwner(inode);
+    if (!owner) return 0;
 
     // Defend against PID reuse: if the pid's starttime has changed
     // since we enrolled it, a different process now holds that pid
     // and any later /proc/<pid>/* we'd read would be wrong.
-    const auto stNow = procsnap::pidStartTime(itPid->pid);
-    if (!stNow.has_value() || *stNow != itPid->startTime) {
+    const auto stNow = procsnap::pidStartTime(owner->pid);
+    if (!stNow.has_value() || *stNow != owner->startTime) {
         return 0;
     }
 
-    return itPid->pid;
+    m_d->flowOwners.insert(owner->pid);
+    return owner->pid;
 }
 
 std::optional<ProcessInfo> SockDiagResolver::enrichPid(qint32 pid)
@@ -337,7 +374,6 @@ std::optional<ProcessInfo> SockDiagResolver::enrichPid(qint32 pid)
 
     {
         std::scoped_lock lock(m_d->mu);
-        m_d->maybeRefresh();
         auto it = m_d->pidToStartTime.constFind(pid);
         if (it == m_d->pidToStartTime.constEnd()) return std::nullopt;
 

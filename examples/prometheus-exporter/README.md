@@ -94,8 +94,10 @@ the label cardinality explode, and a sum over *currently-open* flows is not
 monotonic (it drops when a flow closes), which corrupts `rate()`. qiftop
 already computes rates from raw deltas, so the exporter ships those as gauges
 and lets PromQL window them with `avg_over_time` / `max_over_time` — the
-correct idiom for an externally-computed rate. Cardinality stays bounded to
-the number of containers/processes, not the number of 5-tuples.
+correct idiom for an externally-computed rate. There is one series per
+container and per process name, not per 5-tuple. On hosts that start many
+short-lived containers that still adds up: each new container is a new series.
+Drop the `qiftop_container_*` metrics with `metric_relabel_configs` there.
 
 Attribution labels (`container`, `runtime`, `comm`, `uid`) are populated only
 when the agent advertises the attribution capability tokens; otherwise the

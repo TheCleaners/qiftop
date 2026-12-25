@@ -23,6 +23,7 @@ BsdNetworkMonitor::~BsdNetworkMonitor()
 
 void BsdNetworkMonitor::start()
 {
+    m_worker->setInitialIntervalMs(m_intervalMs); // the thread isn't running yet
     m_thread.start();
 }
 
@@ -38,6 +39,7 @@ void BsdNetworkMonitor::stop()
 
 void BsdNetworkMonitor::setPollIntervalMs(int ms)
 {
+    m_intervalMs = ms;
     if (!m_thread.isRunning())
         return;
     QMetaObject::invokeMethod(m_worker, "setPollIntervalMs",

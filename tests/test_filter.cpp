@@ -7,6 +7,7 @@
 #include "util/ConnectionFilter.h"
 #include "backend/Connection.h"
 
+#include <QElapsedTimer>
 #include <QHostAddress>
 #include <QString>
 #include <QtTest/QtTest>
@@ -372,6 +373,81 @@ private slots:
         QVERIFY( matches(QStringLiteral("port=443"), s));
         QVERIFY( matches(QStringLiteral("proto=sctp"), s));
         QVERIFY( matches(QStringLiteral("proto=icmp"), p));
+    }
+
+    void longChains()
+    {
+        QStringList terms;
+        for (int i = 1; i <= 300; ++i) terms << QStringLiteral("port:%1").arg(i);
+        Connection c;
+        c.proto = L4Proto::Tcp;
+        c.remote.port = 1;                                 // the innermost term
+        const Context ctx{c, {}, {}, 0, 0};
+        auto r = parse(terms.join(QStringLiteral(" or ")));
+        QVERIFY2(r.error.isEmpty(), qPrintable(r.error));
+        QVERIFY(qiftop::filter::matches(r.expr, ctx));
+        for (QString &t : terms) t = QStringLiteral("not port:9999");
+        r = parse(terms.join(QStringLiteral(" and ")));
+        QVERIFY(qiftop::filter::matches(r.expr, ctx));
+
+        while (terms.size() <= 1000) terms << terms.first();
+        QVERIFY(parse(terms.join(QStringLiteral(" or "))).error.contains(QStringLiteral("too many")));
+    }
+
+    void ipv6WithoutQuotes()
+    {
+        Connection c;
+        c.proto  = L4Proto::Tcp;
+        c.local  = {QHostAddress(QStringLiteral("2001:db8::1")), 5000};
+        c.remote = {QHostAddress(QStringLiteral("::1")), 443};
+        c.direction = Direction::Outbound;
+        const Context ctx{c, {}, {}, 0, 0};
+        for (const char *yes : {"src=2001:db8::1", "dst=::1", "dst:::1", "2001:db8::", "::1",
+                                "host:db8 and dport:443", "(src=2001:db8::1)",
+                                "src=2001:db8::1 and dst=::1", "not dst=::2"})
+            QVERIFY2(matches(QString::fromLatin1(yes), ctx), yes);
+        QVERIFY(!matches(QStringLiteral("src=2001:db8::2"), ctx));
+        QVERIFY(!parse(QStringLiteral("nosuch:value")).error.isEmpty());
+        QVERIFY(!parse(QStringLiteral("dead:beef")).error.isEmpty());
+    }
+
+    void quotedRegexKeepsBackslashes()
+    {
+        Connection c;
+        c.local.address  = QHostAddress(QStringLiteral("192.168.1.5"));
+        c.remote.address = QHostAddress(QStringLiteral("1.1.1.1"));
+        c.process.pid  = 1;
+        c.process.comm = QStringLiteral("a\"b\\c");
+        const Context ctx{c, {}, {}, 0, 0};
+        QVERIFY(matches(QStringLiteral("src ~ \"^(192|10)\\.168\\.\\d\""), ctx));
+        QVERIFY(!matches(QStringLiteral("src ~ \"^19\\.\""), ctx));
+        QVERIFY(matches(QStringLiteral("comm=\"a\\\"b\\\\c\""), ctx));
+    }
+
+    // Matching runs in the UI thread, for every row.
+    void runawayRegexIsStopped()
+    {
+        Connection c;
+        c.process.pid  = 1;
+        c.process.comm = QString(40, QLatin1Char('a')) + QLatin1Char('!');
+        const Context ctx{c, {}, {}, 0, 0};
+        const auto r = parse(QStringLiteral("comm ~ \"(a+)+$\""));
+        QVERIFY(r.error.isEmpty());
+        QElapsedTimer t;
+        t.start();
+        QVERIFY(!qiftop::filter::matches(r.expr, ctx));
+        QVERIFY2(t.elapsed() < 500, qPrintable(QString::number(t.elapsed())));
+    }
+
+    void unknownOwnerIsNotRoot()
+    {
+        Connection c;
+        const Context ctx{c, {}, {}, 0, 0};
+        QVERIFY(!matches(QStringLiteral("uid=0"), ctx));
+        QVERIFY(!matches(QStringLiteral("uid<1000"), ctx));
+        QVERIFY(matches(QStringLiteral("uid!=0"), ctx));
+        c.process.pid = 1;
+        QVERIFY(matches(QStringLiteral("uid=0"), ctx));
     }
 };
 

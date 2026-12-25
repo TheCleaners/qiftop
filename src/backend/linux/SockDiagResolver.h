@@ -60,6 +60,10 @@ public:
 
     [[nodiscard]] qint32 resolvePid(const Connection &flow) override;
 
+    // Multicast or broadcast sent by somebody else, a container perhaps: we can
+    // name a program here that receives it, but who sent it is the better answer.
+    [[nodiscard]] bool isFallbackFor(const Connection &flow) const override;
+
     [[nodiscard]] std::optional<ProcessInfo>
         enrichPid(qint32 pid) override;
 

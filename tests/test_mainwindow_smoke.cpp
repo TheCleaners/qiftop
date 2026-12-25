@@ -27,6 +27,8 @@
 
 #include <algorithm>
 
+#include <QContextMenuEvent>
+#include <QTableView>
 #include <QAction>
 #include <QActionGroup>
 #include <QApplication>
@@ -36,7 +38,9 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QMenu>
+#include <QScrollBar>
 #include <QSignalSpy>
+#include <QStyledItemDelegate>
 #include <QStandardPaths>
 #include <QTemporaryDir>
 #include <QTest>
@@ -49,6 +53,7 @@
 
 #include "config/Settings.h"
 #include "ui/ConnectionModel.h"
+#include "ui/ConnectionTreeView.h"
 #include "ui/SettingsDialog.h"
 #include "ui/MainWindow.h"
 #include "fakes/FakeMonitors.h"
@@ -826,6 +831,14 @@ private slots:
         QVERIFY(banner->isVisible());
         QVERIFY2(label->text().contains(QStringLiteral("CAP_NET_ADMIN")),
                  "accountingUnavailable clobbered the EPERM banner");
+
+        // It goes away once connections can be read.
+        Connection c;
+        c.proto  = L4Proto::Tcp;
+        c.local  = {QHostAddress(QStringLiteral("10.0.0.1")), 5000};
+        c.remote = {QHostAddress(QStringLiteral("1.1.1.1")), 443};
+        connMon.emitSnapshot({c});
+        QVERIFY(!banner->isVisible());
 
         // And the reverse order: accounting-only shows ITS banner when
         // nothing more severe was displayed. Fresh window for a clean
@@ -1958,8 +1971,10 @@ private slots:
         c.rxBytes = 10'000'000;               // big jump -> a long tween
         m.updateConnections({c});
         QVERIFY(!spy.isEmpty());
-        // Poll update: role-less (anything, incl. attribution, may change).
-        QVERIFY(spy.last().at(2).value<QList<int>>().isEmpty());
+        // Poll update: anything, incl. attribution, but not the row height.
+        QCOMPARE(spy.last().at(2).value<QList<int>>(), ConnectionModel::updateRoles());
+        QVERIFY(ConnectionModel::updateRoles().contains(ConnectionModel::ConnectionRole));
+        QVERIFY(!ConnectionModel::updateRoles().contains(Qt::SizeHintRole));
 
         spy.clear();
         QTest::qWait(60);                     // part-way through the tween
@@ -1967,6 +1982,134 @@ private slots:
         QVERIFY(!spy.isEmpty());
         for (const auto &args : std::as_const(spy))
             QCOMPARE(args.at(2).value<QList<int>>(), ConnectionModel::rateRoles());
+    }
+
+    // Measuring a row lays out a text document; a poll must not do that for
+    // every row it updates.
+    void pollUpdateDoesNotMeasureRows()
+    {
+        struct CountingDelegate : QStyledItemDelegate {
+            mutable int measured = 0;
+            QSize sizeHint(const QStyleOptionViewItem &, const QModelIndex &) const override
+            { ++measured; return {50, 20}; }
+        };
+        ConnectionModel m;
+        QList<Connection> flows;
+        for (quint16 i = 0; i < 200; ++i) {
+            Connection c;
+            c.proto  = L4Proto::Tcp;
+            c.local  = {QHostAddress(QStringLiteral("10.0.0.1")), quint16(5000 + i)};
+            c.remote = {QHostAddress(QStringLiteral("1.1.1.1")), 443};
+            flows << c;
+        }
+        CountingDelegate d;
+        ConnectionTreeView v;
+        v.setItemDelegate(&d);
+        v.setModel(&m);
+        m.updateConnections(flows);
+        v.resize(400, 300);
+        v.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&v));
+        v.scrollToBottom();
+        QCoreApplication::processEvents();
+
+        d.measured = 0;
+        for (Connection &c : flows)
+            c.rxBytes += 1000;
+        m.updateConnections(flows);
+        QCOMPARE(d.measured, 0);
+        emit m.dataChanged(m.index(0, 0), m.index(199, 0));   // e.g. names resolved
+        QVERIFY(d.measured > 0);
+    }
+
+    // Interfaces come and go with every container.
+    void interfaceSelectionSurvivesNewInterface()
+    {
+        SettingsSandbox sandbox;
+        Settings settings;
+        FakeNetworkMonitor    netMon;
+        FakeConnectionMonitor connMon;
+        FakeDnsResolver       dns;
+        MainWindow w(&settings, &netMon, &connMon, &dns);
+        w.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&w));
+        const auto iface = [](const char *name) {
+            InterfaceStats s;
+            s.name = QString::fromLatin1(name);
+            s.isUp = true;
+            return s;
+        };
+        netMon.emitSnapshot({iface("eth0"), iface("wlan0")});
+        auto *view = w.findChild<QTableView *>(QStringLiteral("netView"));
+        QVERIFY(view);
+        view->selectRow(1);
+        QCOMPARE(view->currentIndex().siblingAtColumn(0).data().toString(), QStringLiteral("wlan0"));
+        netMon.emitSnapshot({iface("eth0"), iface("veth1"), iface("wlan0")});
+        const auto rows = view->selectionModel()->selectedRows();
+        QCOMPARE(rows.size(), 1);
+        QCOMPARE(rows.first().data().toString(), QStringLiteral("wlan0"));
+        QCOMPARE(view->currentIndex().siblingAtColumn(0).data().toString(), QStringLiteral("wlan0"));
+        netMon.emitSnapshot({iface("eth0")});
+        QVERIFY(view->selectionModel()->selectedRows().isEmpty());
+
+        // ... and the view stays where the user scrolled it.
+        QList<InterfaceStats> many;
+        for (int i = 0; i < 200; ++i)
+            many << iface(qPrintable(QStringLiteral("if%1").arg(i, 3, 10, QLatin1Char('0'))));
+        netMon.emitSnapshot(many);
+        view->selectRow(0);
+        view->verticalScrollBar()->setValue(100);
+        QCOMPARE(view->verticalScrollBar()->value(), 100);
+        netMon.emitSnapshot(many << iface("veth9"));
+        QCoreApplication::processEvents();
+        QCOMPARE(view->verticalScrollBar()->value(), 100);
+        QCOMPARE(view->currentIndex().row(), 0);
+    }
+
+    // The Menu key opens the menu of the current row.
+    void menuKeyUsesCurrentRow()
+    {
+        SettingsSandbox sandbox;
+        Settings settings;
+        FakeNetworkMonitor    netMon;
+        FakeConnectionMonitor connMon;
+        FakeDnsResolver       dns;
+        MainWindow w(&settings, &netMon, &connMon, &dns);
+        w.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&w));
+        QList<InterfaceStats> stats;
+        for (int i = 0; i < 5; ++i) {
+            InterfaceStats s;
+            s.name = QStringLiteral("eth%1").arg(i);
+            stats << s;
+        }
+        netMon.emitSnapshot(stats);
+        auto *view = w.findChild<QTableView *>(QStringLiteral("netView"));
+        view->selectRow(3);
+        QStringList entries;
+        QTimer::singleShot(0, &w, [&entries] {
+            if (auto *menu = qobject_cast<QMenu *>(QApplication::activePopupWidget())) {
+                for (const QAction *a : menu->actions()) entries << a->text();
+                menu->close();
+            }
+        });
+        QContextMenuEvent ev(QContextMenuEvent::Keyboard, QPoint(5, 5), view->mapToGlobal(QPoint(5, 5)));
+        QApplication::sendEvent(view, &ev);
+        QVERIFY(!entries.isEmpty());
+        QVERIFY2(entries.first().contains(QStringLiteral("eth3")), qPrintable(entries.first()));
+    }
+
+    // Any local user can pick a process name.
+    void namesCannotRearrangeTheTable()
+    {
+        ConnectionModel m;
+        Connection c;
+        c.proto = L4Proto::Tcp;
+        c.process.pid  = 5;
+        c.process.comm = QStringLiteral("a\u202eb\nc");
+        m.updateConnections({c});
+        const auto cell = m.index(0, int(ConnectionModel::Column::Process)).data().toString();
+        QVERIFY(cell.contains(QStringLiteral("a\ufffdb\ufffdc")));
     }
 };
 

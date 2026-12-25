@@ -5,6 +5,9 @@
 #include "util/ConnectionHeuristics.h"
 
 #include <algorithm>
+#include <optional>
+#include <utility>
+#include <vector>
 
 #include <sys/types.h>
 #include <sys/socket.h>
@@ -28,6 +31,7 @@ namespace {
 
 constexpr int    kSnapLen        = 128;   // enough for L2 + IPv6 + TCP headers
 constexpr qint64 kSyncMs         = 3000;  // look for new interfaces this often
+constexpr int    kBufferBytes    = 4 * 1024 * 1024;
 constexpr int    kCaptureTimeout = 100;   // pcap to_ms
 constexpr qint64 kFlowTtlMs      = 30000; // prune flows unseen this long
 constexpr int    kMaxFlows       = 16384; // hard cap on tracked flows
@@ -42,13 +46,14 @@ constexpr qint64 kRefreshGapPerCost   = 5;
 // come from another process that was given the same port.
 constexpr qint64 kUdpReuseIdleMs      = 2000;
 
-LinkType linkTypeOf(int datalink)
+std::optional<LinkType> linkTypeOf(int datalink)
 {
     switch (datalink) {
     case DLT_EN10MB: return LinkType::Ethernet;
     case DLT_NULL:
     case DLT_LOOP:   return LinkType::AddressFamily;
-    default:         return LinkType::Raw;
+    case DLT_RAW:    return LinkType::Raw;
+    default:         return {}; // e.g. pflog: copies of packets, in its own format
     }
 }
 
@@ -158,6 +163,8 @@ void BsdConnectionWorker::syncCaptures()
         pcap_set_promisc(p, 0);
         pcap_set_timeout(p, kCaptureTimeout);
         pcap_set_immediate_mode(p, 1);
+        // The kernel reduces this to its limit (net.bpf.maxbufsize).
+        pcap_set_buffer_size(p, kBufferBytes);
         if (const int rc = pcap_activate(p); rc < 0) {
             qCInfo(lcVerbose).noquote()
                 << "bsd-capture: skip" << name << ":" << pcap_geterr(p);
@@ -165,6 +172,11 @@ void BsdConnectionWorker::syncCaptures()
             continue;
         }
         pcap_setnonblock(p, 1, errbuf);
+        const auto link = linkTypeOf(pcap_datalink(p));
+        if (!link) {
+            pcap_close(p);
+            continue;
+        }
         const int fd = pcap_get_selectable_fd(p);
         if (fd < 0) {
             qCInfo(lcVerbose).noquote()
@@ -175,7 +187,7 @@ void BsdConnectionWorker::syncCaptures()
         CaptureHandle h;
         h.pcap     = p;
         h.fd       = fd;
-        h.link     = linkTypeOf(pcap_datalink(p));
+        h.link     = *link;
         h.iface    = name;
         h.ifIndex  = it.value();
         h.notifier = new QSocketNotifier(fd, QSocketNotifier::Read, this);
@@ -220,7 +232,8 @@ void BsdConnectionWorker::start()
     m_newFlowTimer->setSingleShot(true);
     m_newFlowTimer->setTimerType(Qt::PreciseTimer);
     connect(m_newFlowTimer, &QTimer::timeout, this, &BsdConnectionWorker::resolveNewFlows);
-    m_timer->start(1000);
+    if (m_intervalMs <= 0) return;
+    m_timer->start(m_intervalMs);
     emitSnapshot();
 }
 
@@ -262,18 +275,22 @@ void BsdConnectionWorker::onReadable(int fd)
     if (!target)
         return;
 
+    struct Batch {
+        BsdConnectionWorker *worker;
+        const CaptureHandle *handle;
+        qint64               nowMs;
+    };
     struct Trampoline {
         static void cb(u_char *user, const struct pcap_pkthdr *hdr,
                        const u_char *bytes)
         {
-            auto *ctx = reinterpret_cast<std::pair<BsdConnectionWorker *,
-                                                    const CaptureHandle *> *>(user);
-            ctx->first->handlePacket(*ctx->second,
-                                     reinterpret_cast<const quint8 *>(bytes),
-                                     hdr->caplen, hdr->len);
+            const auto *ctx = reinterpret_cast<const Batch *>(user);
+            ctx->worker->handlePacket(*ctx->handle,
+                                      reinterpret_cast<const quint8 *>(bytes),
+                                      hdr->caplen, hdr->len, ctx->nowMs);
         }
     };
-    std::pair<BsdConnectionWorker *, const CaptureHandle *> ctx{this, target};
+    Batch ctx{this, target, qiftop::backend::monotonicMs()};
     if (pcap_dispatch(target->pcap, -1, &Trampoline::cb,
                       reinterpret_cast<u_char *>(&ctx)) < 0) {
         // Interface gone or down. Left open, the fd stays readable and this
@@ -283,6 +300,22 @@ void BsdConnectionWorker::onReadable(int fd)
         closeCapture(*target);
     }
     resolveNewFlows();
+}
+
+// Rates are too low while the kernel discards packets we don't fetch in time.
+void BsdConnectionWorker::checkDrops()
+{
+    quint32 lost = 0;
+    for (CaptureHandle &h : m_handles) {
+        pcap_stat st{};
+        if (h.pcap && pcap_stats(h.pcap, &st) == 0)
+            lost += st.ps_drop - std::exchange(h.dropped, st.ps_drop);
+    }
+    if (lost == 0 || (m_sinceDropWarning.isValid() && m_sinceDropWarning.elapsed() < 60'000))
+        return;
+    m_sinceDropWarning.start();
+    qWarning("bsd-capture: too busy, %u packets were not counted; rates are too low. "
+             "A larger capture buffer helps (sysctl net.bpf.maxbufsize).", lost);
 }
 
 void BsdConnectionWorker::refreshOwners()
@@ -320,7 +353,7 @@ void BsdConnectionWorker::resolveNewFlows()
 }
 
 void BsdConnectionWorker::handlePacket(const CaptureHandle &h, const quint8 *data,
-                                       quint32 caplen, quint32 wireLen)
+                                       quint32 caplen, quint32 wireLen, qint64 nowMs)
 {
     const auto packet = m_parser.parse(h.link, data, caplen);
     if (!packet)
@@ -368,7 +401,6 @@ void BsdConnectionWorker::handlePacket(const CaptureHandle &h, const quint8 *dat
         it = m_flows.insert(key, acc);
     }
     FlowAcc &acc = it.value();
-    const qint64 nowMs = qiftop::backend::monotonicMs();
     const bool owns = m_addrIfIndex.value(local.address) == h.ifIndex;
     CaptureChoice &capture = isTx ? acc.txCapture : acc.rxCapture;
     const bool counts = capture.accept(h.ifIndex, owns, nowMs);
@@ -409,6 +441,7 @@ void BsdConnectionWorker::emitSnapshot()
 
     if (m_sinceSync.elapsed() >= kSyncMs)
         syncCaptures();
+    checkDrops();
     const qint64 now = sampleMs;
     QList<Connection> out;
     out.reserve(m_flows.size());
@@ -451,12 +484,20 @@ void BsdConnectionWorker::emitSnapshot()
     // Linux agent's snapshot-cap behaviour) so a busy host doesn't ship a
     // huge list to the aggregator/UI every tick.
     if (out.size() > kSnapshotCap) {
-        std::partial_sort(
-            out.begin(), out.begin() + kSnapshotCap, out.end(),
-            [](const Connection &a, const Connection &b) {
-                return (a.rxBytes + a.txBytes) > (b.rxBytes + b.txBytes);
-            });
-        out.resize(kSnapshotCap);
+        // By pointer: packets are waiting, and moving Connections is slow.
+        std::vector<Connection *> order;
+        order.reserve(size_t(out.size()));
+        for (Connection &c : out)
+            order.push_back(&c);
+        std::nth_element(order.begin(), order.begin() + kSnapshotCap, order.end(),
+                         [](const Connection *a, const Connection *b) {
+                             return a->rxBytes + a->txBytes > b->rxBytes + b->txBytes;
+                         });
+        QList<Connection> top;
+        top.reserve(kSnapshotCap);
+        for (int i = 0; i < kSnapshotCap; ++i)
+            top.append(std::move(*order[size_t(i)]));
+        out = std::move(top);
     }
 
     emit connectionsUpdated(out, sampleMs);

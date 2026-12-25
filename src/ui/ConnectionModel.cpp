@@ -1,5 +1,6 @@
 #include "ConnectionModel.h"
 #include "GaugeRoles.h"
+#include "util/Printable.h"
 #include "util/Units.h"
 
 #include <QApplication>
@@ -23,6 +24,23 @@ bool containerUnknown(const Connection &c)
 {
     return c.process.pid <= 0 && c.reason != AttributionReason::Resolved;
 }
+
+// Names come from other users; nothing they put in one may rearrange the text
+// around it. Done once here, so that filters and menus agree with the table.
+QList<Connection> printableNames(QList<Connection> conns)
+{
+    const auto clean = [](qiftop::backend::ContainerInfo &ci) {
+        ci.id   = util::printable(std::move(ci.id));
+        ci.name = util::printable(std::move(ci.name));
+    };
+    for (Connection &c : conns) {
+        c.process.comm = util::printable(std::move(c.process.comm));
+        clean(c.container);
+        for (auto &ci : c.containerChain)
+            clean(ci);
+    }
+    return conns;
+}
 } // namespace
 
 ConnectionModel::ConnectionModel(QObject *parent)
@@ -44,11 +62,13 @@ ConnectionModel::ConnectionModel(QObject *parent)
     connect(&m_agg, &ConnectionAggregator::rowsUpdated, this,
             [this, lastCol](int first, int last) {
                 // A smoothing step only moves the displayed rates; a poll
-                // update can change anything (incl. attribution → group key).
-                if (m_advancingSmoothing)
-                    emit dataChanged(index(first, 0), index(last, lastCol), rateRoles());
-                else
-                    emit dataChanged(index(first, 0), index(last, lastCol));
+                // update can change anything (incl. attribution → group key)
+                // but the flow's own text.
+                // Anything else (a resolved hostname) may change that too.
+                emit dataChanged(index(first, 0), index(last, lastCol),
+                                 m_advancingSmoothing ? rateRoles()
+                                 : m_polling          ? updateRoles()
+                                                      : QList<int>{});
             });
     connect(&m_agg, &ConnectionAggregator::viewDataChanged, this,
             [this, lastCol] {
@@ -61,6 +81,25 @@ QList<int> ConnectionModel::rateRoles()
 {
     return {Qt::DisplayRole, SortRole, RxRateRole, TxRateRole,
             qiftop::ui::GaugeFractionRole};
+}
+
+QList<int> ConnectionModel::updateRoles()
+{
+    return rateRoles() << ConnectionRole << Qt::ToolTipRole << Qt::FontRole
+                       << Qt::ForegroundRole << Qt::BackgroundRole
+                       << qiftop::ui::GaugeDarkColorRole;
+}
+
+void ConnectionModel::updateConnections(QList<Connection> connections, qint64 sampleMs)
+{
+    const QScopedValueRollback guard(m_polling, true);
+    m_agg.updateConnections(printableNames(std::move(connections)), sampleMs);
+}
+
+void ConnectionModel::applyAttributionPatch(const QList<Connection> &patch)
+{
+    const QScopedValueRollback guard(m_polling, true); // same roles as a poll
+    m_agg.applyAttributionPatch(printableNames(patch));
 }
 
 void ConnectionModel::advanceSmoothing()
@@ -467,8 +506,8 @@ QVariantList ConnectionModel::exportRow(int row) const
         r.txRate,
         m_agg.rxReference(r),
         m_agg.txReference(r),
-        c.process.pid,
-        c.process.uid,
+        c.process.valid() ? QVariant(c.process.pid) : QVariant(),
+        c.process.valid() ? QVariant(c.process.uid) : QVariant(),
         c.process.comm,
         c.container.runtime,
         c.container.id,

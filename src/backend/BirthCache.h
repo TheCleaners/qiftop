@@ -4,6 +4,7 @@
 
 #include <QHash>
 #include <QHostAddress>
+#include <QSet>
 #include <QString>
 #include <QtGlobal>
 
@@ -195,13 +196,36 @@ public:
     // Drop a consumed/stale birth (e.g. once a flow it matched has closed).
     void remove(const BirthKey &key) { m_map.remove(key); }
 
+    // Nothing looks flows up while polling is paused, so births in use would
+    // expire although their flows are still there. Their age stands still.
+    void setPaused(bool paused, qint64 nowMs)
+    {
+        if (paused == (m_pausedAtMs >= 0))
+            return;
+        if (!paused) {
+            for (BirthRecord &r : m_map)
+                if (r.matched && r.insertedMonoMs <= m_pausedAtMs)
+                    r.insertedMonoMs += nowMs - m_pausedAtMs;
+        }
+        m_pausedAtMs = paused ? nowMs : -1;
+    }
+
+    [[nodiscard]] QSet<qint32> pids() const
+    {
+        QSet<qint32> out;
+        out.reserve(m_map.size());
+        for (const BirthRecord &r : m_map)
+            out.insert(r.pid);
+        return out;
+    }
+
     // Reap expired entries. Cheap to call periodically from the reader thread.
     // Returns the number pruned.
     int prune(qint64 nowMs)
     {
         int n = 0;
         for (auto it = m_map.begin(); it != m_map.end();) {
-            if (nowMs - it->insertedMonoMs > m_ttlMs) {
+            if (ageMs(*it, nowMs) > m_ttlMs) {
                 it = m_map.erase(it);
                 ++n;
             } else {
@@ -219,10 +243,15 @@ public:
     [[nodiscard]] qint64 ttlMs() const { return m_ttlMs; }
 
 private:
+    [[nodiscard]] qint64 ageMs(const BirthRecord &r, qint64 nowMs) const
+    {
+        return (r.matched && m_pausedAtMs >= 0 ? m_pausedAtMs : nowMs) - r.insertedMonoMs;
+    }
+
     void evictUnmatched(qint64 nowMs)
     {
         m_map.removeIf([&](const auto &it) {
-            const qint64 age = nowMs - it.value().insertedMonoMs;
+            const qint64 age = ageMs(it.value(), nowMs);
             return age > m_ttlMs || (!it.value().matched && age > kPressureTtlMs);
         });
     }
@@ -230,6 +259,7 @@ private:
     QHash<BirthKey, BirthRecord> m_map;
     int    m_maxEntries;
     qint64 m_ttlMs;
+    qint64 m_pausedAtMs = -1; // -1: not paused
 };
 
 } // namespace qiftop::backend

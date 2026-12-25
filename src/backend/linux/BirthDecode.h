@@ -89,7 +89,8 @@ decodeBirth(const qiftop_birth_event &e, long clkTck, qint64 nowMonoMs)
                                                                  : Direction::Unknown;
 
     d.rec.startTime = (clkTck > 0)
-        ? (e.start_boottime_ns * static_cast<quint64>(clkTck) / 1'000'000'000ULL)
+        // As the kernel does it; multiplying first overflows after 5.8 years.
+        ? e.start_boottime_ns / (1'000'000'000ULL / static_cast<quint64>(clkTck))
         : 0;
     d.rec.firstSeenMonoMs = static_cast<qint64>(e.ts_ns / 1'000'000ULL);
     d.rec.insertedMonoMs  = nowMonoMs;

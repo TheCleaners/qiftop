@@ -76,6 +76,11 @@ public:
         return m_resolver->capabilities();
     }
 
+    [[nodiscard]] bool isFallbackFor(const Connection &flow) const override
+    {
+        return m_resolver->isFallbackFor(flow);
+    }
+
     [[nodiscard]] qint32 resolvePid(const Connection &flow) override
     {
         return m_resolver->resolvePid(flow);
@@ -97,6 +102,8 @@ public:
     {
         return m_resolver->resolveContainerChainForPid(pid);
     }
+
+    void setActive(bool active) override { m_resolver->setActive(active); }
 
     [[nodiscard]] Direction resolveDirection(const Connection &flow) override
     {

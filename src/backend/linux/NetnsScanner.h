@@ -93,7 +93,12 @@ public:
         resolveContainerForPid(qint32) override { return std::nullopt; }
 
 private:
+    void queueTick();
+
     bool                              m_ready = false;
+    std::atomic<bool>                 m_tickQueued{false};
+    // The host's own sockets didn't explain some flow since the last scan.
+    std::atomic<bool>                 m_asked{true};
     std::atomic<bool>                 m_stop{false};
     std::atomic<bool>                 m_active{true};
     QThread                          *m_thread = nullptr;

@@ -7,6 +7,7 @@
 
 #include <QSortFilterProxyModel>
 #include <QStandardItemModel>
+#include <QAbstractItemModelTester>
 #include <QAbstractTableModel>
 #include <QSignalSpy>
 #include <QSortFilterProxyModel>
@@ -314,7 +315,7 @@ private slots:
     // every expanded group in the view — user-reported regression in
     // ByContainer/ByProcess where attribution flap moved flows between
     // groups every few seconds). The row is moved surgically with
-    // fine-grained insert/remove instead.
+    // rowsMoved instead.
     void groupedKeyChangeMovesRowWithoutReset()
     {
         StubFlows src;
@@ -326,7 +327,7 @@ private slots:
         QCOMPARE(p.rowCount(), 2);          // eth0, wlan0
 
         QSignalSpy reset(&p, &QAbstractItemModel::modelReset);
-        QSignalSpy inserted(&p, &QAbstractItemModel::rowsInserted);
+        QSignalSpy movedRows(&p, &QAbstractItemModel::rowsMoved);
         QSignalSpy removed(&p, &QAbstractItemModel::rowsRemoved);
 
         // Move row 0 from eth0 → wlan0: eth0 empties and is removed,
@@ -336,8 +337,8 @@ private slots:
         src.setRow(0, moved, {ConnectionModel::ConnectionRole});
 
         QCOMPARE(reset.size(), 0);          // NO collapse
-        QVERIFY(inserted.size() > 0);
-        QVERIFY(removed.size() > 0);
+        QCOMPARE(movedRows.size(), 1);
+        QCOMPARE(removed.size(), 1);        // the empty group
         QCOMPARE(p.rowCount(), 1);          // only wlan0 remains
         const QModelIndex group = p.index(0, 0);
         QVERIFY(p.isGroupIndex(group));
@@ -1007,6 +1008,34 @@ private slots:
         QVERIFY(ctTip.contains(QStringLiteral("&lt;img")));
         QVERIFY(!ctTip.contains(QStringLiteral("<img")));
         QVERIFY(ctTip.contains(QStringLiteral("Runtime: docker")));
+    }
+
+    // A selected flow stays selected when its process becomes known.
+    void regroupedFlowKeepsItsIndex()
+    {
+        StubFlows src;
+        src.replace({mk("eth0", "", "", 0, ""), mk("eth0", "", "", 0, ""),
+                     mk("eth0", "", "", 7, "curl")});
+        ConnectionGroupProxy p;
+        p.setSourceModel(&src);
+        p.setViewMode(Settings::ConnectionViewMode::ByProcess);
+        QAbstractItemModelTester tester(&p, QAbstractItemModelTester::FailureReportingMode::QtTest);
+        const auto groupOf = [&](int row) {
+            return p.mapFromSource(src.index(row, 0)).parent().row();
+        };
+
+        const QPersistentModelIndex flow(p.mapFromSource(src.index(0, 0)));
+        const QPersistentModelIndex other(p.mapFromSource(src.index(1, 0)));
+        src.setRow(0, mk("eth0", "", "", 7, "curl"), {});          // existing group
+        QVERIFY(flow.isValid());
+        QCOMPARE(p.mapToSource(flow).row(), 0);
+        QCOMPARE(groupOf(0), groupOf(2));
+
+        src.setRow(1, mk("eth0", "", "", 8, "wget"), {});          // new group, old one empties
+        QCOMPARE(p.rowCount(), 2);
+        QCOMPARE(p.mapToSource(other).row(), 1);
+        QCOMPARE(p.mapToSource(flow).row(), 0);
+        QCOMPARE(p.rowCount(QModelIndex(other).parent()), 1);
     }
 };
 

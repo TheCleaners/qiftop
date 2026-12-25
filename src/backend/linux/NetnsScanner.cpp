@@ -1,6 +1,6 @@
 #include "NetnsScanner.h"
 #include "SockDiagDump.h"
-#include "SockDiagParse.h"
+#include "ProcFdWalk.h"
 #include "ProcSnapshot.h"
 
 #include <QByteArray>
@@ -34,6 +34,7 @@
 #include <netinet/in.h>
 
 #include "backend/Connection.h"
+#include "backend/PlatformInfo.h"
 #include "util/Logging.h"
 
 namespace qiftop::backend::linuximpl {
@@ -59,6 +60,9 @@ std::optional<quint64> readNetnsInode(long pid)
     if (::stat(path, &st) != 0) return std::nullopt;
     return quint64(st.st_ino);
 }
+
+// Per namespace: sockets on "any address" times the addresses there.
+constexpr int kMaxWildcardKeys = 4096;
 
 struct NetnsPid
 {
@@ -159,11 +163,28 @@ public slots:
 private slots:
     void tick()
     {
-        if (m_stop && m_stop->load()) return;
-        if (m_anchorFd < 0)            return;
+        m_owner->m_tickQueued.store(false);
+        if (stopping())     return;
+        if (m_anchorFd < 0) return;
         if (!m_owner->m_active.load()) { // idle, or attribution switched off
             m_timer->stop();
             return;
+        }
+        // Requests come from clients, directly or not: however many there are,
+        // they don't make scans follow each other closely.
+        const int interval = m_owner->m_refreshIntervalMs.load();
+        if (m_sinceScan.isValid()) {
+            const qint64 gap  = std::max<qint64>({250, interval / 4, 5 * m_lastCostMs});
+            const qint64 left = std::min<qint64>(gap, 60'000) - m_sinceScan.elapsed();
+            if (left > 0) {
+                m_timer->start(int(left));
+                return;
+            }
+            // Every flow so far had its socket on the host.
+            if (!m_owner->m_asked.exchange(false)) {
+                m_timer->start(interval);
+                return;
+            }
         }
         QElapsedTimer cost;
         cost.start();
@@ -172,7 +193,10 @@ private slots:
             const int want = std::max<int>(m_owner->m_refreshIntervalMs.load(),
                                            int(std::min<qint64>(5 * cost.elapsed(), 60'000)));
             m_timer->start(want);
+            m_lastCostMs = cost.elapsed();
+            m_sinceScan.start();
         });
+        ProcFdWalk walk;
 
         // 1) Walk /proc once, grouping pids by netns inode. The first pid
         //    in each bucket remains the representative used for setns().
@@ -223,8 +247,10 @@ private slots:
         QHash<quint64, NetnsScanner::PidStamp>              mergedInode;
         QHash<qint32, quint64>                              mergedPid;
         for (const auto &ns : netnses) {
-            scanOneNetns(ns, mergedKey, mergedInode, mergedPid);
+            if (stopping()) return;
+            scanOneNetns(ns, walk, mergedKey, mergedInode, mergedPid);
         }
+        if (walk.capped()) warnMapCapOnce();
 
         // 3) Publish atomically.
         {
@@ -238,7 +264,9 @@ private slots:
     }
 
 private:
-    void scanOneNetns(const NetnsBucket &ns,
+    [[nodiscard]] bool stopping() const { return m_stop && m_stop->load(); }
+
+    void scanOneNetns(const NetnsBucket &ns, ProcFdWalk &walk,
                       QHash<QByteArray, quint64>             &outKey,
                       QHash<quint64, NetnsScanner::PidStamp> &outInode,
                       QHash<qint32, quint64>                 &outPid)
@@ -287,17 +315,38 @@ private:
         const int nlFd = sockdiag::openSockDiagSocket();
         if (nlFd >= 0) {
             QHash<QByteArray, quint64> nsKeyToInode;
-            (void)sockdiag::dumpSocketsViaFd(nlFd, AF_INET,  IPPROTO_TCP, nsKeyToInode, 1);
-            (void)sockdiag::dumpSocketsViaFd(nlFd, AF_INET6, IPPROTO_TCP, nsKeyToInode, 2);
-            (void)sockdiag::dumpSocketsViaFd(nlFd, AF_INET,  IPPROTO_UDP, nsKeyToInode, 3);
-            (void)sockdiag::dumpSocketsViaFd(nlFd, AF_INET6, IPPROTO_UDP, nsKeyToInode, 4);
-            sockdiag::readPingSockets(nsKeyToInode);
+            QList<std::pair<QByteArray, quint64>> wildcards;
+            sockdiag::dumpAllSockets(nlFd, nsKeyToInode);
             ::close(nlFd);
+
+            // "Any address" is any address of this namespace. The merged map
+            // has to say which, or a container's socket would claim the flows
+            // of every other one, and those that merely pass the host.
+            QSet<QHostAddress> addrs;
+            for (auto it = nsKeyToInode.cbegin(); it != nsKeyToInode.cend();) {
+                if (!sockdiag::isWildcardLocalKey(it.key())) { ++it; continue; }
+                wildcards.append({it.key(), it.value()});
+                it = nsKeyToInode.erase(it);
+            }
+            if (!wildcards.isEmpty())
+                addrs = platform::localAddresses();
+            // Anyone can create a namespace with thousands of addresses, and
+            // the merged map is shared by all.
+            int budget = kMaxWildcardKeys;
+            for (const auto &[key, inode] : std::as_const(wildcards)) {
+                if (budget <= 0 || stopping()) break;
+                for (const QByteArray &k : sockdiag::onAddresses(key, addrs, budget)) {
+                    sockdiag::insertLocalKey(nsKeyToInode, k, inode);
+                    --budget;
+                }
+            }
+            if (budget <= 0) warnMapCapOnce();
 
             // 2b) Scan only the pids already grouped for this netns and
             //     build inode→pid pairs.
             QHash<quint64, NetnsScanner::PidStamp> nsInodeToPid;
-            buildInodeToPidForNetns(ns, nsInodeToPid);
+            if (!nsKeyToInode.isEmpty())
+                buildInodeToPidForNetns(ns, walk, nsInodeToPid);
 
             // 2c) Merge: only flow tuples whose socket inode resolves
             //     to a pid in this netns are useful (otherwise the
@@ -353,10 +402,9 @@ private:
     // still see the host's full /proc tree because we never changed
     // mount namespaces. That's exactly what we want.
     void buildInodeToPidForNetns(
-        const NetnsBucket &ns,
+        const NetnsBucket &ns, ProcFdWalk &walk,
         QHash<quint64, NetnsScanner::PidStamp> &out)
     {
-        std::vector<char> linkBuf(256);
         for (const NetnsPid &entry : ns.pids) {
             // M9: same hard cap as the merge step — a socket-fd flood
             // inside one container must not stall/OOM the root agent.
@@ -364,34 +412,11 @@ private:
                 warnMapCapOnce();
                 break;
             }
-            const long pid = entry.pid;
-            if (pid <= 0) continue;
-
-            char fdPath[64];
-            std::snprintf(fdPath, sizeof(fdPath), "/proc/%ld/fd", pid);
-            DIR *fdDir = ::opendir(fdPath);
-            if (!fdDir) continue;
-            while (auto *fde = ::readdir(fdDir)) {
-                if (fde->d_name[0] == '.') continue;
-                char linkPath[96];
-                std::snprintf(linkPath, sizeof(linkPath),
-                              "/proc/%ld/fd/%s", pid, fde->d_name);
-                for (;;) {
-                    const ssize_t n = ::readlink(linkPath, linkBuf.data(),
-                                                 linkBuf.size());
-                    if (n < 0) break;
-                    if (static_cast<size_t>(n) < linkBuf.size()) {
-                        if (auto inode = sockdiag::parseSocketLinkBytes(
-                                linkBuf.data(), qsizetype(n))) {
-                            out.insert(*inode,
-                                       { qint32(pid), entry.startTime });
-                        }
-                        break;
-                    }
-                    linkBuf.resize(linkBuf.size() * 2);
-                }
-            }
-            ::closedir(fdDir);
+            if (stopping()) return;
+            if (entry.pid <= 0) continue;
+            walk.visit(entry.pid, [&](quint64 inode, int) {
+                out.insert(inode, { qint32(entry.pid), entry.startTime });
+            });
         }
     }
 
@@ -401,10 +426,9 @@ private:
     void warnMapCapOnce()
     {
         if (m_warnedMapCap) return;
-        qWarning("NetnsScanner: cross-netns socket map hit the %d-entry "
-                 "cap; flows beyond it will report as host/unattributed "
-                 "(warning once; suppressing repeats).",
-                 sockdiag::kMaxSocketEntries);
+        qWarning("NetnsScanner: too many sockets, open files or addresses in "
+                 "other network namespaces; some of their flows will show no "
+                 "process (warning once; suppressing repeats).");
         m_warnedMapCap = true;
     }
 
@@ -412,6 +436,8 @@ private:
     NetnsScanner       *m_owner       = nullptr;
     std::atomic<bool>  *m_stop        = nullptr;
     QTimer             *m_timer       = nullptr;
+    QElapsedTimer       m_sinceScan;           // end of the last scan
+    qint64              m_lastCostMs  = 0;
     int                 m_anchorFd    = -1;
     quint64             m_anchorInode = 0;
     bool                m_warnedNetnsCap = false;
@@ -439,7 +465,14 @@ void NetnsScanner::setActive(bool active)
 {
     if (m_active.exchange(active) == active || !active)
         return; // the worker stops its own timer at the next tick
+    m_asked.store(true);
     if (m_ready && m_worker)
+        queueTick();
+}
+
+void NetnsScanner::queueTick()
+{
+    if (!m_tickQueued.exchange(true))
         QMetaObject::invokeMethod(m_worker, "tick", Qt::QueuedConnection);
 }
 
@@ -464,7 +497,8 @@ void NetnsScanner::requestDeepScan()
 
     // Queue an extra tick on the worker's own thread. Non-blocking; all the
     // setns() dancing stays where it belongs (AGENTS.md §8a rule 5).
-    QMetaObject::invokeMethod(m_worker, "tick", Qt::QueuedConnection);
+    m_asked.store(true);
+    queueTick();
 }
 
 NetnsScanner::~NetnsScanner()
@@ -539,6 +573,9 @@ qint32 NetnsScanner::resolvePid(const Connection &flow)
 
     const Endpoint &local  = flow.socketLocal();
     const Endpoint &remote = flow.socketRemote();
+    // Every namespace has its own loopback, and this flow is on the host's.
+    if (local.address.isLoopback()) return 0;
+    m_asked.store(true);
     const QByteArray key = sockdiag::makeFlowKey(
         proto, local.address, local.port, remote.address, remote.port);
 

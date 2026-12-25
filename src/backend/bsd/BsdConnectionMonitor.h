@@ -36,6 +36,7 @@ public:
 
 private:
     QThread              m_thread;
+    int                  m_intervalMs = 1000;
     BsdConnectionWorker *m_worker = nullptr; // owned by m_thread
 };
 

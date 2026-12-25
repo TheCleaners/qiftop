@@ -409,49 +409,50 @@ bool ConnectionGroupProxy::regroupSourceRow(int srcRow)
         return false;
     }
 
-    // --- structural move: remove from the current group, insert into
-    //     the target group (creating it if it doesn't exist yet). ---
+    // --- structural move, as one rowsMoved so that a selected flow stays
+    //     selected. Find the target group by key (group count is small — an
+    //     iface / container / process count, not a flow count). ---
+    int targetGi = -1;
+    for (int gi = 0; gi < m_groups.size(); ++gi) {
+        if (m_groups[gi].key == newKey) { targetGi = gi; break; }
+    }
+    if (targetGi < 0) {
+        targetGi = static_cast<int>(m_groups.size());
+        beginInsertRows({}, targetGi, targetGi);
+        Group g;
+        g.id    = m_nextGroupId++;
+        g.key   = newKey;
+        g.label = groupLabelFor(srcRow, newKey);
+        m_groups.append(std::move(g));
+        reindexGroups();
+        endInsertRows();
+    }
+
+    const QModelIndex target = createIndex(targetGi, 0, kTopLevelId);
+    const int targetRow = static_cast<int>(m_groups[targetGi].srcRows.size());
     if (curGi >= 0 && curGi < m_groups.size()) {
         const int childRow = it->second;
-        beginRemoveRows(createIndex(curGi, 0, kTopLevelId), childRow, childRow);
+        beginMoveRows(createIndex(curGi, 0, kTopLevelId), childRow, childRow, target, targetRow);
         m_groups[curGi].srcRows.removeAt(childRow);
-        endRemoveRows();
+        m_groups[targetGi].srcRows.append(srcRow);
+        endMoveRows();
+    } else {
+        beginInsertRows(target, targetRow, targetRow);
+        m_groups[targetGi].srcRows.append(srcRow);
+        endInsertRows();
+    }
+    // Both headers' aggregates (count, summed rates/bytes) changed (M4).
+    ++m_dataGen;
+    emit dataChanged(index(targetGi, 0), index(targetGi, columnCount() - 1));
+    if (curGi >= 0 && curGi < m_groups.size()) {
         if (m_groups[curGi].srcRows.isEmpty()) {
             beginRemoveRows({}, curGi, curGi);
             m_groups.removeAt(curGi);
             reindexGroups();
             endRemoveRows();
         } else {
-            // Surviving old group lost a child — its header aggregates
-            // (count, summed rates/bytes) changed (M4).
             emit dataChanged(index(curGi, 0), index(curGi, columnCount() - 1));
         }
-    }
-
-    // Find the target group by key (group count is small — an iface /
-    // container / process count, not a flow count).
-    int targetGi = -1;
-    for (int gi = 0; gi < m_groups.size(); ++gi) {
-        if (m_groups[gi].key == newKey) { targetGi = gi; break; }
-    }
-    if (targetGi >= 0) {
-        const int childRow = m_groups[targetGi].srcRows.size();
-        beginInsertRows(createIndex(targetGi, 0, kTopLevelId), childRow, childRow);
-        m_groups[targetGi].srcRows.append(srcRow);
-        endInsertRows();
-        // Existing target group gained a child — repaint its header (M4).
-        emit dataChanged(index(targetGi, 0), index(targetGi, columnCount() - 1));
-    } else {
-        const int groupRow = m_groups.size();
-        beginInsertRows({}, groupRow, groupRow);
-        Group g;
-        g.id    = m_nextGroupId++;
-        g.key   = newKey;
-        g.label = groupLabelFor(srcRow, newKey);
-        g.srcRows.append(srcRow);
-        m_groups.append(std::move(g));
-        reindexGroups();
-        endInsertRows();
     }
 
     ++m_dataGen;
@@ -765,7 +766,7 @@ QModelIndex ConnectionGroupProxy::index(int row, int column,
         return createIndex(row, column, kTopLevelId);
     }
     // Child of a group: parent.row() = group index, parent.internalId() == kTopLevelId.
-    if (parent.internalId() != kTopLevelId) return {};
+    if (parent.internalId() != kTopLevelId || parent.column() != 0) return {};
     const int gi = parent.row();
     if (gi < 0 || gi >= m_groups.size()) return {};
     if (row >= m_groups[gi].srcRows.size()) return {};
@@ -786,7 +787,8 @@ int ConnectionGroupProxy::rowCount(const QModelIndex &parent) const
         return parent.isValid() ? 0 : (m_src ? m_src->rowCount() : 0);
     if (!parent.isValid())
         return static_cast<int>(m_groups.size());
-    if (parent.internalId() != kTopLevelId) return 0;  // children have no kids
+    // Flows have no children, and a group has them under its first column.
+    if (parent.internalId() != kTopLevelId || parent.column() != 0) return 0;
     const int gi = parent.row();
     if (gi < 0 || gi >= m_groups.size()) return 0;
     return static_cast<int>(m_groups[gi].srcRows.size());

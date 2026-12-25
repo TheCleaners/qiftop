@@ -12,6 +12,7 @@
 #include <QHash>
 #include <QHostAddress>
 #include <QNetworkInterface>
+#include <QScopeGuard>
 #include <QSet>
 #include <QTimer>
 #include <QtDebug>
@@ -170,6 +171,19 @@ int nfctCallback(enum nf_conntrack_msg_type, struct nf_conntrack *ct, void *data
 {
     auto *ctx = static_cast<PollCtx *>(data);
 
+    const auto getU64 = [ct](enum nf_conntrack_attr a) -> quint64 {
+        return nfct_attr_is_set(ct, a) ? nfct_get_attr_u64(ct, a) : 0;
+    };
+    const quint64 origBytes = getU64(ATTR_ORIG_COUNTER_BYTES);
+    const quint64 replBytes = getU64(ATTR_REPL_COUNTER_BYTES);
+    // On a big table most flows end here.
+    if (!qiftop::backend::linux::wouldAdmit(*ctx->out, origBytes + replBytes, ctx->cap)) {
+        ++ctx->seen;
+        return NFCT_CB_CONTINUE;
+    }
+    const quint64 origPkts  = getU64(ATTR_ORIG_COUNTER_PACKETS);
+    const quint64 replPkts  = getU64(ATTR_REPL_COUNTER_PACKETS);
+
     const uint8_t l3 = nfct_get_attr_u8(ct, ATTR_ORIG_L3PROTO);
     const uint8_t l4 = nfct_get_attr_u8(ct, ATTR_ORIG_L4PROTO);
 
@@ -198,14 +212,6 @@ int nfctCallback(enum nf_conntrack_msg_type, struct nf_conntrack *ct, void *data
     } else if (l4proto::isIcmp(proto) && nfct_attr_is_set(ct, ATTR_ICMP_ID)) {
         sport = ntohs(nfct_get_attr_u16(ct, ATTR_ICMP_ID));
     }
-
-    const auto getU64 = [ct](enum nf_conntrack_attr a) -> quint64 {
-        return nfct_attr_is_set(ct, a) ? nfct_get_attr_u64(ct, a) : 0;
-    };
-    const quint64 origBytes = getU64(ATTR_ORIG_COUNTER_BYTES);
-    const quint64 replBytes = getU64(ATTR_REPL_COUNTER_BYTES);
-    const quint64 origPkts  = getU64(ATTR_ORIG_COUNTER_PACKETS);
-    const quint64 replPkts  = getU64(ATTR_REPL_COUNTER_PACKETS);
 
     Connection c = qiftop::backend::linux::orientConntrackFlow(src, dst,
                                                                sport, dport,
@@ -273,12 +279,15 @@ public:
             && m_resolver->capabilities().contains(QStringLiteral("container-chain"));
     }
 
+    void setInitialIntervalMs(int ms) { m_intervalMs = ms; }
+
 public slots:
     void start()
     {
         m_timer = new QTimer(this);
         connect(m_timer, &QTimer::timeout, this, &Worker::poll);
-        m_timer->start(1000);
+        if (m_intervalMs <= 0) return;
+        m_timer->start(m_intervalMs);
 
         // Fire an immediate poll so the table populates without waiting a tick.
         pollSoon();
@@ -296,6 +305,7 @@ public slots:
     void setPollIntervalMs(int ms)
     {
         if (!m_timer) return;
+        m_intervalMs = ms;
         if (m_resolver) m_resolver->setActive(ms > 0);
         if (ms <= 0) {
             m_timer->stop();
@@ -367,6 +377,15 @@ private slots:
     {
         m_pollQueued = false;
         m_sincePoll.start();
+        // A dump takes about 1.4 ms per 1000 flows. On a big router that is
+        // longer than the shortest interval; keep to a fifth of the time.
+        const auto pace = qScopeGuard([this] {
+            if (!m_timer || !m_timer->isActive()) return;
+            const auto cost = int(m_sincePoll.elapsed());
+            const int  want = 5 * cost > m_intervalMs ? 4 * cost : m_intervalMs;
+            if (want != m_intervalMs || m_timer->interval() != m_intervalMs)
+                m_timer->start(want);
+        });
         QList<Connection> flows;
         flows.reserve(kMaxInProcessFlows);
         const IfaceMap ifaceMap = buildIfaceMap();
@@ -393,24 +412,15 @@ private slots:
         PollCtx ctx{&flows, &localAddrs, kMaxInProcessFlows, 0};
         nfct_callback_register(h, NFCT_T_ALL, &nfctCallback, &ctx);
 
-        // Dump v4 and v6 in two separate queries. AF_UNSPEC is documented
-        // as "all families" but in practice many libnetfilter_conntrack /
-        // kernel combos only return AF_INET entries that way — which is
-        // exactly why we never saw any IPv6 flows. Two explicit dumps are
-        // the universally-supported workaround.
-        for (uint32_t family : {uint32_t(AF_INET), uint32_t(AF_INET6)}) {
-            const int rc = nfct_query(h, NFCT_Q_DUMP, &family);
-            if (rc < 0) {
-                if (!m_warnedDump) {
-                    const int err = errno;   // logging may change it
-                    qWarning("ConntrackMonitor: nfct_query(NFCT_Q_DUMP, family=%u) failed: %s",
-                             family, std::strerror(err));
-                    if (err == EPERM || err == EACCES)
-                        emit permissionDenied(QString::fromLocal8Bit(std::strerror(err)));
-                    m_warnedDump = true;
-                }
-                // Don't break — the other family might still succeed.
-            }
+        // AF_UNSPEC lists all families in one pass over the table.
+        const uint32_t family = AF_UNSPEC;
+        if (nfct_query(h, NFCT_Q_DUMP, &family) < 0 && !m_warnedDump) {
+            const int err = errno;   // logging may change it
+            qWarning("ConntrackMonitor: nfct_query(NFCT_Q_DUMP) failed: %s",
+                     std::strerror(err));
+            if (err == EPERM || err == EACCES)
+                emit permissionDenied(QString::fromLocal8Bit(std::strerror(err)));
+            m_warnedDump = true;
         }
         nfct_close(h);
         // After the dump: opening conntrack may just have loaded the module.
@@ -465,6 +475,7 @@ private:
     bool    m_acctOk      = true;
     QElapsedTimer m_acctAge;
     bool    m_pollQueued  = false;
+    int     m_intervalMs  = 1000;
     QElapsedTimer m_sincePoll;
 
     // Process/container attribution resolver, constructed on the main thread
@@ -521,6 +532,7 @@ ConntrackMonitor::~ConntrackMonitor()
 
 void ConntrackMonitor::start()
 {
+    m_worker->setInitialIntervalMs(m_intervalMs); // the thread isn't running yet
     m_thread.start();
 }
 
@@ -535,6 +547,7 @@ void ConntrackMonitor::stop()
 
 void ConntrackMonitor::setPollIntervalMs(int ms)
 {
+    m_intervalMs = ms;
     if (!m_thread.isRunning())
         return;
     QMetaObject::invokeMethod(m_worker, "setPollIntervalMs",

@@ -62,6 +62,7 @@ src/
 │   │   ├── SockDiagResolver.{h,cpp}, SockDiagDump.{h}, SockDiagParse.h  # pid via sock_diag
 │   │   ├── CgroupClassifier.{h,cpp}, CgroupParse.h         # pid → container runtime/id/chain
 │   │   ├── NetnsScanner.{h,cpp}                            # per-netns socket dump (setns)
+│   │   ├── ProcFdWalk.h                                    # bounded /proc/<pid>/fd walk
 │   │   ├── ProcDetails.{h,cpp}                             # on-demand /proc/<pid> reads
 │   │   ├── BpfBirthReader.{h,cpp}, BpfBirthSource.h, BirthDecode.h  # eBPF births → resolver (§8b)
 │   │   ├── BirthContainerLookup.{h,cpp}                    # cgroup id → container chain
@@ -84,7 +85,8 @@ src/
 │   ├── KeyDecoder.h                # terminal bytes → keys (pure)
 │   └── Screen.{h,cpp}, TuiFormat.h, TuiTheme.h, Expansion.h
 ├── ui/                       # MainWindow, models, delegates, tray (Qt Widgets)
-├── util/                     # Logging, Units, Exporter, ConnectionFilter, Autostart,
+│   └── ConnectionTreeView.h        # QTreeView that doesn't re-measure rows on every poll
+├── util/                     # Logging, Units, Exporter, ConnectionFilter, Printable, Autostart,
 │                             #   PrivilegeEscalator, HandoffServer/Client (legacy elevation)
 └── main.cpp                  # GUI entry point
 
@@ -291,11 +293,12 @@ Per-field notes:
   or the flow is genuinely forwarded, e.g. a VM-bridge / k8s-pod-netns
   flow with no host socket). Pings are matched by echo id
   against `/proc/thread-self/net/icmp{,6}` (`readPingSockets`; sock_diag has no
-  ping sockets, and raw-socket pings can't be told apart). `SockDiagResolver` indexes each socket by
+  ping sockets, and raw-socket pings can't be told apart). `SockDiagResolver` indexes a TCP
+  socket by its full 4-tuple only, and a UDP socket by
   BOTH its full 4-tuple AND a local-only 2-tuple (proto + local
-  addr/port); `resolvePid` tries 4-tuple → exact local 2-tuple →
+  addr/port); for UDP `resolvePid` tries 4-tuple → exact local 2-tuple →
   wildcard (`0.0.0.0`/`::`) local 2-tuple. The local fallback is what
-  attributes unconnected UDP sockets and TCP listeners, whose
+  attributes unconnected UDP sockets, whose
   `idiag_dst` is `0.0.0.0:0` and so can never match a live flow's real
   remote by the 4-tuple alone. A local key held by several distinct
   sockets is ambiguous and never attributes. Device-bound sockets
@@ -304,7 +307,12 @@ Per-field notes:
   is what separates one-service-per-interface binds of the same wildcard
   port (a dnsmasq per libvirt network on `0.0.0.0:67%virbrN`), which the
   plain wildcard key can only call ambiguous. ifindex is per-netns, so
-  `NetnsScanner` drops device keys and looks up without them. The shared
+  `NetnsScanner` drops device keys and looks up without them. It also turns
+  wildcard keys into one key per address of the namespace, and the host's
+  resolver only lets a wildcard socket match flows to this host's own addresses:
+  "any address" never means somebody else's. For multicast and broadcast from
+  another address, `SockDiagResolver` can only name a local receiver, so it is
+  asked last (`isFallbackFor`). The shared
   lookup is `sockdiag::lookupLocalInode` (`SockDiagDump.h`). `comm` is the kernel-truncated 15-byte
   basename. Expensive fields
   (`exe`, `cmdline`, `cwd`) are deliberately NOT shipped on the wire —
@@ -643,6 +651,9 @@ the default policy and a matching `<allow>` to the privileged stanza.
 ### Cadence control
 
 * The agent has a built-in baseline cadence (`poll.base_interval_ms`, 1 s).
+  Monitors must honour a `setPollIntervalMs()` made before `start()`.
+* A conntrack dump that takes long stretches the interval, so that dumps use at
+  most a fraction of a core on huge tables (`ConntrackMonitor::Worker`).
 * Any client may call `SetDesiredIntervalMs(uint ms)` on either service to
   request a faster cadence. The agent uses `min()` across all live hints,
   clamped to `poll.min_interval_ms` (100 ms by default).
@@ -822,7 +833,7 @@ agent that never emits is a harmless no-op; old/in-process backends simply never
 fire it). Consumers apply it via `ConnectionAggregator::applyAttributionPatch()`,
 which looks each row up by `Connection::key()` and updates ONLY
 process/container/chain/reason (toward more information — never overwriting a
-good value with an empty one), then emits the coarse `viewDataChanged()` repaint.
+good value with an empty one), then emits `rowsUpdated` for the changed rows.
 **Bytes, rates, smoothing state and timestamps are deliberately untouched**, so a
 refinement arriving between polls can't perturb the rate series — this is the
 whole reason it's a separate signal and not just another `connectionsUpdated`.
@@ -908,11 +919,11 @@ are an integration-tier follow-up, not part of the pure `bench/` set.
 | Test                       | Subject                                                           |
 |----------------------------|-------------------------------------------------------------------|
 | `test_direction`           | `inferDirection` (ephemeral-port + local-end fallback)            |
-| `test_forwarded`           | `isForwardedFlow` + `attributionReason` heuristics (Resolved/Forwarded/Orphaned/NoLocalSocket; PID always wins) |
+| `test_forwarded`           | `isForwardedFlow` (multicast, broadcast and IPv6 link-local never are) + `attributionReason` heuristics (Resolved/Forwarded/Orphaned/NoLocalSocket; PID always wins) |
 | `test_ema`                 | `emaUpdate`, `easeOutCubic`                                       |
 | `test_interface_aggregator` | `InterfaceAggregator` row identity, sorted snapshots, and per-interface rate computation without Qt model/view. |
 | `test_network_model`       | `NetworkModel`'s bandwidth-gauge surface: gauge-off → both gauge roles invalid; gauge-on → `GaugeFractionRole` bounded to [0,1] + valid `GaugeDarkColorRole`; the loopback-excluded view scale (a loud `lo` must not flatten a physical interface's gauge — loudest non-loopback always ≥ ~0.4 via `niceScale`, while `lo` itself clamps to full); `setThroughputGaugeEnabled` emits one `dataChanged` and is idempotent. Shares the scale math (`aggregate/BandwidthScale.h`) with the TUI. |
-| `test_connection_aggregator` | `ConnectionAggregator` flow insertion/update/removal, raw rates, stale pruning, peer aggregation (UDP, incoming pings), copy helpers, and `applyAttributionPatch` (v0.4 §5 deep-pass: patches process/container/chain/reason by key + fires `viewDataChanged` WITHOUT disturbing the rate series; unknown key is a silent no-op), and `derivesReasonWhenBackendLeftItUnset` (a pid-less row still at the wire-default `Resolved` gets the agent's `attributionReason` heuristic locally — Forwarded/NoLocalSocket/Orphaned — once host addresses are set; a backend-set reason and a resolved pid are untouched). Rows are hashed by `Connection::flowKey()` (`FlowKey`, no string formatting — `key()` was ~75% of the per-tick cost); `flowKeyMatchesStringKey` pins that it defines exactly the same identity as `key()`, including the IPv6 scope-id and `QHostAddress::Any` corners, and `scopedLinkLocalFlowsStayDistinct` the end-to-end consequence. |
+| `test_connection_aggregator` | `ConnectionAggregator` flow insertion/update/removal, raw rates, stale pruning, peer aggregation (UDP, incoming pings), copy helpers, and `applyAttributionPatch` (v0.4 §5 deep-pass: patches process/container/chain/reason by key + reports just those rows WITHOUT disturbing the rate series; unknown key is a silent no-op), and `derivesReasonWhenBackendLeftItUnset` (a pid-less row still at the wire-default `Resolved` gets the agent's `attributionReason` heuristic locally — Forwarded/NoLocalSocket/Orphaned — once host addresses are set; a backend-set reason and a resolved pid are untouched). Rows are hashed by `Connection::flowKey()` (`FlowKey`, no string formatting — `key()` was ~75% of the per-tick cost); `flowKeyMatchesStringKey` pins that it defines exactly the same identity as `key()`, including the IPv6 scope-id and `QHostAddress::Any` corners, and `scopedLinkLocalFlowsStayDistinct` the end-to-end consequence. A tuple listed twice (conntrack zones) counts once, and a combined row keeps its totals and its process whatever order its flows come in. |
 | `test_aggregator_signals`  | Signal coalescing in the plain-QObject aggregators: refreshed / newly-stale / smoothing rows emit maximal contiguous `rowsUpdated` ranges (not one signal per row), and expired rows are pruned back-to-front as maximal contiguous runs — one `rowsAboutToBeRemoved`/`rowsRemoved` pair per run, survivors intact and in order (`expiredRowsAreRemovedAsMaximalRuns`). |
 | `test_tui_format`          | Pure TUI formatting/sorting/grouping/detail helpers (`TuiFormat.h`, `Expansion.h`) over aggregator rows — no ncurses event loop. Includes the dynamic column model (`columnsFor(View, OptionalColumns, GroupBy)` appends the capability-gated Process/Container columns and drops the grouped-by one), `cellsForConnection` / `groupHeaderCells` consuming the active column list, the By-Process "(forwarded)" bucket (Forwarded flows split from "(unattributed)", same rule as the GUI's `ConnectionGroupProxy`), the `comm [pid]` / attribution-reason / `runtime:name` cell text, stable `ColumnId` sort-field tokens + legacy-index migration, `fieldRows` (the `f` overlay model), `orderedGroupIndices` (the group-display-order policy behind nqiftop's `sortWithinGroups`: frozen first-appearance vs classic aggregate order + stable tiebreak), `wrapToWidth` (word-wrap + hard-break for the modal dialogs' wrapped value column), `groupDetailRows` (the Enter-on-header group-info window: bulk fields + aggregates, plus exe/cmdline/cwd once on-demand details arrive), and the grouped-redundancy parity guard (`groupedChildRowDropsRedundantColumn`: the Process column is hidden when grouped By Process and the Container column when grouped By Container — the TUI analogue of the GUI hiding the redundant attribution column — while the OTHER stays present, and the group header still carries the grouped attribute). |
 | `test_tui_theme`           | Built-in `nqiftop` themes, case-insensitive lookup, fallback, and direction colour/attribute separation. |
@@ -922,7 +933,7 @@ are an integration-tier follow-up, not part of the pure `bench/` set.
 | `test_autostart`           | XDG autostart file lifecycle (`util/Autostart`)                   |
 | `test_exporter`            | JSON quint64-as-string, qint64 numeric, CSV formula-injection     |
 | `test_idle`                | `IdleManager` cadence, hints, TTL, 64-cap, degrade, NameOwnerChanged |
-| `test_dns_cache`           | `QtDnsResolver` LRU bound, batch eviction, key dedup              |
+| `test_dns_cache`           | `QtDnsResolver` LRU bound (names still asked for stay), batch eviction, key dedup; at most 16 lookups running, the rest in our own queue; `cancelPending()`; control characters in names |
 | `test_handoff_auth`        | `HandoffServer` nonce auth (HELLO + 256-bit), pre-auth size cap   |
 | `test_proxies`             | `ConnectionFilterProxy` + `InterfaceFilterProxy` visibility rules |
 | `test_agent_config`        | `qiftop::agent::loadIdleConfig` (defaults, schedule, clamp, tolerance) |
@@ -935,19 +946,19 @@ are an integration-tier follow-up, not part of the pure `bench/` set.
 | `test_attribution`         | `backend::attributeFlows` — null-resolver no-op, process-only / container-only / chain attribution paths, per-PID memoisation (50 flows from same PID = 1 container lookup), chain opt-in obeys `wantContainerChain` flag, flow without PID never triggers `resolveContainerForPid(0)`. The pass runs inside a `procsnap::StartTimeMemoScope` that is closed afterwards. Uses a FakeResolver — no /proc, no sock_diag. |
 | `test_composite_resolver`  | `qiftop::backend::CompositeResolver` — empty composite is a no-op; first-non-nullopt fan-out for resolvePid / enrichPid / resolveContainerForPid; capability tokens are unioned and de-duplicated in first-seen order; `resolveContainerChainForPid` deliberately bypasses the base-class single-wrap fallback so chain-capable children get to provide the real OUTER→INNER ancestry; initialize() probes EVERY child (not short-circuited); `requestDeepScan()` fans out to every child. Uses a programmable FakeResolver — no Qt Widgets, no DBus. |
 | `test_proc_details`        | `readProcessDetails` (Linux on-demand RPC backend) — invalid/missing PID returns `valid=false` without crashing; self-PID round-trips pid/uid/cmdline/exe; `/proc/<pid>/stat` field-22 starttime parser is non-zero; alternate procRoot parameter is honoured (fixtureability seam). |
-| `test_mainwindow_smoke`    | Offscreen widget smoke coverage for MainWindow construction, sorting/filtering/grouping, settings propagation, attribution capability gates, stale rows, DNS rerendering, pause/resume, heartbeats, and tooltip escaping. Includes both sides of the transport-neutral cap gate: `processColumnHiddenWithoutWireCapability` (no token ⇒ hidden) and `attributionColumnsShowOnInProcessBackendWithCaps` (in-process backend, `usingAgent=false`, advertising the tokens ⇒ shown); plus `eagernessComboGatedOnCapability` (the runtime attribution-eagerness toolbar combo is hidden without `attribution-eagerness-hints`, shown + synced to the persisted choice with it); `hiddenWindowStopsSmoothingTick` (the sub-poll rate-tween timer stops while hidden to tray, resumes on show) and `smoothingStepReportsRateRolesOnly` (a smoothing step emits `dataChanged` with `ConnectionModel::rateRoles()` — never role-less, which would make `ConnectionGroupProxy` regroup every row each tick; `DisplayRole` stays in so rate filters still re-evaluate). |
+| `test_mainwindow_smoke`    | Offscreen widget smoke coverage for MainWindow construction, sorting/filtering/grouping, settings propagation, attribution capability gates, stale rows, DNS rerendering, pause/resume, heartbeats, and tooltip escaping. Includes both sides of the transport-neutral cap gate: `processColumnHiddenWithoutWireCapability` (no token ⇒ hidden) and `attributionColumnsShowOnInProcessBackendWithCaps` (in-process backend, `usingAgent=false`, advertising the tokens ⇒ shown); plus `eagernessComboGatedOnCapability` (the runtime attribution-eagerness toolbar combo is hidden without `attribution-eagerness-hints`, shown + synced to the persisted choice with it); `hiddenWindowStopsSmoothingTick` (the sub-poll rate-tween timer stops while hidden to tray, resumes on show) and `smoothingStepReportsRateRolesOnly` (a smoothing step emits `dataChanged` with `ConnectionModel::rateRoles()` — never role-less, which would make `ConnectionGroupProxy` regroup every row each tick; `DisplayRole` stays in so rate filters still re-evaluate); `pollUpdateDoesNotMeasureRows` (`ConnectionTreeView`: a poll's `dataChanged` must not lay out every row's text, which cost up to 70% of a core); selection of interfaces kept when one appears; the Menu key; names with control characters. |
 | `test_backend_capabilities` | Transport-neutral `NetworkMonitor::capabilities()` / `ConnectionMonitor::capabilities()` contract: the `mergeCapabilities` union helper (dedup + first-seen order); the shared `attributionWireTokens` resolver-caps→`*-attribution-wire` mapping (process/container/chain, chain-wire a strict superset needing BOTH tokens); the DBus proxies (agent's merged list rides on `DBusNetworkMonitor`, `DBusConnectionMonitor` empty, union == agent list); in-process Linux `NetlinkMonitor` (`ifindex`/`oper-state`/`link-errors`) and `ConntrackMonitor` — structural `iana-proto`/`tcp-state` always, plus `*-attribution-wire` tokens derived from an INJECTED resolver (test-only ctor seam): inert resolver ⇒ structural only, full resolver ⇒ all three wire tokens, process-only ⇒ just `process-attribution-wire`, and the in-process union lights attribution via the resolver; never `direction-on-wire`/`attribution-reason` in-process; the agent's `createAgentConnectionMonitor()` wires NO resolver (structural tokens only — the agent attributes once, in `ConnectionsService`); plus compile-guarded BSD assertions (`#ifdef BACKEND_BSD`) that `BsdConnectionMonitor` advertises `process-attribution-wire` + FreeBSD-only `container-attribution-wire`. |
-| `test_group_proxy`         | `ConnectionGroupProxy` — Flat mode is strictly pass-through (no parents, no children, 1:1 source mapping → preserves v0.1 view geometry); ByInterface builds expected group/child counts including the "(unattributed)" bucket; ByContainer keys include `runtime` so the same id under docker vs. podman never collapses; ByProcess puts routed/NAT flows (`reason` Forwarded — no local process by design) in their own "(forwarded)" group so "(unattributed)" only holds flows that could have had an owner (`byProcessSplitsForwardedFromUnattributed`); SUM aggregation for RxRateRole/TxRateRole/SortRole; mode switching emits modelReset and rebuilds; `sort()` forwards to source in Flat mode and rearranges m_groups + child srcRows in grouped modes (the v0.2-UIUX-C2 regression: header click was a no-op before). **sortWithinGroups** (default true): a header click sorts only each group's children and leaves the group order at first-appearance order; toggling to classic (false) re-orders the groups by aggregated value (and back freezes at the current arrangement) — both via the persistent-index-preserving resort. Uses a tiny stub source model — no real ConnectionModel needed. |
-| `test_filter`              | Filter mini-language parser + evaluator (every field/op). v0.4: `pid`, `uid`, `comm`, `runtime`, `container` (multi-haystack across runtime/id/name), `chain_has` (matches any ancestor in `containerChain`). `pid=0` selects unattributed flows by design. v0.5: `reason` (resolved/forwarded/orphaned/nosocket). |
+| `test_group_proxy`         | `ConnectionGroupProxy` — Flat mode is strictly pass-through (no parents, no children, 1:1 source mapping → preserves v0.1 view geometry); ByInterface builds expected group/child counts including the "(unattributed)" bucket; ByContainer keys include `runtime` so the same id under docker vs. podman never collapses; ByProcess puts routed/NAT flows (`reason` Forwarded — no local process by design) in their own "(forwarded)" group so "(unattributed)" only holds flows that could have had an owner (`byProcessSplitsForwardedFromUnattributed`); SUM aggregation for RxRateRole/TxRateRole/SortRole; mode switching emits modelReset and rebuilds; `sort()` forwards to source in Flat mode and rearranges m_groups + child srcRows in grouped modes (the v0.2-UIUX-C2 regression: header click was a no-op before). **sortWithinGroups** (default true): a header click sorts only each group's children and leaves the group order at first-appearance order; toggling to classic (false) re-orders the groups by aggregated value (and back freezes at the current arrangement) — both via the persistent-index-preserving resort. Uses a tiny stub source model — no real ConnectionModel needed. A flow that changes group is one `rowsMoved`, so it stays selected (`regroupedFlowKeepsItsIndex`, checked with `QAbstractItemModelTester`). |
+| `test_filter`              | Filter mini-language parser + evaluator (every field/op). v0.4: `pid`, `uid`, `comm`, `runtime`, `container` (multi-haystack across runtime/id/name), `chain_has` (matches any ancestor in `containerChain`). `pid=0` selects unattributed flows by design. v0.5: `reason` (resolved/forwarded/orphaned/nosocket). Chains of up to 1000 terms, unquoted IPv6 addresses, backslashes in quoted regexes, runaway regexes stopped, `uid` never matching an unknown owner. |
 | `test_process_resolver_null` | `qiftop::backend::NullResolver` — pid=0, empty optionals, empty capability list. Smoke test for the universal fallback. |
 | `test_resolver_factory`    | `qiftop::backend::createDefaultProcessResolver` — env-gated composite construction; `InterfacesService::capabilities()` aggregation: `process-attribution-wire` / `container-attribution-wire` / `container-chain-wire` mirror tokens emitted iff the underlying resolver advertises the producer-side token; `container-chain-wire` requires BOTH `container-attribution` AND `container-chain`. |
-| `test_sockdiag_parse`      | `qiftop::backend::sockDiagParse` — netlink dump message parsing edge cases (IPv4/IPv6, multi-message dumps, truncated tail); plus the local 2-tuple key ambiguity guard (a local key with two distinct inodes must not yield a confident PID); `parseSocketLinkBytes` (the allocation-free fd-walk parser) agrees with `parseSocketLink` on every case; device-bound sockets get per-interface device-scoped local keys while the plain wildcard key stays ambiguous (`dumpChunkIndexesDeviceBoundSocketsPerInterface`), and `lookupLocalInode` (data-driven) prefers the socket bound to the flow's interface, falls back to the plain rules otherwise, and never overrides an ambiguous key; `parsePingTable` reads `/proc/net/icmp{,6}`. Pure parser, no socket. |
+| `test_sockdiag_parse`      | `qiftop::backend::sockDiagParse` — netlink dump message parsing edge cases (IPv4/IPv6, multi-message dumps, truncated tail); plus the local 2-tuple key ambiguity guard (a local key with two distinct inodes must not yield a confident PID); `parseSocketLinkBytes` (the allocation-free fd-walk parser) agrees with `parseSocketLink` on every case; device-bound sockets get per-interface device-scoped local keys while the plain wildcard key stays ambiguous (`dumpChunkIndexesDeviceBoundSocketsPerInterface`), and `lookupLocalInode` (data-driven) prefers the socket bound to the flow's interface, falls back to the plain rules otherwise, and never overrides an ambiguous key; `parsePingTable` reads `/proc/net/icmp{,6}`; `TCPDIAG_GETSOCK` replies; `parseSockstat`; wildcard keys turned into a namespace's addresses. Pure parser, no socket. |
 | `test_conntrack_orient`    | `qiftop::backend::linux::orientConntrackFlow` — pure per-flow local/remote orientation + tx/rx-from-ORIG/REPL mapping: outbound (src local), inbound (dst local), forwarded (neither local → ORIG tuple kept), both-local edge. No live conntrack handle. |
-| `test_flow_topk`           | `qiftop::backend::linux::admitFlowTopK` (FlowTopK.h) — the bounded top-K-by-bytes min-heap that caps the in-process `ConntrackMonitor` snapshot at the loudest 4096 (mirrors the agent cap): below-cap keeps all, at-cap keeps the loudest regardless of arrival order, ranks by rx+tx total, strictly-greater admission (ties keep the incumbent), `cap<=0` is unbounded, and the min-heap front invariant holds after every op. Pure — no live conntrack handle. |
+| `test_flow_topk`           | `qiftop::backend::linux::admitFlowTopK` (FlowTopK.h) — the bounded top-K-by-bytes min-heap that caps the in-process `ConntrackMonitor` snapshot at the loudest 4096 (mirrors the agent cap): below-cap keeps all, at-cap keeps the loudest regardless of arrival order, ranks by rx+tx total, strictly-greater admission (ties keep the incumbent), `cap<=0` is unbounded, `wouldAdmit` agrees with `admitFlowTopK`, and the min-heap front invariant holds after every op. Pure — no live conntrack handle. |
 | `test_services`            | `ConnectionsService` / `InterfacesService` driven in-process via the fake monitors (no real D-Bus bus): snapshot cap (4099→4096 top-by-bytes), dropped-flow skip, process/container/chain attribution, server-side direction; interface-stat caching. v0.4 §5 deep pass: a `FakeDeepWorker` proves weak (NoLocalSocket) flows are enqueued, `AttributionChanged` patches `m_last` on refine (with the real post-direction key), stale/unknown-key and no-new-info updates are dropped, and a runtime `off` hint suppresses enqueue; plus the `attribution-async-refinement` token gate. |
 | `test_deep_queue`          | `DeepAttributionQueue` discipline: dedup by key (latest generation wins, attempts carried forward), priority-by-bytes dequeue (top talkers first), hard-cap drops the quietest, `clear`, and zero-capacity keeps/admits nothing. Pure. |
 | `test_birth_cache`         | `BirthCache` (eBPF birth+conntrack hybrid): insert/find by the direction-AGNOSTIC 5-tuple `BirthKey` (matches a conntrack flow whose direction/ifIndex differ from the birth); proto-sensitive miss; TTL expiry; `prune` reaps expired; clear-on-overflow at the cap; re-inserting the same key updates in place without overflow; `touch` restarting the TTL; overflow dropping unmatched births first; `remove`. Pure data structure — no kernel, births injected. |
-| `test_bpf_birth_resolver`  | `BpfBirthResolver`: inert until `setLoaded(true)` (empty caps, resolvePid=0 → clean conntrack-only chain on unsupported kernels); resolves a cached birth + enriches comm/uid from birth (no `/proc`); rejects a recycled PID via the injected starttime probe (forgetting the pid but keeping the direction); **serves a GONE pid** (`live==0` → the short-lived process exited but its captured attribution is historically correct — the primary hybrid case); cache miss → 0; TTL expiry via injected clock; `enrichPid` applies the same reuse guard (serves a gone pid, drops a recycled one so the next resolver in the chain answers — `enrichRejectsRecycledPid`); UDP vs TCP tuple isolation; and the production chain shape via `CompositeResolver` (birth FIRST wins for the flow it saw, sock_diag-like stub attributes the rest, caps union includes `birth-attribution`); a listed flow outliving the TTL; the unconnected-UDP wildcard fallback incl. cross-netns ambiguity; direction from TCP births only; the birth's container chain served only once the pid is gone. No kernel/BPF. |
+| `test_bpf_birth_resolver`  | `BpfBirthResolver`: inert until `setLoaded(true)` (empty caps, resolvePid=0 → clean conntrack-only chain on unsupported kernels); resolves a cached birth + enriches comm/uid from birth (no `/proc`); rejects a recycled PID via the injected starttime probe (forgetting the pid but keeping the direction); **serves a GONE pid** (`live==0` → the short-lived process exited but its captured attribution is historically correct — the primary hybrid case); cache miss → 0; TTL expiry via injected clock; `enrichPid` applies the same reuse guard (serves a gone pid, drops a recycled one so the next resolver in the chain answers — `enrichRejectsRecycledPid`); UDP vs TCP tuple isolation; and the production chain shape via `CompositeResolver` (for TCP the sock_diag-like stub answers first and the birth when the socket is gone; for UDP the birth first; caps union includes `birth-attribution`); a pid that went to a second short-lived process names nobody for the first one's flows; births surviving a pause; a listed flow outliving the TTL; the unconnected-UDP wildcard fallback incl. cross-netns ambiguity; direction from TCP births only; the birth's container chain served only once the pid is gone. No kernel/BPF. |
 | `test_bsd_flow_owner`      | BSD flow ownership (`backend/bsd/BsdFlowOwner.h`, pure, runs everywhere): lookup order connected → bound address → wildcard, IPv4 flows of dual-stack sockets; a connected socket is never matched by port alone; a port shared by several processes names nobody; the owner outlives the process, isn't displaced by a listener, and is cleared for a reused 5-tuple. |
 | `test_packet_parser`       | BSD capture parsing (`backend/bsd/PacketParser.h`, pure, runs everywhere): link types, stacked VLAN tags, truncated frames, IPv6 extension headers, fragments credited to their flow, embedded link-local index, ping ids, protocols without ports; and `CaptureChoice`, which counts a packet seen on several interfaces once. |
 | `test_birth_decode`        | `decodeBirth` (`backend/linux/BirthDecode.h`): the pure eBPF-wire-event → `BirthKey`/`BirthRecord` decoder. v4/v6 network-order bytes → `QHostAddress`; v4-mapped v6 (`::ffff:a.b.c.d`) → plain IPv4 matching the conntrack flow's `BirthKey`, while `::`, `::1` and near-misses stay IPv6; host-order ports; IANA proto → `L4Proto`; direction byte → `Direction`; `start_boottime_ns` → `/proc` field-22 clock ticks tracking `sysconf(_SC_CLK_TCK)` (100/250/1000, and 0 → 0); `ts_ns` → mono ms; comm NUL-bounded + never over-reads a full-16 unterminated comm. Hand-built events, no kernel/libbpf. |
@@ -1336,6 +1347,16 @@ can be dropped with `vagrant destroy default`.
   the displayed direction (source = who connected), and a bare word searches
   addresses, names, ports, interface, process and container. The GUI's filter
   bar sits above the Connections table, not in the toolbar.
+* **Other people's text** (process, container and host names, command lines) goes
+  through `util::printable()` before it is shown: `ConnectionModel` cleans each
+  snapshot, `QtDnsResolver` each name, the TUI each cell.
+* **`dataChanged` roles matter.** `ConnectionModel` reports a poll with
+  `updateRoles()` and a smoothing step with `rateRoles()`; only role-less
+  changes (resolved host names, settings) make the view measure rows again. A
+  change that can alter a row's height must be role-less.
+* **Quitting doesn't wait for DNS.** Qt finishes running lookups before the
+  application is destroyed, so `ExitGuard` in both `main()`s leaves with
+  `_Exit()`, after everything else has been destroyed.
 * **Whole-host totals** (GUI status bar, tray, TUI header) come from
   `InterfaceAggregator::totals()`: network cards only, because container, VM
   and VPN traffic passes a card as well and would count twice.
@@ -1645,7 +1666,11 @@ has none. This is augmenting, not a capture replacement.
   is per-object — if that fails nothing is attachable). `decodeBirth` is
   unit-tested with hand-built events (`test_birth_decode`, no kernel).
 * **Factory wiring** — `createProcessResolver` adds
-  `backend/linux/BpfBirthSource.h` FIRST in the composite. It owns a
+  `backend/linux/BpfBirthSource.h` FIRST in the composite. For TCP it is a
+  *fallback* (`ProcessResolver::isFallbackFor`): `CompositeResolver::resolvePid`
+  asks it after the others, because the socket table knows who holds the
+  connection now, while the birth knows who opened it (for `sshd`, the
+  listener). UDP births have the exact peer, so they go first. The source owns a
   `BpfBirthReader` plus the transport-neutral `BpfBirthResolver`
   (`src/backend/`), feeds births into `onBirth`, and calls `setLoaded(true)`
   only after a successful attach, which is what makes the chain advertise the
@@ -1664,7 +1689,9 @@ has none. This is augmenting, not a capture replacement.
   conntrack's 120 s linger for closed flows, and restarts whenever a listed
   flow matches, so a flow doesn't lose its process while still on screen. At
   the cap, never-matched births older than 10 s are dropped before resorting to
-  clear-on-overflow.
+  clear-on-overflow. While the agent is paused (`setActive(false)`) nothing
+  asks for flows, so births that matched one don't age. Names are kept per pid
+  and dropped with the last birth of that pid.
 * **Direction.** `ProcessResolver::resolveDirection()` returns the witnessed
   direction for TCP births (connect vs accept); `attributeFlows` lets it
   override the port heuristic. UDP births never set it — a `sendto()` may be a
@@ -1689,7 +1716,7 @@ has none. This is augmenting, not a capture replacement.
   confused with it. (A reusing process emits its own birth keyed by its tuple,
   overwriting — it never silently steals the attribution.) `enrichPid` applies
   the SAME guard to the comm/uid it captured (stored with the birth's
-  starttime): birth is FIRST in the composite, so a stale entry would override
+  starttime): `enrichPid` asks birth first, so a stale entry would override
   every later resolver's answer for the pid's new owner.
 
 ---
@@ -1771,6 +1798,10 @@ Concrete rules every resolver must follow:
        netns" logged, yet zero container attribution. It also needs
        `CAP_SYS_ADMIN` (granted) — both are required.
 
+   Requests for a scan are coalesced (one queued at a time, with a minimum gap),
+   and a namespace is only dumped again when it has sockets of the kind asked
+   for (`/proc/net/sockstat`).
+
 6. **No `int`-returning syscalls without checking errno.** Anything
    that can fail (socket, bind, sendto, recv, opendir, setns,
    readlink, openat) must either bail out cleanly or log via
@@ -1780,7 +1811,12 @@ Concrete rules every resolver must follow:
    loop.** That loop has a per-tick budget; resolvers are NOT allowed
    to do unbounded I/O or block on external services. The `kCacheTtlMs`
    constants in each resolver are the contract: refresh costs amortise
-   to roughly once per TTL per pid, never per flow.
+   to roughly once per TTL per pid, never per flow. The dearest part is the
+   walk over `/proc/*/fd`: `SockDiagResolver` only walks for sockets that listed
+   flows belong to and whose owner it doesn't know yet, starting with processes
+   that already own such flows. Sockets without an owner are looked for ever more
+   rarely (2 s to 60 s). `ProcFdWalk` caps the descriptors read per process, per
+   user and in total, so that one user can't stall it.
 
 8. **Bounded caches, hard cap, clear-on-overflow.** Every per-pid cache
    has an upper bound (e.g. `CgroupClassifier::kCacheMaxItems = 8192`).
