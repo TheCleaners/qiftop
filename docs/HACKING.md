@@ -108,7 +108,7 @@ Useful overrides:
 | `QIFTOP_ENABLE_BPF`             | `ON`    | Build the **eBPF socket-birth attribution** path (the birth+conntrack hybrid). Needs `clang` (bpf target) + `bpftool` + `libbpf>=1.0` at build; **libbpf** at runtime (linked, so builds with it enabled get a hard package dependency via shlibdeps / rpm auto-requires). Skip-safe: if the toolchain/BTF is missing the build resolves `QIFTOP_HAVE_BPF=OFF` with a STATUS line and the agent runs **conntrack-only**. Never fails configure. |
 | `QIFTOP_CLANG_TIDY`             | `OFF`   | Run clang-tidy inline during compilation. Handy for local poking; the standalone script below is the cleaner report path. |
 | `QIFTOP_ENABLE_LTO`            | `OFF`   | Enable link-time optimization (IPO/LTO) where the toolchain supports it. Longer link times; for release/benchmark performance. Warns and builds without it on an unsupported toolchain. |
-| `QIFTOP_AUTO_PACKAGE`           | `ON`    | Run `cpack -G DEB` automatically after each agent re-link. |
+| `QIFTOP_AUTO_PACKAGE`           | `OFF`   | Run `cpack -G DEB` automatically after each agent re-link. |
 
 > **Editor / language-server setup:** the build always emits
 > `<build-dir>/compile_commands.json` (`CMAKE_EXPORT_COMPILE_COMMANDS` is on

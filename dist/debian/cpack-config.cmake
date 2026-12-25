@@ -1,0 +1,4 @@
+# Read by cpack before it runs a generator (CPACK_PROJECT_CONFIG_FILE).
+if(CPACK_GENERATOR STREQUAL "DEB")
+    set(SHLIBDEPS_EXECUTABLE "${CPACK_SHLIBDEPS_EXECUTABLE}")
+endif()

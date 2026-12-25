@@ -15,6 +15,9 @@
 #include <QLabel>
 #include <QListWidget>
 #include <QPushButton>
+#include <QScreen>
+#include <QScrollArea>
+#include <QScrollBar>
 #include <QSpinBox>
 #include <QStackedWidget>
 #include <QVBoxLayout>
@@ -64,7 +67,13 @@ SettingsDialog::SettingsDialog(Settings *settings,
     m_navList->setMinimumWidth(130);
     m_stack = new QStackedWidget;
     const auto addNavPage = [this](QWidget *page, const QString &title) {
-        m_stack->addWidget(page);
+        // Scrolls where the page is taller than the screen allows.
+        auto *scroll = new QScrollArea;
+        scroll->setFrameShape(QFrame::NoFrame);
+        scroll->setWidgetResizable(true);
+        scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        scroll->setWidget(page);
+        m_stack->addWidget(scroll);
         m_navList->addItem(title);
     };
     connect(m_navList, &QListWidget::currentRowChanged,
@@ -79,6 +88,10 @@ SettingsDialog::SettingsDialog(Settings *settings,
     m_pollIntervalSpin->setSingleStep(250);
     m_pollIntervalSpin->setSuffix(tr(" ms"));
     m_pollIntervalSpin->setValue(m_settings->pollIntervalMs());
+    m_pollIntervalSpin->setToolTip(tr(
+        "How often traffic is measured. qiftop-agent serves several programs at "
+        "once and measures at least every second (base_interval_ms in "
+        "/etc/qiftop/agent.conf), so with it a longer interval has no effect."));
     monitorForm->addRow(tr("Poll interval:"), m_pollIntervalSpin);
 
     m_staleRetentionSpin = new QSpinBox;
@@ -503,6 +516,18 @@ SettingsDialog::SettingsDialog(Settings *settings,
 
     // Start on the first category.
     m_navList->setCurrentRow(0);
+
+    // As large as the largest page, if the screen has room for it.
+    QSize content;
+    for (int i = 0; i < m_stack->count(); ++i) {
+        const auto *scroll = qobject_cast<QScrollArea *>(m_stack->widget(i));
+        content = content.expandedTo(scroll->widget()->sizeHint());
+    }
+    content.rwidth() += style()->pixelMetric(QStyle::PM_ScrollBarExtent);
+    m_stack->setMinimumWidth(content.width());
+    const QSize around = sizeHint() - m_stack->sizeHint();
+    const QSize room = (parent ? parent->screen() : screen())->availableSize() - QSize(40, 80);
+    resize((content + around.expandedTo({0, 0})).boundedTo(room));
 }
 
 void SettingsDialog::apply()

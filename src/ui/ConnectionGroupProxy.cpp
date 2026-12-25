@@ -245,7 +245,17 @@ void ConnectionGroupProxy::onSourceRowsInserted(const QModelIndex &, int first, 
     //    follow their groups when the new flow re-orders them. The
     //    helper is a no-op (no signals) when the order is unchanged.
     refreshSrcIndex();
-    resortGroupsPreservingIndexes();
+    queueResort();
+}
+
+void ConnectionGroupProxy::queueResort()
+{
+    if (m_resortQueued) return;
+    m_resortQueued = true;
+    QMetaObject::invokeMethod(this, [this] {
+        m_resortQueued = false;
+        resortGroupsPreservingIndexes();
+    }, Qt::QueuedConnection);
 }
 
 void ConnectionGroupProxy::onSourceRowsAboutToBeRemoved(const QModelIndex &parent, int first, int last)
@@ -343,7 +353,7 @@ void ConnectionGroupProxy::onSourceRowsRemoved(const QModelIndex &, int first, i
                 emit dataChanged(index(gi, 0), index(gi, lastCol));
         }
     }
-    resortGroupsPreservingIndexes();
+    queueResort();
 
     m_pendingRemovalFirst = -1;
     m_pendingRemovalLast  = -1;
@@ -392,8 +402,7 @@ void ConnectionGroupProxy::onSourceDataChanged(const QModelIndex &topLeft,
 bool ConnectionGroupProxy::regroupSourceRow(int srcRow)
 {
     const QString newKey = groupKeyFor(srcRow);
-    const auto it = m_srcIndex.constFind(srcRow);
-    const int curGi = (it != m_srcIndex.constEnd()) ? it->first : -1;
+    const auto [curGi, curChildRow] = srcPos(srcRow);
 
     if (curGi >= 0 && curGi < m_groups.size()
         && m_groups[curGi].key == newKey) {
@@ -431,7 +440,7 @@ bool ConnectionGroupProxy::regroupSourceRow(int srcRow)
     const QModelIndex target = createIndex(targetGi, 0, kTopLevelId);
     const int targetRow = static_cast<int>(m_groups[targetGi].srcRows.size());
     if (curGi >= 0 && curGi < m_groups.size()) {
-        const int childRow = it->second;
+        const int childRow = curChildRow;
         beginMoveRows(createIndex(curGi, 0, kTopLevelId), childRow, childRow, target, targetRow);
         m_groups[curGi].srcRows.removeAt(childRow);
         m_groups[targetGi].srcRows.append(srcRow);
@@ -611,11 +620,9 @@ bool ConnectionGroupProxy::resortGroupsPreservingIndexes()
         if (id.srcRow < 0) {
             newList.append(createIndex(gi, id.col, kTopLevelId));
         } else {
-            const auto it = m_srcIndex.constFind(id.srcRow);
-            newList.append(it != m_srcIndex.constEnd()
-                               ? createIndex(it->second, id.col,
-                                             m_groups[it->first].id)
-                               : QModelIndex{});
+            const auto [group, childRow] = srcPos(id.srcRow);
+            newList.append(group >= 0 ? createIndex(childRow, id.col, m_groups[group].id)
+                                      : QModelIndex{});
         }
     }
     changePersistentIndexList(oldList, newList);
@@ -744,10 +751,8 @@ QModelIndex ConnectionGroupProxy::mapFromSource(const QModelIndex &src) const
     if (m_mode == ViewMode::Flat)
         return index(src.row(), src.column());
     // O(1) reverse lookup (was an O(N) scan across every group).
-    const auto it = m_srcIndex.constFind(src.row());
-    if (it == m_srcIndex.constEnd()) return {};
-    const int gi       = it->first;
-    const int childRow = it->second;
+    const auto [gi, childRow] = srcPos(src.row());
+    if (gi < 0) return {};
     return createIndex(childRow, src.column(), m_groups[gi].id);
 }
 
@@ -1124,21 +1129,21 @@ int ConnectionGroupProxy::groupIndexForSourceRow(int srcRow) const
 {
     // O(1) reverse lookup (was an O(N) scan calling contains() on
     // every group's srcRows).
-    const auto it = m_srcIndex.constFind(srcRow);
-    return it == m_srcIndex.constEnd() ? -1 : it->first;
+    return srcPos(srcRow).first;
 }
 
 void ConnectionGroupProxy::refreshSrcIndex()
 {
     m_srcIndex.clear();
     if (m_mode == ViewMode::Flat) return;
-    int total = 0;
-    for (const Group &g : m_groups) total += g.srcRows.size();
-    m_srcIndex.reserve(total);
+    int maxRow = -1;
+    for (const Group &g : m_groups)
+        for (const int r : g.srcRows) maxRow = std::max(maxRow, r);
+    m_srcIndex.fill({-1, -1}, maxRow + 1);
     for (int gi = 0; gi < m_groups.size(); ++gi) {
         const QList<int> &rows = m_groups[gi].srcRows;
         for (int childRow = 0; childRow < rows.size(); ++childRow)
-            m_srcIndex.insert(rows[childRow], qMakePair(gi, childRow));
+            m_srcIndex[rows[childRow]] = {gi, childRow};
     }
 }
 

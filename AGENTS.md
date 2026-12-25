@@ -1201,8 +1201,8 @@ now encodes/works around):
   walks the `Networks` map first, then falls back to the top-level field.
   The devbox's older docker populated the top-level field, so this only
   surfaced in the VM.
-* **`qiftop-agent` has a `POST_BUILD` cpack hook that regenerates ALL the
-  `.deb`s** (`QIFTOP_AUTO_PACKAGE`), so every packaged binary must already be
+* **`qiftop-agent` has an optional `POST_BUILD` cpack hook that regenerates ALL
+  the `.deb`s** (`QIFTOP_AUTO_PACKAGE`, off by default), so every packaged binary must already be
   linked when it fires. `CMakeLists.txt` therefore makes the agent depend on
   `qiftop`, `nqiftop` and `check_qiftop` while the hook is enabled; without
   that, clean parallel builds fail with `file INSTALL cannot find …`. **A new
@@ -1333,7 +1333,8 @@ can be dropped with `vagrant destroy default`.
   `m_connProxy->mapToSource(filter)`) and skip group rows via
   `m_connGroupProxy->isGroupIndex(view)`. Child indexes carry a stable
   group id, not the group's row, so they survive groups coming and going, and
-  live re-sorting is limited to once per 250 ms. Adding a new grouping mode
+  live re-sorting is limited to once per 250 ms, and rows coming or going cause
+  one re-sort before the next repaint (`queueResort()`). Adding a new grouping mode
   = extend the `Settings::ConnectionViewMode` enum + `groupKeyFor()`
   + `groupLabelFor()`; the rest is automatic. **Header-click sort
   behaviour is gated by `Settings::sortWithinGroups`** (default true):
@@ -1532,6 +1533,17 @@ can be dropped with `vagrant destroy default`.
   block in `CMakeLists.txt` that sets `debug_package %{nil}` +
   `__strip /bin/true` to neutralise rpmbuild's brp-strip / debuginfo
   split. Both jobs must pass `-DCPACK_STRIP_FILES=${strip_files}`.
+* **One `.deb` set for Ubuntu 24.04+ and Debian 13+.** Built on 24.04, whose
+  library packages carry a `t64` suffix that others don't have:
+  `dist/debian/shlibdeps.sh` (put in place of `dpkg-shlibdeps` by
+  `cpack-config.cmake`) makes each such dependency `libXt64 | libX`. Don't name
+  Qt packages in `CPACK_DEBIAN_*_DEPENDS` by hand. The release job installs the
+  result on all three.
+* **Maintainer scripts** (`dist/debian/{preinst,postinst,prerm,postrm}`,
+  `dist/rpm/*-agent.sh`): an upgrade replaces a running or enabled agent, a
+  stopped one stays stopped, removal undoes `systemctl enable`. On upgrade both
+  package managers run the OLD package's post-removal script, so whatever an
+  upgrade needs belongs in the new package's post-install script.
 * **Release packages must include eBPF birth attribution (§8b).** The build
   silently disables it when `clang`/`bpftool`/`libbpf` are missing, so both
   release jobs install the toolchain as a hard requirement and then fail

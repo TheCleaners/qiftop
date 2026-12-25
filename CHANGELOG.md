@@ -102,6 +102,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the command line are no longer saved.
 - **The package repositories carry stable releases only.**
 - The agent's systemd unit is more tightly sandboxed.
+- Building no longer makes `.deb`s by itself (`-DQIFTOP_AUTO_PACKAGE=ON` does).
 - **Less CPU.** The agent uses about 40% less on a typical desktop: it looks
   through a process's open files only when a listed connection needs an owner.
   The GUI's Connections tab no longer measures every row on each update, which
@@ -144,20 +145,31 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   row while the list re-sorts; the terminal is restored after a crash; long
   help and detail panels scroll; it can be ended while the terminal is blocked.
 - **GUI.** Colours and details stay readable on light themes; group totals line
-  up with their flows; long interface details no longer wrap. Grouped view keeps selection and expansion when groups come and go, and when
-  a connection's process becomes known; the Interfaces selection survives new
+  up with their flows; long interface details no longer wrap. Grouped view keeps
+  selection and expansion when groups come and go, and when a connection's
+  process becomes known, and filtering it is quick with thousands of
+  connections; the Interfaces selection survives new
   interfaces; the Menu key opens the menu of the current row; the permission
   notice goes away once connections can be read; long details scroll; names with
   control characters can't garble the display;
   the filter bar no longer disappears into the toolbar's overflow menu;
   `--help` and `--version` work without a display; with `--tray` but no tray
-  the window appears minimized.
+  the window appears minimized. The tray tooltip says when it is paused instead
+  of repeating the last rate, and the window comes back maximized if it was.
+  "Poll interval" works without the agent too; Ctrl+W closes the window when
+  there is no tray, and it, Ctrl+Q and F1 work with the menu bar hidden;
+  Preferences fits small screens; restarting as administrator shows the window
+  even if the first one was started with `--tray`.
+- **Filter names in the documentation.** The sums are `rate`, `bytes` and `pkts`;
+  the documented `rate_total` etc. are accepted as well.
 - **Tools.** `check_qiftop` and the examples keep the agent awake, wait for a
   real rate, and reject invalid options; the Prometheus exporter reports
   `qiftop_up 0` instead of repeating old rates, refuses a bad `--bind`, and
   can't be locked out by idle clients. `--once` gives up after 10 s without an
   agent, and closed connections aren't exported.
-- **Upgrading the RPM restarts the agent**, as the Debian package already did.
+- **Packages.** The `.deb`s install on Debian 13 and Ubuntu 26.04 too. Upgrading
+  replaces a running agent, and removing the package undoes `systemctl enable`.
+  Fedora's hardening flags are used for the RPMs.
 - **IPv6 flows on SELinux systems (Fedora).** SELinux denied the agent unit's
   `nft` helper because of the unit's own `NoNewPrivileges`, so the rule that
   enables IPv6 connection tracking was silently never installed. Those two

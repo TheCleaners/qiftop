@@ -1,4 +1,4 @@
-.TH QIFTOP 1 "2026-06-10" "qiftop 0.2.4" "User Commands"
+.TH QIFTOP 1 "2026-12-25" "qiftop 0.4.0" "User Commands"
 .SH NAME
 qiftop \- Qt6 real\-time network traffic monitor (per\-interface and per\-connection)
 .SH SYNOPSIS
@@ -38,9 +38,12 @@ given more than once. The filter is not saved and mirrors
 .BR \-i .
 .TP
 .B \-\-tray
-Start in the system tray with a live throughput sparkline. Used by the
-XDG autostart entry installed from
-.IR "Settings \(-> Tray \(-> Start on login" .
+Start hidden, with only an icon in the system tray. Its tooltip shows the
+current throughput; with
+.BR qiftop\-agent (8)
+that pauses after a minute, when the agent stops measuring for a hidden window.
+Used by the XDG autostart entry installed from
+.IR "Preferences \(-> Tray \(-> Start on login" .
 Click the tray icon to summon the window.
 .TP
 .B \-\-no\-agent

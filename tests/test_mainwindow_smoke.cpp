@@ -46,6 +46,7 @@
 #include <QTest>
 #include <QTimer>
 #include <QListWidget>
+#include <QMenuBar>
 #include <QStackedWidget>
 #include <QTabWidget>
 #include <QToolButton>
@@ -55,6 +56,7 @@
 #include "ui/ConnectionModel.h"
 #include "ui/ConnectionTreeView.h"
 #include "ui/SettingsDialog.h"
+#include "ui/TrayManager.h"
 #include "ui/MainWindow.h"
 #include "fakes/FakeMonitors.h"
 
@@ -1124,6 +1126,8 @@ private slots:
         QTest::qWait(30);
         QCOMPARE(netMon.lastDesiredMs,  250);
         QCOMPARE(connMon.lastDesiredMs, 250);
+        QCOMPARE(netMon.lastPollMs,  250); // what in-process monitors go by
+        QCOMPARE(connMon.lastPollMs, 250);
 
         settings.setPollIntervalMs(2000);
         QTest::qWait(30);
@@ -1941,6 +1945,62 @@ private slots:
         settings.setRateSmoothingMs(0);
         QTest::qWait(30);
         QVERIFY(!tick->isActive());
+    }
+
+    // Once the agent has paused, the tray must not keep showing the last rate.
+    void trayTooltipSaysWhenThereIsNoData()
+    {
+        SettingsSandbox sandbox;
+        Settings settings;
+        FakeNetworkMonitor    netMon;
+        FakeConnectionMonitor connMon;
+        FakeDnsResolver       dns;
+
+        MainWindow w(&settings, &netMon, &connMon, &dns);
+        auto *tray = w.findChild<TrayManager *>();
+        QVERIFY(tray);
+        InterfaceStats eth;
+        eth.name = QStringLiteral("eth0");
+        netMon.emitSnapshot({eth});
+        QVERIFY(tray->toolTip().contains(QStringLiteral("Total")));
+        w.notifyAgentCadence(5000);
+        QVERIFY(tray->toolTip().contains(QStringLiteral("Total")));
+        w.notifyAgentCadence(0);
+        QVERIFY(tray->toolTip().contains(QStringLiteral("paused")));
+        netMon.emitSnapshot({eth});
+        QVERIFY(tray->toolTip().contains(QStringLiteral("Total")));
+    }
+
+    // Shortcuts of actions that are only in the menus work without the menu bar.
+    void menuShortcutsWorkWithHiddenMenuBar()
+    {
+        SettingsSandbox sandbox;
+        Settings settings;
+        FakeNetworkMonitor    netMon;
+        FakeConnectionMonitor connMon;
+        FakeDnsResolver       dns;
+
+        MainWindow w(&settings, &netMon, &connMon, &dns);
+        w.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&w));
+        w.activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(&w));
+        w.menuBar()->setVisible(false);
+        QTest::qWait(30);
+        QTest::keyClick(&w, Qt::Key_W, Qt::ControlModifier);
+        QTRY_VERIFY(!w.isVisible());
+    }
+
+    // Preferences scroll instead of growing beyond the screen.
+    void settingsDialogFitsTheScreen()
+    {
+        SettingsSandbox sandbox;
+        Settings settings;
+        SettingsDialog dlg(&settings, QStringList{});
+        dlg.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&dlg));
+        QVERIFY(dlg.minimumSizeHint().height() < 420);
+        QVERIFY(dlg.height() <= dlg.screen()->availableSize().height());
     }
 
     // A smoothing step only moves displayed rates, so ConnectionModel must

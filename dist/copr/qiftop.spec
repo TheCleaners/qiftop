@@ -28,6 +28,10 @@ BuildRequires:  qt6-qtbase-devel
 BuildRequires:  libnl3-devel
 BuildRequires:  libnetfilter_conntrack-devel
 BuildRequires:  ncurses-devel
+# eBPF attribution of short-lived processes; silently left out without these
+BuildRequires:  clang
+BuildRequires:  bpftool
+BuildRequires:  libbpf-devel
 
 Requires:       qiftop-libs%{?_isa} = %{version}-%{release}
 Recommends:     qiftop-agent = %{version}-%{release}

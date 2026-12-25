@@ -108,7 +108,8 @@ MainWindow::MainWindow(Settings          *settings,
     // or the panel hasn't noticed us yet. Retry availability for up to ~30s.
     m_tray = new TrayManager(m_settings, this);
     connect(m_tray, &TrayManager::showWindowRequested, this, [this] {
-        showNormal();
+        setWindowState(windowState() & ~Qt::WindowMinimized); // stays maximized
+        show();
         raise();
         activateWindow();
     });
@@ -434,16 +435,15 @@ void MainWindow::setupUi()
     m_connEmptyOverlay->setAlignment(Qt::AlignCenter);
     m_connEmptyOverlay->setWordWrap(true);
     m_connEmptyOverlay->setText(tr(
-        "<p style='color: palette(placeholderText); font-size: large;'>"
+        "<p style='font-size: large;'>"
         "<b>No active flows</b></p>"
-        "<p style='color: palette(placeholderText);'>"
-        "Generate some traffic — for example "
+        "<p>Generate some traffic — for example "
         "<code>ping 1.1.1.1</code> or open a web page — and rows will "
         "appear here.</p>"
-        "<p style='color: palette(placeholderText);'>"
-        "If you expected flows but see none, check the filter expression "
+        "<p>If you expected flows but see none, check the filter expression "
         "(Ctrl+F) and the active protocol / interface filters.</p>"));
     m_connEmptyOverlay->setTextFormat(Qt::RichText);
+    m_connEmptyOverlay->setForegroundRole(QPalette::PlaceholderText);
     m_connEmptyOverlay->setContextMenuPolicy(Qt::NoContextMenu);
     m_connEmptyOverlay->setAttribute(Qt::WA_TransparentForMouseEvents);
     m_connEmptyOverlay->hide();
@@ -588,25 +588,20 @@ void MainWindow::setupMenuAndToolbar()
     copyMenu->addAction(m_copyConnsCsvAct);
 
     fileMenu->addSeparator();
-    // "Close" — hides the main window to the tray. Only meaningful (and
-    // only visible) when closeToTray is on AND the tray is actually
-    // available. Visibility is refreshed in applySettingsToUi().
+    // Hides the window to the tray, or closes it when that is off or there is
+    // no tray. applySettingsToUi() words it accordingly.
     m_closeAction = fileMenu->addAction(
         QIcon::fromTheme(QStringLiteral("window-close")),
-        tr("&Close to tray"));
+        tr("&Close"));
     m_closeAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+W")));
     m_closeAction->setShortcutContext(Qt::ApplicationShortcut);
-    m_closeAction->setToolTip(tr("Hide the main window to the system tray"));
     connect(m_closeAction, &QAction::triggered, this, &QWidget::close);
-    m_closeAction->setVisible(false);
 
     m_quitAction = fileMenu->addAction(QIcon::fromTheme(QStringLiteral("application-exit")),
                                        tr("&Quit"), this, &MainWindow::quitFromTray);
     // Use Ctrl+Q explicitly (which happens to match QKeySequence::Quit on
     // Linux/Win; macOS users still get Cmd+Q from system-wide menu key
-    // equivalents). Application-scoped so the shortcut keeps firing
-    // when the menu bar or toolbar is hidden — actions parented to a
-    // hidden QMenuBar otherwise drop out of Qt's shortcut routing.
+    // equivalents).
     m_quitAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+Q")));
     m_quitAction->setShortcutContext(Qt::ApplicationShortcut);
 
@@ -774,7 +769,8 @@ void MainWindow::setupMenuAndToolbar()
     m_connFilterEdit->setToolTip(tr("Filter expression — click ? for syntax"));
     QAction *helpAct = m_connFilterEdit->addAction(
         QIcon::fromTheme(QStringLiteral("help-contextual"),
-                         QIcon::fromTheme(QStringLiteral("help-about"))),
+                         QIcon::fromTheme(QStringLiteral("help-about"),
+                                          style()->standardIcon(QStyle::SP_MessageBoxQuestion))),
         QLineEdit::TrailingPosition);
     helpAct->setToolTip(tr("Filter syntax help"));
     connect(helpAct, &QAction::triggered, this, &MainWindow::showFilterHelp);
@@ -857,6 +853,10 @@ void MainWindow::setupMenuAndToolbar()
         QIcon::fromTheme(QStringLiteral("help-about")),
         tr("&About qiftop…"), this, &MainWindow::showAboutDialog);
     helpMenu->addAction(tr("About &Qt…"), qApp, &QApplication::aboutQt);
+
+    // Actions that are only in the menus lose their shortcuts while the menu
+    // bar is hidden; belonging to the window as well keeps them working.
+    addActions({m_closeAction, m_quitAction, m_settingsAction, shortcutsAct});
 }
 
 void MainWindow::applySettingsToUi()
@@ -902,12 +902,16 @@ void MainWindow::applySettingsToUi()
     m_connModel->setThroughputWindowMs(m_settings->throughputWindowSecs() * 1000);
     m_connModel->setRateSmoothingMs(m_settings->rateSmoothingMs());
     m_connModel->setPollIntervalMs(m_settings->pollIntervalMs());
+    // In-process monitors poll at exactly this interval; with the agent it is
+    // a request, see refreshAgentHeartbeat().
+    if (const int ms = m_settings->pollIntervalMs(); ms != m_appliedPollMs) {
+        m_appliedPollMs = ms;
+        if (m_netMonitor)  m_netMonitor->setPollIntervalMs(ms);
+        if (m_connMonitor) m_connMonitor->setPollIntervalMs(ms);
+    }
     if (m_closeAction) {
-        // "Close to tray" file-menu entry only makes sense when the
-        // setting is on AND a tray host is actually available; otherwise
-        // triggering it would just block forever waiting for the tray.
-        const bool trayOk = m_tray && m_tray->isAvailable();
-        m_closeAction->setVisible(m_settings->closeToTray() && trayOk);
+        const bool toTray = m_settings->closeToTray() && m_tray && m_tray->isAvailable();
+        m_closeAction->setText(toTray ? tr("&Close to tray") : tr("&Close"));
     }
     if (m_connView) {
         const bool showMax = m_settings->throughputGaugeEnabled();
@@ -1249,7 +1253,7 @@ void MainWindow::showShortcutsDialog()
         "<tr><td colspan=2>The filter bar accepts a small expression "
         "language — click the <b>?</b> button next to it for the full "
         "syntax (fields like <tt>host</tt>, <tt>proto</tt>, "
-        "<tt>rate_total</tt>; operators <tt>:</tt> <tt>=</tt> <tt>~</tt> "
+        "<tt>rate</tt>; operators <tt>:</tt> <tt>=</tt> <tt>~</tt> "
         "<tt>&lt;</tt> <tt>&gt;</tt>; combinators <tt>and</tt> / "
         "<tt>or</tt> / <tt>not</tt>).</td></tr>"
         "</table>");
@@ -1537,9 +1541,9 @@ void MainWindow::closeEvent(QCloseEvent *event)
 // activity timer), so we cannot keep interface stats fast while letting
 // connection polling idle. The clean win is therefore to STOP heartbeating
 // while the window is not visible and let the agent wind itself down per its
-// schedule (30 s → 2 s, 45 s → 5 s, 60 s → paused). The tray sparkline
-// degrades to that cadence and then freezes — acceptable for a
-// minimized-to-tray app, and showEvent() re-asserts immediately so it wakes
+// schedule (30 s → 2 s, 45 s → 5 s, 60 s → paused). The tray tooltip
+// follows that cadence and then says it is paused (notifyAgentCadence) —
+// acceptable for a minimized-to-tray app, and showEvent() re-asserts immediately so it wakes
 // the instant the user restores the window. This also makes `--tray` startup
 // (window never shown) leave the agent idle until the user summons the
 // window. For the in-process backend setDesiredIntervalMs is a no-op and the
@@ -1867,7 +1871,9 @@ void MainWindow::relaunchAsAdmin()
     }
 
     const QString self     = QCoreApplication::applicationFilePath();
-    const QStringList tail = QCoreApplication::arguments().mid(1);
+    // Asked for from an open window, so the new one shouldn't start hidden.
+    QStringList tail = QCoreApplication::arguments().mid(1);
+    tail.removeAll(QStringLiteral("--tray"));
 
     QString used;
     const bool ok = esc.relaunch(self, tail, &used);
@@ -1974,6 +1980,7 @@ void MainWindow::setBackendInfo(bool usingAgent,
 
 void MainWindow::notifyAgentCadence(int intervalMs)
 {
+    m_tray->setLive(intervalMs > 0);
     if (!m_statusBackend) return;
     // Tint the backend label so the user immediately notices when the agent
     // has slowed itself down (idle-manager wind-down) or paused entirely.
@@ -2015,7 +2022,8 @@ void MainWindow::attachHandoffClient(util::HandoffClient *client)
 
     // Commands flowing down from the parent's tray.
     connect(client, &util::HandoffClient::showRequested, this, [this] {
-        showNormal();
+        setWindowState(windowState() & ~Qt::WindowMinimized); // stays maximized
+        show();
         raise();
         activateWindow();
     });
@@ -2055,11 +2063,11 @@ void MainWindow::updateWindowTitle()
         parts << shown.join(QLatin1Char(','));
     }
 
-    // Protocol-family toggles. Only mention when not the default
-    // (both on); "(no protocols)" if the user has turned both off.
+    // Protocol-family toggles. Only mention when not the default (both on).
+    // Other protocols are always listed.
     const bool tcp = m_settings->showTcp();
     const bool udp = m_settings->showUdp();
-    if (!tcp && !udp)        parts << tr("no protocols");
+    if (!tcp && !udp)        parts << tr("no TCP/UDP");
     else if (tcp && !udp)    parts << QStringLiteral("TCP");
     else if (!tcp && udp)    parts << QStringLiteral("UDP");
     // both on = default → omit

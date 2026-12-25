@@ -22,6 +22,7 @@ if(NOT TARGET qiftop::qiftop)
     set_target_properties(qiftop::qiftop PROPERTIES
         IMPORTED_LOCATION             "${_qiftop_libdir}/libqiftop.so"
         IMPORTED_SONAME               "libqiftop.so.0"
+        INTERFACE_COMPILE_FEATURES    "cxx_std_20"
         INTERFACE_INCLUDE_DIRECTORIES "${_qiftop_incdir}/qiftop;${_qiftop_incdir}"
         INTERFACE_LINK_LIBRARIES      "Qt6::Core;Qt6::Network;Qt6::DBus")
 

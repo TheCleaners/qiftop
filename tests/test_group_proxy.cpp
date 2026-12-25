@@ -734,6 +734,7 @@ private slots:
         // Insert a fat new eth0 flow: eth0's aggregate (600) overtakes
         // wlan0 (300) → groups re-sort, eth0 moves to row 0.
         src.addRow(mk("eth0", "", "", 0, "", 500, 0));
+        QCoreApplication::processEvents(); // one re-sort for all changes
 
         QVERIFY(eth0.isValid());
         QCOMPARE(eth0.row(), 0);
@@ -799,6 +800,7 @@ private slots:
         // Remove eth0's 500-byte flow → eth0 drops to 100 < 300 →
         // wlan0 moves to row 0.
         src.removeAt(1);
+        QCoreApplication::processEvents();
 
         QVERIFY(wlan0.isValid());
         QCOMPARE(wlan0.row(), 0);

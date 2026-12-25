@@ -158,10 +158,13 @@ jobs:
             no-manual-page,no-changelog,changelog-file-missing-in-native-package,no-copyright-file,extended-description-is-empty,helper-templates-in-copyright,maintainer-script-calls-systemctl,unstripped-binary-or-object \
             *.deb
 
-      - name: Smoke install in clean ubuntu:24.04 container
+      - name: Smoke install in clean containers
         working-directory: build
+        # Built on 24.04, but meant for these too: library packages have other
+        # names there (dist/debian/shlibdeps.sh).
         run: |
-          docker run --rm -v "$PWD:/work" -w /work ubuntu:24.04 bash -euxc '
+          for image in ubuntu:24.04 ubuntu:26.04 debian:13; do
+          docker run --rm -v "$PWD:/work" -w /work $image bash -euxc '
             export DEBIAN_FRONTEND=noninteractive
             apt-get update -qq
             apt-get install -y -qq ./libqiftop0_*.deb ./qiftop-agent_*.deb ./qiftop_*.deb ./nqiftop_*.deb
@@ -172,7 +175,8 @@ jobs:
             test -f /lib/systemd/system/qiftop-agent.service \
               || test -f /usr/lib/systemd/system/qiftop-agent.service
             test -f /usr/share/qiftop/qiftop-conntrack.nft
-          '
+          ' || exit 1
+          done
 
       - name: Compute checksums
         working-directory: build
@@ -261,6 +265,9 @@ jobs:
             # entirely; we copy the finished .rpms back into /src/build-rpm so
             # the downstream smoke-install / checksum / upload steps (which run
             # on the host workspace) find them.
+            # Fedora'"'"'s compiler flags (hardening): cpack doesn'"'"'t add them.
+            export CXXFLAGS="$(rpm --eval "%{optflags}")"
+            export LDFLAGS="$(rpm --eval "%{build_ldflags}")"
             cmake -S /src -B /build-rpm -G Ninja \
               -DCMAKE_BUILD_TYPE=${{ steps.ver.outputs.build_type }} \
               -DCPACK_STRIP_FILES=${{ steps.ver.outputs.strip_files }} \
@@ -278,6 +285,8 @@ jobs:
             # library package only requires libbpf when it is built in.
             rpm -qpR /build-rpm/qiftop-libs-[0-9]*.rpm | grep -q "^libbpf\.so" \
               || { echo "::error::qiftop-libs was built without eBPF birth attribution"; exit 1; }
+            readelf -h /build-rpm/qiftop-agent | grep -q "DYN" \
+              || { echo "::error::qiftop-agent is not position-independent"; exit 1; }
             rm -rf /src/build-rpm && mkdir -p /src/build-rpm
             cp /build-rpm/*.rpm /src/build-rpm/
             ls -la /src/build-rpm/*.rpm

@@ -1,9 +1,7 @@
-# RPM %postun scriptlet for qiftop-agent.
-# RPM semantics: $1 == 0 on final removal, $1 >= 1 on upgrade (the restart is
-# in the new package's %post).
+# RPM %postun scriptlet for qiftop-agent. The restart on upgrade is in the new
+# package's %post, stopping on removal in %preun.
 
-if [ "$1" = "0" ] && command -v systemctl >/dev/null 2>&1; then
-    systemctl stop qiftop-agent.service >/dev/null 2>&1 || true
+if command -v systemctl >/dev/null 2>&1; then
     systemctl daemon-reload >/dev/null 2>&1 || true
 fi
 

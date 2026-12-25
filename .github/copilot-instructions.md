@@ -44,7 +44,7 @@ cmake --build build-release -j$(nproc)
 (cd build-release && cpack -G RPM)   # Fedora/RPM packages, on an RPM-capable host
 ```
 
-Install locally with `sudo cmake --install build-release`; the system agent is DBus/systemd activated on demand, or can be started with `sudo systemctl start qiftop-agent`. Signed apt + dnf repositories are published from release assets via GitHub Pages (`dist/repo/`, `.github/workflows/pages.yml`).
+Install locally with `sudo cmake --install build-release` (configured with `-DCMAKE_INSTALL_PREFIX=/usr`, which the systemd unit expects; then `sudo ldconfig`); the system agent is DBus/systemd activated on demand, or can be started with `sudo systemctl start qiftop-agent`. Signed apt + dnf repositories are published from release assets via GitHub Pages (`dist/repo/`, `.github/workflows/pages.yml`).
 
 Build examples after installing `libqiftop-dev` / `qiftop-devel`:
 
@@ -151,8 +151,9 @@ The Connections view and libqiftop consumers share `src/util/ConnectionFilter.{h
 ## Installing the privileged agent
 
 ```bash
+# configured with -DCMAKE_INSTALL_PREFIX=/usr: the unit runs /usr/bin/qiftop-agent
 sudo cmake --install build-release
-sudo systemctl daemon-reload
+sudo ldconfig && sudo systemctl daemon-reload
 # Activated on demand via DBus; or:
 sudo systemctl start qiftop-agent
 ```

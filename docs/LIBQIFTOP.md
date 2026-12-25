@@ -57,7 +57,7 @@ a daemon). `qiftop` (GUI) and `qiftop-agent` both link it.
   `ConnectionAggregator::applyAttributionPatch()` applies a deep-pass
   refinement (wire it to the monitor's `connectionsAttributionRefined`) so
   process/container/chain/reason update in place without disturbing rates.
-* **Filter** — `qiftop::filter` (the `proto:tcp and rate_total>1M`
+* **Filter** — `qiftop::filter` (the `proto:tcp and rate>1M`
   mini-language) evaluates against a `Context` built from a `Connection`,
   so any consumer can filter without re-implementing the grammar.
 * **Format** — `util::Exporter` serialises any `Exportable` (the models, or
@@ -91,7 +91,8 @@ find_package(qiftop REQUIRED)
 target_link_libraries(my_tool PRIVATE qiftop::qiftop)
 ```
 
-or `pkg-config --cflags --libs qiftop`.
+or `pkg-config --cflags --libs qiftop`. The headers need C++20: CMake sets it
+through the target, with pkg-config add `-std=c++20` yourself.
 
 ## Target use cases
 
@@ -112,7 +113,7 @@ Shipped examples live under [`examples/`](../examples) (standalone
 4. **Top-talkers CLI** — `examples/top-talkers`: a headless `iftop -t`-style
    printer over the aggregator + IEC rate formatter.
 5. **Alerting daemon** (planned) — evaluate the filter mini-language against
-   the stream; fire on `rate_total>X`, a new container talking out, etc. See
+   the stream; fire on `rate>X`, a new container talking out, etc. See
    the v0.3 alerting design.
 6. **Language bindings** — Python / Rust over a future stable C ABI
    (`extern "C"` shim) wrapping the DTOs + aggregators. Deferred, but the

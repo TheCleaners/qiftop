@@ -19,8 +19,8 @@ pkgdesc='Qt6 iftop-style network monitor with GUI, TUI, DBus agent and library'
 arch=('x86_64')
 url='https://github.com/TheCleaners/qiftop'
 license=('GPL-2.0-or-later')
-depends=('qt6-base' 'libnl' 'libnetfilter_conntrack' 'ncurses' 'hicolor-icon-theme')
-makedepends=('cmake' 'ninja' 'pkgconf')
+depends=('qt6-base' 'libnl' 'libnetfilter_conntrack' 'libbpf' 'ncurses' 'hicolor-icon-theme')
+makedepends=('cmake' 'ninja' 'pkgconf' 'clang' 'bpf')
 optdepends=(
   'nftables: enable the qiftop-agent conntrack shim for IPv6 flow visibility'
   'dbus: system-bus activation for qiftop-agent'

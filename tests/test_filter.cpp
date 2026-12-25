@@ -170,6 +170,8 @@ private slots:
         QVERIFY(matches(QStringLiteral("bytes_in>1M"),  ctx));   // 1000000
         // 'bytes' sums in+out
         QVERIFY(matches(QStringLiteral("bytes>=2Mi"), ctx));
+        // The names the documentation used to give for the sums.
+        QVERIFY(matches(QStringLiteral("bytes_total>=2Mi and rate_total=0 and pkts_total=0"), ctx));
     }
 
     void rateFields()

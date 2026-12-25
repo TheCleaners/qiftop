@@ -31,7 +31,12 @@ FlowColors pickFlowColors(const QStyleOptionViewItem &option, bool selected,
     // up with low-contrast colored text on the highlight bar.
     if (selected) {
         const QColor hl = option.palette.color(QPalette::HighlightedText);
-        const QColor muted = option.palette.color(QPalette::Disabled, QPalette::HighlightedText);
+        // Not the palette's disabled colour, which themes put close to the
+        // highlight itself.
+        const QColor bg = option.palette.color(QPalette::Highlight);
+        QColor muted = hl;
+        muted.setAlphaF(0.7F);
+        muted = qiftop::ui::readable(muted, bg);
         return { muted.name(QColor::HexArgb),
                  hl.name(QColor::HexArgb),
                  hl.name(QColor::HexArgb) };

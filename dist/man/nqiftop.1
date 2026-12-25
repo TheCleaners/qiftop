@@ -192,15 +192,17 @@ The Connections filter is a boolean expression language shared with the
 GUI. Combine predicates with
 .BR and ", " or ", " not
 and parentheses. A plain word matches any connection whose addresses, host
-names, interface, process or container contain it.
+names, ports, interface, process or container contain it.
 .PP
 .B String fields:
 .IR proto ", " src ", " dst ", " host ", " iface ", " family ", " direction ", "
-.IR comm ", " runtime ", " container ", " chain_has .
+.IR comm ", " runtime ", " container ", " chain_has ", " reason
+(resolved, forwarded, orphaned, nosocket).
 .br
 .B Numeric fields:
-.IR sport ", " dport ", " port ", " bytes_in / out / total ", "
-.IR pkts_in / out / total ", " rate_in / out / total ", " pid ", " uid .
+.IR sport ", " dport ", " port ", " pid ", " uid ", "
+.IR bytes ", " bytes_in ", " bytes_out ", " pkts ", " pkts_in ", " pkts_out ", "
+.IR rate ", " rate_in ", " rate_out .
 .PP
 .B Operators:
 .RB ` : '
@@ -219,7 +221,7 @@ Numeric values accept IEC/SI byte suffixes
 .RS 4
 .nf
 proto:tcp and port=443
-rate_total > 1Mi
+rate > 1Mi
 host ~ amazonaws and not dport:53
 runtime:docker and bytes_out > 100Ki
 pid=0

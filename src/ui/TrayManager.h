@@ -30,6 +30,10 @@ public:
     // Reflects the current Pause state to the tray context menu.
     void setPaused(bool paused);
 
+    // False once the agent has stopped sending; the next snapshot resets it.
+    void setLive(bool live);
+    [[nodiscard]] QString toolTip() const;
+
     // Whole-host rates of the last snapshot; also shown in the status bar.
     [[nodiscard]] const qiftop::aggregate::InterfaceAggregator &rates() const { return m_rates; }
 
@@ -53,6 +57,7 @@ private slots:
 private:
     void rebuildTooltip();
 
+    bool             m_live     = true;
     Settings        *m_settings = nullptr;
     QSystemTrayIcon *m_icon     = nullptr;
     QMenu           *m_menu     = nullptr;

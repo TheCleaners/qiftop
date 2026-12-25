@@ -188,6 +188,7 @@ protected:
     // Last GUI colour theme applied via applySettingsToUi(); guards against
     // re-forcing the style (and its flicker) on unrelated settings changes.
     QString     m_appliedThemeName;
+    int         m_appliedPollMs = 0; // last interval given to the monitors
 
     // Interfaces tab
     NetworkModel         *m_netModel       = nullptr;

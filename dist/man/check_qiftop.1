@@ -29,6 +29,12 @@ system service, usually by being in the
 group (see
 .BR qiftop\-agent (8)).
 .PP
+The packages install it as
+.IR /usr/libexec/qiftop/check_qiftop ,
+outside
+.BR PATH ;
+the examples below leave the directory out.
+.PP
 The check waits for one or two poll samples so the rate is meaningful, then
 exits. If no data arrives within
 .B \-\-timeout
