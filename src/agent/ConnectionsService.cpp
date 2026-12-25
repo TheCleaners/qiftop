@@ -337,7 +337,8 @@ void ConnectionsService::onConnectionsUpdated(const QList<Connection> &conns, qi
             c, ctx.localAddrs, ctx.loopbackAddrs, ctx.broadcastAddrs);
 
     m_last = dbus::toDtos(kept);
-    emit ConnectionsChanged(static_cast<qulonglong>(sampleMs), m_last);
+    if (!m_reply->isPaused()) // see InterfacesService::onStatsUpdated
+        emit ConnectionsChanged(static_cast<qulonglong>(sampleMs), m_last);
 
     // Keep the Connection-typed mirror + key→row index so a later deep-pass
     // refinement can re-toDto() the patched flow and locate its row.

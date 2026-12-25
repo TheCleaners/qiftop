@@ -447,6 +447,8 @@ private slots:
         QTest::addColumn<QString>("name");
         QTest::newRow("empty")      << QString() << QString();
         QTest::newRow("name")       << QStringLiteral("host:blob.example.test") << QStringLiteral("blob.example.test");
+        QTest::newRow("src")        << QStringLiteral("src:example.test") << QStringLiteral("example.test");
+        QTest::newRow("dst")        << QStringLiteral("dst=example.test") << QStringLiteral("example.test");
         QTest::newRow("nested")     << QStringLiteral("tcp and not (port=1 or host=Myhost)") << QStringLiteral("Myhost");
         QTest::newRow("name regex") << QStringLiteral("host ~ amazonaws") << QStringLiteral("amazonaws");
         QTest::newRow("v4")         << QStringLiteral("host=10.0.0.1") << QString();

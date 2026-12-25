@@ -120,6 +120,9 @@ void InterfacesService::onStatsUpdated(const QList<InterfaceStats> &stats, qint6
 {
     if (sampleMs < 0) sampleMs = backend::monotonicMs();
     m_last = dbus::toDtos(stats);
+    // From a poll that was running when polling paused: clients have just been
+    // told that no data is coming.
+    if (m_reply->isPaused()) return;
     emit StatsChanged(static_cast<qulonglong>(sampleMs), m_last);
     m_reply->setFresh();
 }

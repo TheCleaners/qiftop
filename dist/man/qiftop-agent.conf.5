@@ -52,9 +52,7 @@ How long a client cadence hint (\fBSetDesiredIntervalMs\fR) stays in
 effect after the client's last call. Clients should re\-assert at roughly
 half this value. Default
 .BR 10 .
-Positive values up to 86400 seconds are accepted; 0 or negative values fall
-back to the default, and larger values clamp to 86400. Sub-second values are
-not expressible in the INI. Disconnected clients' hints expire silently.
+Whole seconds from 1 to 86400; anything else falls back to the default. Disconnected clients' hints expire silently.
 .TP
 .BI schedule= "w1:i1,w2:i2,w3:0"
 Adaptive slow\-down schedule: three

@@ -43,6 +43,7 @@ public:
     }
 
     [[nodiscard]] bool isFresh() const { return m_fresh; }
+    [[nodiscard]] bool isPaused() const { return m_paused; }
 
     // True when the reply was deferred; the slot's return value is then unused.
     [[nodiscard]] bool defer(const QDBusContext &ctx)

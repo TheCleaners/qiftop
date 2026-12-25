@@ -166,7 +166,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the documented `rate_total` etc. are accepted as well.
 - **Tools.** `check_qiftop` and the examples keep the agent awake, wait for a
   real rate, and reject invalid options; `check_qiftop` answers UNKNOWN to empty
-  values and to host names in a filter, which it can't look up; the Prometheus exporter reports
+  values and to host names in a filter, which it can't look up; the
+  Prometheus exporter reports
   `qiftop_up 0` instead of repeating old rates, refuses a bad `--bind`, and
   can't be locked out by idle clients. `--once` gives up after 10 s without an
   agent, and closed connections aren't exported.

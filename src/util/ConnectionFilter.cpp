@@ -731,7 +731,7 @@ QString hostNameTerm(const ExprPtr &expr)
     if (const auto *n = std::get_if<Or>(&expr->node))  return either(n->lhs, n->rhs);
 
     const auto &p = std::get<Predicate>(expr->node);
-    if (p.field != Field::Host) return {};
+    if (p.field != Field::Host && p.field != Field::Src && p.field != Field::Dst) return {};
     // Addresses have no letters after f, but may end in an interface (%eth0),
     // and patterns have escapes (\\d).
     static const QRegularExpression ignored(QStringLiteral("%.*|\\\\."));
