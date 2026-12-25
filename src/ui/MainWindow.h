@@ -62,6 +62,10 @@ public:
                         const QString     &version,
                         const QStringList &caps);
 
+    // The agent runs but refused this user, so the permission notice says how
+    // to get access instead of what the in-process fallback lacks.
+    void setAgentDenied(bool denied) { m_agentDenied = denied; }
+
     // Returns the backend metadata captured by setBackendInfo(). Used by the
     // Help → About dialog. `usingAgent`/`agentVersion` are agent-transport
     // labels (empty/false in-process); `backendCapabilities` is the active
@@ -161,6 +165,7 @@ private:
 
     enum class BannerKind { None, Accounting, Permission };
     void showBanner(BannerKind kind, const QString &text);
+    void updateEmptyHint();
 
 protected:
     void closeEvent(QCloseEvent *event) override;
@@ -184,6 +189,7 @@ protected:
     // (agent proxy OR in-process backend) and is what the attribution-column
     // gate keys off — see applySettingsToUi().
     bool        m_usingAgent = false;
+    bool        m_agentDenied = false;
     QString     m_agentVersion;
     QStringList m_backendCaps;
 

@@ -437,15 +437,8 @@ void MainWindow::setupUi()
     m_connEmptyOverlay->setObjectName(QStringLiteral("connEmptyOverlay"));
     m_connEmptyOverlay->setAlignment(Qt::AlignCenter);
     m_connEmptyOverlay->setWordWrap(true);
-    m_connEmptyOverlay->setText(tr(
-        "<p style='font-size: large;'>"
-        "<b>No active flows</b></p>"
-        "<p>Generate some traffic — for example "
-        "<code>ping 1.1.1.1</code> or open a web page — and rows will "
-        "appear here.</p>"
-        "<p>If you expected flows but see none, check the filter expression "
-        "(Ctrl+F) and the active protocol / interface filters.</p>"));
     m_connEmptyOverlay->setTextFormat(Qt::RichText);
+    updateEmptyHint();
     m_connEmptyOverlay->setForegroundRole(QPalette::PlaceholderText);
     m_connEmptyOverlay->setContextMenuPolicy(Qt::NoContextMenu);
     m_connEmptyOverlay->setAttribute(Qt::WA_TransparentForMouseEvents);
@@ -1870,6 +1863,21 @@ void MainWindow::quitFromTray()
     qApp->quit();
 }
 
+void MainWindow::updateEmptyHint()
+{
+    // The banner above says what is wrong; traffic wouldn't help.
+    m_connEmptyOverlay->setText(m_bannerKind == BannerKind::Permission
+        ? tr("<p style='font-size: large;'><b>Connections can't be read</b></p>"
+             "<p>See the notice above.</p>")
+        : tr("<p style='font-size: large;'>"
+             "<b>No active flows</b></p>"
+             "<p>Generate some traffic — for example "
+             "<code>ping 1.1.1.1</code> or open a web page — and rows will "
+             "appear here.</p>"
+             "<p>If you expected flows but see none, check the filter expression "
+             "(Ctrl+F) and the active protocol / interface filters.</p>"));
+}
+
 void MainWindow::showBanner(BannerKind kind, const QString &text)
 {
     if (!m_connBanner) return;
@@ -1879,10 +1887,18 @@ void MainWindow::showBanner(BannerKind kind, const QString &text)
     // would not change what it reports.
     m_connBannerRelaunchBtn->setVisible(!m_usingAgent);
     m_connBanner->setVisible(kind != BannerKind::None);
+    updateEmptyHint();
 }
 
 void MainWindow::onConnectionsPermissionDenied(const QString &detail)
 {
+    if (m_agentDenied && !m_usingAgent) {
+        showBanner(BannerKind::Permission,
+                   tr("qiftop-agent refused access. Its users must be in the \"netdev\" group; "
+                      "if you were added just now, for example by installing the package, "
+                      "log out and in again."));
+        return;
+    }
     showBanner(BannerKind::Permission,
 #ifdef Q_OS_LINUX
                tr("Cannot enumerate connections — %1. "

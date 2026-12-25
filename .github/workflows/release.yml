@@ -391,6 +391,8 @@ jobs:
               echo "\`example.*\` hostnames).*"
               echo
             fi
+            echo "**What's new:** see the [CHANGELOG](https://github.com/$REPO/blob/$REF/CHANGELOG.md)."
+            echo
             echo "Build and usage docs are in the [README](https://github.com/$REPO/blob/$REF/README.md)."
             echo
             echo "**Packages:** \`.deb\` (Debian/Ubuntu) and \`.rpm\` (Fedora) for \`amd64\`/\`x86_64\`."

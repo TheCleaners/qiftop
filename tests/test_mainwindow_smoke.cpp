@@ -802,6 +802,28 @@ private slots:
         QVERIFY(!m->index(0, 0).data(ConnectionModel::IsStaleRole).toBool());
     }
 
+    // Right after installation the group membership isn't active yet.
+    void refusedByAgentSaysHowToGetAccess()
+    {
+        SettingsSandbox sandbox;
+        Settings settings;
+        FakeNetworkMonitor    netMon;
+        FakeConnectionMonitor connMon;
+        FakeDnsResolver       dns;
+        MainWindow w(&settings, &netMon, &connMon, &dns);
+        w.setAgentDenied(true);
+        w.setBackendInfo(false, QString(), QStringList{});
+        auto *hint = w.findChild<QLabel*>(QStringLiteral("connEmptyOverlay"));
+        QVERIFY(hint);
+        QVERIFY(hint->text().contains(QStringLiteral("Generate some traffic")));
+        connMon.emitPermissionDenied(QStringLiteral("Operation not permitted"));
+        const auto labels = w.findChildren<QLabel*>();
+        QVERIFY(std::ranges::any_of(labels, [](const QLabel *l) {
+            return l->text().contains(QStringLiteral("netdev"));
+        }));
+        QVERIFY(!hint->text().contains(QStringLiteral("Generate some traffic")));
+    }
+
     // #6 permissionDeniedBannerShowsAndIsNotClobbered. The banner has
     // an explicit precedence guard: a later (less severe)
     // accountingUnavailable must NOT overwrite an EPERM banner that's

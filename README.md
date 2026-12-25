@@ -136,6 +136,10 @@ sudo dnf install nqiftop qiftop-devel
 
 The Nagios/Icinga plugin is `qiftop-monitoring-plugin` on both.
 
+**Log out and in again after installing.** The agent only answers members of the
+`netdev` group. Installing it with `sudo` adds you to that group, which takes
+effect at the next login. Other users: `sudo usermod -aG netdev <user>`.
+
 The repositories are signed with the qiftop package signing key (fingerprint
 `7AC658ABFADD1AAF6E0EDA6F6DD33D47032BD42D`).
 

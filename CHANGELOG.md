@@ -106,6 +106,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   expression is kept (`"^10\.0\."`).
 
 ### Fixed
+- The GUI says so when the agent refuses access because you aren't in the
+  `netdev` group yet, instead of only offering to restart as administrator.
 - Filters: `host:2001:db8::1` works like `host=2001:db8::1`. `family` and
   `direction` also take `ipv6`, `outbound` and the like, `proto` also numbers,
   and misspelled values of these and `reason` are reported instead of matching
