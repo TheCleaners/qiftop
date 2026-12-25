@@ -135,6 +135,9 @@ int main(int argc, char **argv)
     QObject::connect(monitor, &ConnectionMonitor::permissionDenied, &app, [](const QString &why) {
         std::fprintf(stderr, "qiftop-top: qiftop-agent can't read connections: %s\n", qPrintable(why));
     });
+    QObject::connect(monitor, &ConnectionMonitor::accountingUnavailable, &app, [](const QString &why) {
+        std::fprintf(stderr, "qiftop-top: all rates are 0: %s\n", qPrintable(why));
+    });
 
     // Say so instead of showing nothing, or old numbers, when no data comes in.
     auto *silence = new QTimer(&app);

@@ -945,6 +945,7 @@ are an integration-tier follow-up, not part of the pure `bench/` set.
 | `test_agent_config`        | `qiftop::agent::loadIdleConfig` (defaults, schedule, clamp, tolerance) |
 | `test_agent_integration`   | Spawns real `qiftop-agent --session`, drives Version/Capabilities/GetInterfaces/SetDesiredIntervalMs end-to-end |
 | `test_agent_lost`          | A real agent is stopped (SIGSTOP), continued, killed and restarted: `availableChanged` follows. A client that stalls while a busy agent keeps sending recovers (`clientRecoversFromAStall`). Shares a `RESOURCE_LOCK` with `test_agent_integration`, since both own the agent's bus name. |
+| `test_check_qiftop`        | The monitoring plugin against a made-up agent on the session bus: UDP flows to one peer are filtered one by one, UNKNOWN results carry no measurement, and disabled flow accounting is UNKNOWN rather than OK at 0. |
 | `test_units`               | `util::formatBytes` / `formatByteRate` IEC unit boundaries + precision |
 | `test_priv_escalator`      | `PrivilegeEscalator::envAllowlist` / `filterEnv` — security-critical env-var filtering for the root child |
 | `test_dbus_types`          | `ConnectionDto` wire round-trip: IANA proto mapping, direction field, out-of-range direction clamp; v0.4 attribution round-trip + defaults; v0.5 `reason` round-trip + out-of-range clamp to NoLocalSocket. |

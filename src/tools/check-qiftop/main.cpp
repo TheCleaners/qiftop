@@ -368,7 +368,7 @@ int main(int argc, char **argv)
                             QStringLiteral("invalid filter at column %1: %2")
                                 .arg(filter.errorPos + 1)
                                 .arg(filter.error),
-                            opts.part, 0.0, opts.warning, opts.critical, true);
+                            opts.part, 0.0, opts.warning, opts.critical, false);
             return Unknown;
         }
 
@@ -390,6 +390,8 @@ int main(int argc, char **argv)
         auto *monitor = new DBusConnectionMonitor(opts.sessionBus, &app);
         auto *agg = new ConnectionAggregator(&app);
         agg->setPollIntervalMs(opts.intervalMs);
+        // Combined rows have no client port and only one of the processes.
+        agg->setUdpAggregateByPeer(false);
         QObject::connect(monitor, &ConnectionMonitor::connectionsUpdated,
                          agg, &ConnectionAggregator::updateConnections);
 
@@ -400,13 +402,19 @@ int main(int argc, char **argv)
         const auto finish = [&](int code, const QString &message, double value) {
             if (finished) return;
             finished = true;
-            printNagiosLine(code, message, opts.part, value, opts.warning, opts.critical, true);
+            // No data: a value of 0 would look like a measurement in graphs.
+            printNagiosLine(code, message, opts.part, value, opts.warning, opts.critical,
+                            code != Unknown);
             app.exit(code);
         };
 
         QObject::connect(monitor, &ConnectionMonitor::permissionDenied, &app,
                          [&](const QString &detail) {
             finish(Unknown, QStringLiteral("permission denied: %1").arg(detail), 0.0);
+        });
+        QObject::connect(monitor, &ConnectionMonitor::accountingUnavailable, &app,
+                         [&](const QString &detail) {
+            finish(Unknown, QStringLiteral("traffic is not counted: %1").arg(detail), 0.0);
         });
         QObject::connect(monitor, &ConnectionMonitor::connectionsUpdated, &app, [&] {
             if (finished || !agg->hasRates())
@@ -452,7 +460,9 @@ int main(int argc, char **argv)
     const auto finish = [&](int code, const QString &message, double value) {
         if (finished) return;
         finished = true;
-        printNagiosLine(code, message, opts.part, value, opts.warning, opts.critical, true);
+        // No data: a value of 0 would look like a measurement in graphs.
+            printNagiosLine(code, message, opts.part, value, opts.warning, opts.critical,
+                            code != Unknown);
         app.exit(code);
     };
     QObject::connect(monitor, &NetworkMonitor::statsUpdated, &app, [&] {

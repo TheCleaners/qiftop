@@ -141,6 +141,9 @@ int main(int argc, char **argv)
         std::fprintf(stderr, "qiftop-snapshot-export: qiftop-agent can't read connections: %s\n", qPrintable(why));
         app.exit(1);
     });
+    QObject::connect(monitor, &ConnectionMonitor::accountingUnavailable, &app, [](const QString &why) {
+        std::fprintf(stderr, "qiftop-snapshot-export: all rates are 0: %s\n", qPrintable(why));
+    });
 
     monitor->setDesiredIntervalMs(1000);
     monitor->start();

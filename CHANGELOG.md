@@ -106,6 +106,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   expression is kept (`"^10\.0\."`).
 
 ### Fixed
+- `check_qiftop --filter` with a process or local port measures UDP correctly:
+  flows to the same server were combined first, so a check could stay OK or
+  count another process's traffic. It answers UNKNOWN when the kernel doesn't
+  count traffic, and UNKNOWN results no longer report a rate of 0. The
+  Prometheus exporter's UDP rates per process are fixed the same way.
 - The GUI says so when the agent refuses access because you aren't in the
   `netdev` group yet, instead of only offering to restart as administrator.
 - Filters: `host:2001:db8::1` works like `host=2001:db8::1`. `family` and

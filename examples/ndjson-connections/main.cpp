@@ -148,6 +148,9 @@ int main(int argc, char **argv)
         std::fprintf(stderr, "qiftop-ndjson-connections: qiftop-agent can't read connections: %s\n", qPrintable(why));
         if (once) app.exit(1);
     });
+    QObject::connect(monitor, &ConnectionMonitor::accountingUnavailable, &app, [](const QString &why) {
+        std::fprintf(stderr, "qiftop-ndjson-connections: all rates are 0: %s\n", qPrintable(why));
+    });
 
     monitor->setDesiredIntervalMs(intervalMs);
     monitor->start();

@@ -266,6 +266,7 @@ int main(int argc, char **argv)
     auto *connMon = new DBusConnectionMonitor(sessionBus, &app);
     auto *ifAgg   = new InterfaceAggregator(&app);
     auto *connAgg = new ConnectionAggregator(&app);
+    connAgg->setUdpAggregateByPeer(false);  // a combined row has one process
 
     QObject::connect(netMon,  &NetworkMonitor::statsUpdated,
                      ifAgg,   &InterfaceAggregator::updateStats);
@@ -281,6 +282,9 @@ int main(int argc, char **argv)
     // Without the right to read connections the agent sends empty lists.
     QObject::connect(connMon, &ConnectionMonitor::permissionDenied, &app, [](const QString &why) {
         std::fprintf(stderr, "qiftop-exporter: qiftop-agent can't read connections: %s\n", qPrintable(why));
+    });
+    QObject::connect(connMon, &ConnectionMonitor::accountingUnavailable, &app, [](const QString &why) {
+        std::fprintf(stderr, "qiftop-exporter: all rates are 0: %s\n", qPrintable(why));
     });
 
     // Ask the agent for our cadence and re-assert on a heartbeat. The agent
