@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QAccessible>
 #include <QTreeView>
 
 // QTreeView re-measures every row a dataChanged() covers, whatever the roles.
@@ -15,7 +16,13 @@ public:
     {
         if (roles.isEmpty() || roles.contains(Qt::SizeHintRole))
             QTreeView::dataChanged(topLeft, bottomRight, roles);
+        else if (QAccessible::isActive())
+            QAbstractItemView::dataChanged(topLeft, bottomRight, roles);
         else
-            QAbstractItemView::dataChanged(topLeft, bottomRight, roles); // repaint
+            // Not the base class: it asks where the rows are, for which older
+            // Qt versions (6.4) measure every row above the visible ones. Nor
+            // indexAt(), which carries out a pending layout. However many
+            // calls there are, this is one repaint of what is visible.
+            viewport()->update();
     }
 };

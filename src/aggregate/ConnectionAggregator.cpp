@@ -408,14 +408,16 @@ void ConnectionAggregator::updateConnections(QList<Connection> connections, qint
         connections = combineByPeer(connections, nowMs);
 
     // Index the (post-aggregation) snapshot by key.
-    // Index the (post-aggregation) snapshot by key.
     QHash<FlowKey, Connection> incoming;
     incoming.reserve(connections.size());
     for (const Connection &c : std::as_const(connections)) {
-        const auto it = incoming.tryInsert(c.flowKey(), c);
+        const FlowKey key = c.flowKey();
+        const auto it = incoming.find(key);
+        if (it == incoming.end())
+            incoming.insert(key, c);
         // Listed twice: conntrack zones track the same packets once each.
-        if (!it.inserted && c.rxBytes + c.txBytes > it.iterator->rxBytes + it.iterator->txBytes)
-            *it.iterator = c;
+        else if (c.rxBytes + c.txBytes > it->rxBytes + it->txBytes)
+            *it = c;
     }
 
     // --- update existing rows / mark survivors as stale ---
