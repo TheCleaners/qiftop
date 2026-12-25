@@ -361,6 +361,18 @@ private slots:
         QVERIFY(!matches(QStringLiteral("container:web"), ctx));
         QVERIFY(!matches(QStringLiteral("chain_has:k8s"), ctx));
     }
+
+    void echoIdIsNoPort()
+    {
+        const Connection ping = mkConn(L4Proto::Icmp, "10.0.0.1", 443, "8.8.8.8", 0);
+        const Connection sctp = mkConn(L4Proto::Sctp, "10.0.0.1", 443, "8.8.8.8", 5000);
+        const Context p{ping, 0, 0, {}, {}}, s{sctp, 0, 0, {}, {}};
+        QVERIFY(!matches(QStringLiteral("port=443"), p));
+        QVERIFY(!matches(QStringLiteral("443"), p));
+        QVERIFY( matches(QStringLiteral("port=443"), s));
+        QVERIFY( matches(QStringLiteral("proto=sctp"), s));
+        QVERIFY( matches(QStringLiteral("proto=icmp"), p));
+    }
 };
 
 QTEST_MAIN(TestFilter)

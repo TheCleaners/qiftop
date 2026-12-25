@@ -453,7 +453,7 @@ inline QString connectionFlowText(const aggregate::ConnectionAggregator &agg,
                                    const Connection &c)
 {
     return QStringLiteral("%1  %2 \u2192 %3")
-        .arg(agg.protoLabel(c), agg.endpointText(c.local), agg.endpointText(c.remote));
+        .arg(agg.protoLabel(c), agg.endpointText(c.local, c.proto), agg.endpointText(c.remote, c.proto));
 }
 
 // For a column too narrow for both ends: our own address gives way, because
@@ -463,11 +463,14 @@ inline QString compactFlowText(const aggregate::ConnectionAggregator &agg,
 {
     if (c.reason == AttributionReason::Forwarded || agg.isForwardedFlow(c))
         return connectionFlowText(agg, c);
-    return c.local.port > 0
+    if (l4proto::isIcmp(c.proto) && c.local.port > 0)
+        return QStringLiteral("%1  id %2 \u2192 %3")
+            .arg(agg.protoLabel(c)).arg(c.local.port).arg(agg.endpointText(c.remote, c.proto));
+    return l4proto::hasPorts(c.proto) && c.local.port > 0
         ? QStringLiteral("%1  :%2 \u2192 %3")
-              .arg(agg.protoLabel(c)).arg(c.local.port).arg(agg.endpointText(c.remote))
+              .arg(agg.protoLabel(c)).arg(c.local.port).arg(agg.endpointText(c.remote, c.proto))
         : QStringLiteral("%1  \u2192 %2")
-              .arg(agg.protoLabel(c), agg.endpointText(c.remote));
+              .arg(agg.protoLabel(c), agg.endpointText(c.remote, c.proto));
 }
 
 // Column-driven cell formatting: returns one cell per entry in `columns`, in
@@ -609,8 +612,8 @@ inline QList<SettingRow> connectionDetailRows(const aggregate::ConnectionAggrega
     const Connection &c = r.current;
     QList<SettingRow> rows;
     rows << SettingRow{QStringLiteral("Protocol"), agg.protoLabel(c), {}};
-    rows << SettingRow{QStringLiteral("Local"),  agg.endpointText(c.local), {}};
-    rows << SettingRow{QStringLiteral("Remote"), agg.endpointText(c.remote), {}};
+    rows << SettingRow{QStringLiteral("Local"),  agg.endpointText(c.local, c.proto), {}};
+    rows << SettingRow{QStringLiteral("Remote"), agg.endpointText(c.remote, c.proto), {}};
     const QString dir = c.direction == Direction::Outbound ? QStringLiteral("outbound")
                       : c.direction == Direction::Inbound  ? QStringLiteral("inbound")
                                                            : QStringLiteral("unknown");

@@ -130,7 +130,7 @@ private slots:
             QString::fromLatin1(kIfacesIface),
             QStringLiteral("Version"));
         QVERIFY2(vReply.isValid(), qPrintable(vReply.error().message()));
-        QCOMPARE(vReply.value().variant().toString(), QStringLiteral("0.7"));
+        QCOMPARE(vReply.value().variant().toString(), QStringLiteral("0.8"));
 
         QDBusReply<QDBusVariant> cReply = props.call(
             QStringLiteral("Get"),

@@ -52,7 +52,15 @@ private slots:
                  Direction::Inbound);
     }
 
-    void icmp_is_unknown()
+    void pinging_side_has_the_echo_id()
+    {
+        QCOMPARE(inferDirection(makeFlow(L4Proto::Icmp, "10.0.0.1", 77, "8.8.8.8", 0),
+                                {}, loopback(), kEphLow, kEphHigh), Direction::Outbound);
+        QCOMPARE(inferDirection(makeFlow(L4Proto::IcmpV6, "10.0.0.1", 0, "8.8.8.8", 77),
+                                {}, loopback(), kEphLow, kEphHigh), Direction::Inbound);
+    }
+
+    void icmp_without_id_is_unknown()
     {
         Connection c; c.proto = L4Proto::Icmp;
         c.local.address  = QHostAddress("10.0.0.1");

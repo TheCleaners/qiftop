@@ -96,6 +96,7 @@ struct SockDiagResolver::Impl {
         dumpProto(AF_INET6, IPPROTO_TCP);
         dumpProto(AF_INET,  IPPROTO_UDP);
         dumpProto(AF_INET6, IPPROTO_UDP);
+        sockdiag::readPingSockets(keyToInode);
         qCInfo(lcVerbose) << "SockDiagResolver: socket table refreshed,"
                           << keyToInode.size() << "entries";
     }
@@ -291,10 +292,8 @@ QStringList SockDiagResolver::capabilities() const
 qint32 SockDiagResolver::resolvePid(const Connection &flow)
 {
     if (!m_d->ready) return 0;
-    const quint8 proto = (flow.proto == L4Proto::Tcp)
-        ? quint8{IPPROTO_TCP}
-        : (flow.proto == L4Proto::Udp ? quint8{IPPROTO_UDP} : quint8{0});
-    if (proto == 0) return 0;
+    if (!sockdiag::hasSocketTable(flow)) return 0;
+    const quint8 proto = toIanaProto(flow.proto);
 
     std::scoped_lock lock(m_d->mu);
     m_d->maybeRefresh();
@@ -313,7 +312,7 @@ qint32 SockDiagResolver::resolvePid(const Connection &flow)
             makeKey(proto, local.address, local.port, remote.address, remote.port));
         it != m_d->keyToInode.constEnd()) {
         inode = *it;
-    } else if (proto == IPPROTO_UDP) {
+    } else if (proto != IPPROTO_TCP) {
         inode = sockdiag::lookupLocalInode(m_d->keyToInode, proto, local.address,
                                            local.port, flow.ifIndex);
     }

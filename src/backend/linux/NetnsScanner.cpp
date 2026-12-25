@@ -291,6 +291,7 @@ private:
             (void)sockdiag::dumpSocketsViaFd(nlFd, AF_INET6, IPPROTO_TCP, nsKeyToInode, 2);
             (void)sockdiag::dumpSocketsViaFd(nlFd, AF_INET,  IPPROTO_UDP, nsKeyToInode, 3);
             (void)sockdiag::dumpSocketsViaFd(nlFd, AF_INET6, IPPROTO_UDP, nsKeyToInode, 4);
+            sockdiag::readPingSockets(nsKeyToInode);
             ::close(nlFd);
 
             // 2b) Scan only the pids already grouped for this netns and
@@ -533,10 +534,8 @@ QStringList NetnsScanner::capabilities() const
 qint32 NetnsScanner::resolvePid(const Connection &flow)
 {
     if (!m_ready) return 0;
-    const quint8 proto = (flow.proto == L4Proto::Tcp) ? quint8{IPPROTO_TCP}
-                       : (flow.proto == L4Proto::Udp ? quint8{IPPROTO_UDP}
-                                                     : quint8{0});
-    if (proto == 0) return 0;
+    if (!sockdiag::hasSocketTable(flow)) return 0;
+    const quint8 proto = toIanaProto(flow.proto);
 
     const Endpoint &local  = flow.socketLocal();
     const Endpoint &remote = flow.socketRemote();
@@ -550,7 +549,7 @@ qint32 NetnsScanner::resolvePid(const Connection &flow)
         quint64 inode = sockdiag::kAmbiguousLocalInode;
         if (const auto it = m_keyToInode.constFind(key); it != m_keyToInode.constEnd()) {
             inode = *it;
-        } else if (proto == IPPROTO_UDP) {
+        } else if (proto != IPPROTO_TCP) {
             // ifIndex 0: the flow's ifindex is a HOST-netns index and means
             // nothing against these per-netns sockets (device keys dropped
             // at merge time, see refresh).

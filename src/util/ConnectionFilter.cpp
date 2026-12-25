@@ -87,14 +87,13 @@ const QHash<QString, FieldInfo> &fieldTable()
 
 QString protoName(L4Proto p)
 {
-    switch (p) {
-    case L4Proto::Tcp:    return QStringLiteral("tcp");
-    case L4Proto::Udp:    return QStringLiteral("udp");
-    case L4Proto::Icmp:   return QStringLiteral("icmp");
-    case L4Proto::IcmpV6: return QStringLiteral("icmpv6");
-    case L4Proto::Unknown: break;
-    }
-    return QStringLiteral("?");
+    return l4ProtoToString(p).toLower();
+}
+
+// An ICMP echo id travels in the port field but isn't a port.
+quint16 portOf(const Connection &c, const Endpoint &ep)
+{
+    return l4proto::hasPorts(c.proto) ? ep.port : 0;
 }
 
 QString directionName(Direction d)
@@ -210,9 +209,9 @@ double extractNumber(Field f, const Context &ctx)
 {
     const Connection &c = ctx.c;
     switch (f) {
-    case Field::Sport:    return srcEnd(c).port;
-    case Field::Dport:    return dstEnd(c).port;
-    case Field::Port:     return c.local.port;        // also matched against remote below
+    case Field::Sport:    return portOf(c, srcEnd(c));
+    case Field::Dport:    return portOf(c, dstEnd(c));
+    case Field::Port:     return portOf(c, c.local);  // also matched against remote below
     case Field::BytesIn:  return double(c.rxBytes);
     case Field::BytesOut: return double(c.txBytes);
     case Field::Bytes:    return double(c.rxBytes + c.txBytes);
@@ -244,8 +243,8 @@ bool evalPredicate(const Predicate &p, const Context &ctx)
         if (p.field == Field::Port) {
             // "port" is special: numeric. Regex on port = match against
             // both formatted sport and dport.
-            const QString sp = QString::number(ctx.c.local.port);
-            const QString dp = QString::number(ctx.c.remote.port);
+            const QString sp = QString::number(portOf(ctx.c, ctx.c.local));
+            const QString dp = QString::number(portOf(ctx.c, ctx.c.remote));
             return p.rx.match(sp).hasMatch() || p.rx.match(dp).hasMatch();
         }
         if (isMultiLineField(p.field)) {
@@ -273,8 +272,8 @@ bool evalPredicate(const Predicate &p, const Context &ctx)
         if (p.field == Field::Port) {
             // "port:80" or "port=80" → match either end. Order/inequalities
             // also resolve against either end (any-match semantics).
-            const double lo = ctx.c.local.port;
-            const double ro = ctx.c.remote.port;
+            const double lo = portOf(ctx.c, ctx.c.local);
+            const double ro = portOf(ctx.c, ctx.c.remote);
             auto cmp = [&](double v) {
                 switch (p.op) {
                 case Op::Contains: case Op::Equals: return v == p.numValue;
@@ -305,7 +304,8 @@ bool evalPredicate(const Predicate &p, const Context &ctx)
     // String predicate.
     const QString val = p.textValue;
     if (p.field == Field::Any && p.hasNumeric
-        && (ctx.c.local.port == p.numValue || ctx.c.remote.port == p.numValue))
+        && (portOf(ctx.c, ctx.c.local) == p.numValue
+            || portOf(ctx.c, ctx.c.remote) == p.numValue))
         return true;
     if (isMultiLineField(p.field)) {
         // ":"/"=" search across each haystack line (host: both endpoints

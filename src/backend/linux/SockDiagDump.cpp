@@ -7,6 +7,7 @@
 #include <cerrno>
 #include <cstring>
 
+#include <fcntl.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -143,6 +144,34 @@ bool dumpSocketsViaFd(int nlFd, quint8 family, quint8 proto,
         case DumpChunkResult::NeedMore:
             break;
         }
+    }
+}
+
+void readPingSockets(QHash<QByteArray, quint64> &outMap)
+{
+    // thread-self, not /proc/net: that one follows the main thread, and
+    // NetnsScanner calls this from a worker that has entered another namespace.
+    constexpr struct { const char *path; quint8 proto; } kTables[] = {
+        {"/proc/thread-self/net/icmp",  IPPROTO_ICMP},
+        {"/proc/thread-self/net/icmp6", IPPROTO_ICMPV6},
+    };
+    constexpr qsizetype kMaxBytes = qsizetype{4} * 1024 * 1024;
+    for (const auto &t : kTables) {
+        const int fd = ::open(t.path, O_RDONLY | O_CLOEXEC);
+        if (fd < 0)
+            continue;                       // no IPv6, or no ping sockets at all
+        QByteArray text;
+        std::array<char, 8192> buf{};
+        while (text.size() < kMaxBytes) {
+            const ssize_t n = ::read(fd, buf.data(), buf.size());
+            if (n < 0 && errno == EINTR)
+                continue;
+            if (n <= 0)
+                break;
+            text.append(buf.data(), n);
+        }
+        ::close(fd);
+        parsePingTable(text, t.proto, outMap);
     }
 }
 

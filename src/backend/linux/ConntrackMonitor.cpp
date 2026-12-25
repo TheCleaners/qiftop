@@ -173,14 +173,7 @@ int nfctCallback(enum nf_conntrack_msg_type, struct nf_conntrack *ct, void *data
     const uint8_t l3 = nfct_get_attr_u8(ct, ATTR_ORIG_L3PROTO);
     const uint8_t l4 = nfct_get_attr_u8(ct, ATTR_ORIG_L4PROTO);
 
-    L4Proto proto = L4Proto::Unknown;
-    switch (l4) {
-        case IPPROTO_TCP:    proto = L4Proto::Tcp;    break;
-        case IPPROTO_UDP:    proto = L4Proto::Udp;    break;
-        case IPPROTO_ICMP:   proto = L4Proto::Icmp;   break;
-        case IPPROTO_ICMPV6: proto = L4Proto::IcmpV6; break;
-        default: return NFCT_CB_CONTINUE;
-    }
+    const L4Proto proto = fromIanaProto(l4);
 
     QHostAddress src, dst;
     if (l3 == AF_INET) {
@@ -199,9 +192,11 @@ int nfctCallback(enum nf_conntrack_msg_type, struct nf_conntrack *ct, void *data
     }
 
     quint16 sport = 0, dport = 0;
-    if (proto == L4Proto::Tcp || proto == L4Proto::Udp) {
+    if (l4proto::hasPorts(proto)) {
         sport = ntohs(nfct_get_attr_u16(ct, ATTR_ORIG_PORT_SRC));
         dport = ntohs(nfct_get_attr_u16(ct, ATTR_ORIG_PORT_DST));
+    } else if (l4proto::isIcmp(proto) && nfct_attr_is_set(ct, ATTR_ICMP_ID)) {
+        sport = ntohs(nfct_get_attr_u16(ct, ATTR_ICMP_ID));
     }
 
     const auto getU64 = [ct](enum nf_conntrack_attr a) -> quint64 {

@@ -5,6 +5,8 @@
 // (tests/test_tui_keys.cpp).
 
 #include <QByteArray>
+#include <QList>
+#include <QString>
 
 // After Qt: curses defines lower-case macros.
 #include "tui/Curses.h"
@@ -29,6 +31,12 @@ public:
     [[nodiscard]] int next(bool flush = false)
     {
         while (!m_buf.isEmpty()) {
+            if (at(0) >= 0x80) {
+                const int key = takeUtf8(flush);
+                if (key != kSkip)
+                    return key;
+                continue;
+            }
             if (at(0) != 27)
                 return take(1, at(0));
             if (m_buf.size() == 1)
@@ -66,7 +74,40 @@ public:
         return ERR;
     }
 
+    // The text a key types; empty for keys that don't type anything.
+    [[nodiscard]] static QString text(int key)
+    {
+        if (key >= 0x20 && key < 0x7f)
+            return QString(QChar(key));
+        if (key < kTextBase)
+            return {};
+        const char32_t cp = char32_t(key - kTextBase);
+        return QChar::isPrint(cp) || QChar::isMark(cp) ? QString::fromUcs4(&cp, 1) : QString();
+    }
+
 private:
+    // Characters beyond ASCII are reported above every curses KEY_* code.
+    static constexpr int kTextBase = 0x1000000;
+    static constexpr int kSkip     = -2;
+
+    // One UTF-8 character. Invalid bytes are dropped; ERR: incomplete so far.
+    int takeUtf8(bool flush)
+    {
+        const int lead = at(0);
+        const int len  = lead >= 0xf0 ? 4 : lead >= 0xe0 ? 3 : lead >= 0xc2 ? 2 : 1;
+        int have = 1;
+        while (have < len && have < m_buf.size() && (at(have) & 0xc0) == 0x80)
+            ++have;
+        if (have < len && have == m_buf.size() && !flush)
+            return ERR;
+        const QString s = QString::fromUtf8(m_buf.constData(), have);
+        m_buf.remove(0, have);
+        const auto ucs = s.toUcs4();
+        if (len == 1 || have < len || ucs.size() != 1 || ucs.first() == 0xfffd)
+            return kSkip;
+        return kTextBase + int(ucs.first());
+    }
+
     [[nodiscard]] int at(qsizetype i) const { return static_cast<unsigned char>(m_buf[i]); }
     int take(int n, int key) { m_buf.remove(0, n); return key; }
 

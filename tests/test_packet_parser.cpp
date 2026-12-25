@@ -124,6 +124,37 @@ private slots:
         QVERIFY(c.accept(1, false, 5000));
         QVERIFY(c.accept(1, false, 5001));
     }
+
+    // Request and reply belong to one flow, with the id on the pinging side.
+    void pingId()
+    {
+        PacketParser p;
+        const QByteArray rest = be16(0) + be16(777) + be16(1) + QByteArray(8, '\0');
+        const auto request = parse(p, LinkType::Raw, ipv4(1, 1, 0, char(8) + QByteArray(1, '\0') + rest));
+        QVERIFY(request);
+        QCOMPARE(request->src.port, 777);
+        QCOMPARE(request->dst.port, 0);
+        const auto reply = parse(p, LinkType::Raw, ipv6(58, char(-127) + QByteArray(1, '\0') + rest));
+        QVERIFY(reply);
+        QCOMPARE(reply->src.port, 0);
+        QCOMPARE(reply->dst.port, 777);
+        // The later fragments of a big ping.
+        QVERIFY(parse(p, LinkType::Raw, ipv4(1, 9, 0x2000, char(8) + QByteArray(1, '\0') + rest)));
+        QCOMPARE(parse(p, LinkType::Raw, ipv4(1, 9, 0x0001, QByteArray(16, '\x55')))->src.port, 777);
+        // "Unreachable" quotes a packet; its bytes are no id.
+        QCOMPARE(parse(p, LinkType::Raw, ipv4(1, 2, 0, char(3) + QByteArray(1, '\0') + rest))->src.port, 0);
+    }
+
+    void otherProtocols()
+    {
+        PacketParser p;
+        const auto sctp = parse(p, LinkType::Raw, ipv4(132, 1, 0, udp()));
+        QCOMPARE(sctp->proto, L4Proto::Sctp);
+        QCOMPARE(sctp->dst.port, 53);
+        const auto gre = parse(p, LinkType::Raw, ipv4(47, 1, 0, udp()));
+        QCOMPARE(gre->proto, L4Proto::Gre);
+        QCOMPARE(gre->dst.port, 0);
+    }
 };
 
 QTEST_APPLESS_MAIN(TestPacketParser)
