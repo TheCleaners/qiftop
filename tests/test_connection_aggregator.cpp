@@ -520,6 +520,21 @@ private slots:
         }
     }
 
+    // Also when closed rows aren't kept.
+    void leavingACombinedRowIsNoTraffic()
+    {
+        ConnectionAggregator agg;
+        agg.setStaleRetentionMsUdp(0);
+        agg.updateConnections({steadyUdp(1000)}, 1'000);
+        QTest::qWait(5);
+        Connection c = steadyUdp(1001);
+        c.direction = Direction::Unknown;
+        // Not a direction the aggregator would fill in by itself.
+        c.local.port = c.remote.port = 51820;
+        agg.updateConnections({c}, 2'000);
+        QCOMPARE(totalRate(agg), 100'000.0);
+    }
+
     void combiningAgainHidesNoTraffic()
     {
         const Connection other = makeFlow(L4Proto::Tcp, "10.0.0.1", 1, "1.1.1.1", 443, 0, 0);

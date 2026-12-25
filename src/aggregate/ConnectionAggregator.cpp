@@ -390,13 +390,6 @@ QList<Connection> ConnectionAggregator::combineByPeer(const QList<Connection> &c
             }
         }
     }
-    // As long as the rows themselves, or a row would return with an old total.
-    m_udpMembers.removeIf([&](const auto &e) {
-        return nowMs - e.value().lastSeenMs > staleRetentionMs(e.key().proto);
-    });
-    std::erase_if(m_udpAgg, [&](const auto &e) {
-        return nowMs - e.second.lastSeenMs > staleRetentionMs(e.first.proto);
-    });
 
     for (UdpAggState *row : std::as_const(rows)) {
         row->leadPort = row->snapshotPort;
@@ -632,6 +625,15 @@ void ConnectionAggregator::updateConnections(QList<Connection> connections, qint
             requestResolution(c.remote.address);
         }
     }
+
+    // Kept as long as the rows themselves, or a row would return with an old
+    // total. Not earlier in here: a flow listed under another key now needs them.
+    m_udpMembers.removeIf([&](const auto &e) {
+        return nowMs - e.value().lastSeenMs > staleRetentionMs(e.key().proto);
+    });
+    std::erase_if(m_udpAgg, [&](const auto &e) {
+        return nowMs - e.second.lastSeenMs > staleRetentionMs(e.first.proto);
+    });
 
     m_prev = std::move(incoming);
     // The next snapshot's new rows may be old flows if this one was cut off, or

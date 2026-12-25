@@ -109,8 +109,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Short connections count.** What a connection moved before it was first listed
   is part of its rate. Traffic of many short ones, such as DNS lookups, used to
   be missing from rates and `check_qiftop`.
-- **Combined UDP and ping rows** no longer count a connection twice now and then,
-  or old traffic as new when more than 4096 connections are listed.
+- **Rates of combined UDP and ping rows** no longer count a connection twice now and
+  then, or old traffic as new when more than 4096 connections are listed.
 - `check_qiftop --filter` with a process or local port measures UDP correctly:
   flows to the same server were combined first, so a check could stay OK or
   count another process's traffic. It answers UNKNOWN when the kernel doesn't
