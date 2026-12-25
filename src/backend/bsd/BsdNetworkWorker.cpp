@@ -208,7 +208,9 @@ void BsdNetworkWorker::poll()
         s.rxErrors   = data->ifi_ierrors;
         s.txErrors   = data->ifi_oerrors;
         s.rxDropped  = data->ifi_iqdrops;
-        s.txDropped  = 0; // BSD if_data has no output-queue-drop counter
+#if defined(__FreeBSD__) || defined(__OpenBSD__)
+        s.txDropped  = data->ifi_oqdrops;
+#endif
         out.append(std::move(s));
     }
 

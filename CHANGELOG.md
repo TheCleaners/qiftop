@@ -112,6 +112,20 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   expression is kept (`"^10\.0\."`).
 
 ### Fixed
+- **"Relaunch as administrator" no longer loads libraries chosen by the user's
+  desktop configuration** (such as `gtk-modules`) into the root process. The
+  root window reads your qiftop settings but uses a plain look unless you have
+  picked a qiftop theme. It also can't be started twice, closing qiftop no
+  longer hangs for 30 seconds while the root window is open, and it works on
+  machines with many interfaces.
+- Programs that were suspended, or blocked by Ctrl+S in the terminal, reconnect
+  to the agent instead of staying frozen; `nqiftop` ignores Ctrl+S.
+- A damaged settings file can no longer crash the GUI at startup.
+- BSD: missing capture rights are reported as such, with the button to relaunch;
+  privilege helpers installed from packages are found; `fe80::1` on the loopback
+  interface isn't mistaken for the router; NetBSD: a possible endless loop.
+  FreeBSD and OpenBSD report dropped outgoing packets. OpenBSD and DragonFly no
+  longer show an empty process column.
 - **Rates.** Computed from when the counters were read, not from when a message
   arrived, so a delayed message no longer shows as a spike. The first reading
   after a start or a pause shows no rate instead of a wrong one.

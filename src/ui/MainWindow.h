@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QMainWindow>
+#include <QPointer>
 
 #include "backend/SampleClock.h"
 #include "backend/ConnectionMonitor.h"
@@ -236,6 +237,8 @@ protected:
     bool                   m_filterErrorShown = false; // in the status bar
     // What the interface menu was last built from: names, checked names.
     QStringList m_ifaceMenuNames;
+    bool m_relaunching = false; // a privilege helper is running
+    QPointer<util::HandoffServer> m_pendingHandoff;
     class QFrame          *m_filterHelpPopup           = nullptr;
     QTimer                *m_connFilterDebounce        = nullptr;
     QWidget               *m_connTab                   = nullptr; // for tab-change detection

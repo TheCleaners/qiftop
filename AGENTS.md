@@ -72,6 +72,7 @@ src/
 │   │       ├── birth_events.h                              # shared wire struct (BPF ↔ userspace)
 │   │       └── vmlinux_min.h                               # minimal CO-RE type subset (no BTF at build)
 │   ├── dbus/                       # libqiftop DBus source proxies for consumers
+│   │   ├── AgentLink.{h,cpp}                               # their shared, replaceable bus connection
 │   │   ├── DBusNetworkMonitor.{h,cpp}
 │   │   └── DBusConnectionMonitor.{h,cpp}
 │   └── null/NullProcessResolver.h  # no-op resolver fallback
@@ -668,6 +669,9 @@ the default policy and a matching `<allow>` to the privileged stanza.
 * **Losing the agent.** `DBusNetworkMonitor` emits `availableChanged(false)`
   when the bus name goes away AND when the agent keeps its name but stops
   answering (the heartbeat's `SetDesiredIntervalMs` call has a 5 s timeout).
+  The clients use their own bus connection (`AgentLink`), not `systemBus()`: a
+  program that doesn't process messages for a while can lose its connection for
+  good, so when the bus itself doesn't answer either, it is replaced.
   The frontends then say so and stop showing the last rates as if they were
   live. Pinned by `test_agent_lost`.
 * **Client heartbeat is gated on UI visibility (PERF-L2).** The GUI's
@@ -939,7 +943,7 @@ are an integration-tier follow-up, not part of the pure `bench/` set.
 | `test_proxies`             | `ConnectionFilterProxy` + `InterfaceFilterProxy` visibility rules |
 | `test_agent_config`        | `qiftop::agent::loadIdleConfig` (defaults, schedule, clamp, tolerance) |
 | `test_agent_integration`   | Spawns real `qiftop-agent --session`, drives Version/Capabilities/GetInterfaces/SetDesiredIntervalMs end-to-end |
-| `test_agent_lost`          | A real agent is stopped (SIGSTOP), continued, killed and restarted: `availableChanged` follows. Shares a `RESOURCE_LOCK` with `test_agent_integration`, since both own the agent's bus name. |
+| `test_agent_lost`          | A real agent is stopped (SIGSTOP), continued, killed and restarted: `availableChanged` follows. A client that stalls while a busy agent keeps sending recovers (`clientRecoversFromAStall`). Shares a `RESOURCE_LOCK` with `test_agent_integration`, since both own the agent's bus name. |
 | `test_units`               | `util::formatBytes` / `formatByteRate` IEC unit boundaries + precision |
 | `test_priv_escalator`      | `PrivilegeEscalator::envAllowlist` / `filterEnv` — security-critical env-var filtering for the root child |
 | `test_dbus_types`          | `ConnectionDto` wire round-trip: IANA proto mapping, direction field, out-of-range direction clamp; v0.4 attribution round-trip + defaults; v0.5 `reason` round-trip + out-of-range clamp to NoLocalSocket. |
@@ -1469,19 +1473,26 @@ can be dropped with `vagrant destroy default`.
   `PATH=/usr/sbin:/usr/bin:/sbin:/bin` to keep the privileged child safe
   from any future relative-path exec resolving through a user-controlled
   directory (LPE primitive). Pinned by `test_priv_escalator`.
-* **Settings persistence under elevation.** Because `sessionEnv()`
-  forwards `HOME` (so the elevated child finds the user's theme/font
-  config), and because `sudo -E` / some `su`/`pkexec` setups also
-  preserve `HOME`, a privileged qiftop/nqiftop process resolves
-  `QSettings` to the *invoking* user's `~/.config` — writing there would
-  litter their home with **root-owned** `.conf` files (a recurring
-  papercut). `qiftop::platform::settingsWriteWouldEscalate()` returns
-  true when `geteuid()==0` and the config dir's nearest existing ancestor
-  is owned by a non-root user; both the GUI `Settings` (`m_persist`
-  gate on `store()` + the legacy migration) and the TUI
-  `TuiApp::saveSettings()` then **load but never write** settings. Normal
-  unprivileged runs persist exactly as before. Pinned by
+* **The root child gets root's `HOME`, not the user's**, and none of
+  `XDG_CURRENT_DESKTOP`, `QT_QPA_PLATFORMTHEME`, `QT_STYLE_OVERRIDE`. With them
+  Qt loads desktop integration such as GTK, which loads whatever libraries the
+  user's configuration names (`gtk-modules`) — as root. The helpers run the
+  child through `env -i`, so nothing they keep themselves gets through either.
+  The child therefore looks plain unless a qiftop theme is chosen.
+* **Settings persistence under elevation.** The relaunched child reads the
+  user's settings through `QIFTOP_SETTINGS_FILE`; use
+  `qiftop::platform::openSettings()` in the GUI, never `QSettings s;`. `sudo -E`
+  and some `su` setups preserve `HOME`, so a root process may also resolve
+  `QSettings` to the *invoking* user's `~/.config`, and writing there would
+  leave root-owned files. `settingsWriteWouldEscalate()` is true in both cases;
+  the GUI (`Settings::m_persist`, `writeUiState()`) and
+  `TuiApp::saveSettings()` then **load but never write**. Pinned by
   `test_settings_migration::unprivileged_persistence_unaffected`.
+* **Relaunching.** One attempt at a time (`MainWindow::m_relaunching`). The
+  helper's `QProcess` is left behind on quit, because its destructor would wait
+  30 s for a root child that can't be killed.
+* **Saved header states carry a checksum** (`…/headerStateSum`), since
+  `QHeaderView::restoreState()` can crash or hang on damaged data.
 * **Handoff IPC hardening.** `HandoffServer` (parent ↔ privileged child
   IPC) enforces several invariants worth keeping intact:
     - Socket lives under `$XDG_RUNTIME_DIR` (mode 0700, kernel-managed)

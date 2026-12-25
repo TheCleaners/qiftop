@@ -195,6 +195,7 @@ target_link_libraries(test_network_model PRIVATE Qt6::Widgets)
 qiftop_add_test(test_priv_escalator
     test_priv_escalator.cpp
     ${CMAKE_SOURCE_DIR}/src/util/PrivilegeEscalator.cpp
+    ${CMAKE_SOURCE_DIR}/src/backend/PlatformInfo.cpp
     ${CMAKE_SOURCE_DIR}/src/util/Logging.cpp)
 
 qiftop_add_test(test_process_resolver_null

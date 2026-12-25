@@ -412,7 +412,7 @@ on `pcap_get_selectable_fd` so capture is event-driven, not polled. Gotchas:
   snapshot (top-N by bytes, 4096) per AGENTS §8a rule 8. Prune by a last-seen
   TTL each tick.
 * Capture needs read access to `/dev/bpf*` — root on the BSDs. Degrade to a
-  one-shot `accountingUnavailable` signal when no handle opens.
+  one-shot `permissionDenied` signal when no handle opens.
 
 ### 7.7 Process attribution — per-OS socket→PID (sysctl, no kvm)
 

@@ -188,9 +188,39 @@ bool userInGroup(uint uid, const QString &groupName)
 #endif
 }
 
+QString rootHome()
+{
+#if defined(Q_OS_UNIX)
+    if (const passwd *pw = ::getpwuid(0); pw && pw->pw_dir && *pw->pw_dir)
+        return QString::fromLocal8Bit(pw->pw_dir);
+#endif
+    return QStringLiteral("/root");
+}
+
+namespace {
+QString settingsFileOverride()
+{
+#if defined(Q_OS_UNIX)
+    if (::geteuid() == 0)
+        return qEnvironmentVariable("QIFTOP_SETTINGS_FILE");
+#endif
+    return {};
+}
+} // namespace
+
+QSettings openSettings()
+{
+    if (const QString file = settingsFileOverride(); !file.isEmpty())
+        return QSettings(file, QSettings::NativeFormat);
+    return QSettings();
+}
+
 bool settingsWriteWouldEscalate()
 {
 #if defined(Q_OS_UNIX)
+    if (!settingsFileOverride().isEmpty())
+        return true;
+
     // Only privileged processes can create files owned by another user.
     if (::geteuid() != 0)
         return false;

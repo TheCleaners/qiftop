@@ -224,6 +224,7 @@ add_library(qiftoplib SHARED
     src/backend/Attribution.cpp
     src/backend/DeepAttributionWorker.cpp
     src/backend/ResolverDeepWorker.cpp
+    src/backend/dbus/AgentLink.cpp
     src/backend/dbus/DBusNetworkMonitor.cpp
     src/backend/dbus/DBusConnectionMonitor.cpp
     src/config/Settings.cpp
@@ -429,6 +430,7 @@ install(DIRECTORY src/backend/
         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/qiftop/backend
         COMPONENT libqiftop-dev
         FILES_MATCHING PATTERN "*.h"
+        PATTERN "AgentLink.h" EXCLUDE
         PATTERN "linux" EXCLUDE
         PATTERN "bsd" EXCLUDE)
 

@@ -826,13 +826,13 @@ private slots:
         connMon.emitPermissionDenied(QStringLiteral("Operation not permitted"));
         QTest::qWait(20);
         QVERIFY(banner->isVisible());
-        QVERIFY(label->text().contains(QStringLiteral("CAP_NET_ADMIN")));
+        QVERIFY(label->text().contains(QStringLiteral("Operation not permitted")));
 
         // A later accounting hint must NOT clobber the EPERM banner.
         connMon.emitAccountingUnavailable(QStringLiteral("acct off"));
         QTest::qWait(20);
         QVERIFY(banner->isVisible());
-        QVERIFY2(label->text().contains(QStringLiteral("CAP_NET_ADMIN")),
+        QVERIFY2(label->text().contains(QStringLiteral("Operation not permitted")),
                  "accountingUnavailable clobbered the EPERM banner");
 
         // It goes away once connections can be read.
@@ -2063,6 +2063,35 @@ private slots:
         MainWindow w(&settings, &netMon, &connMon, &dns);
         w.show();
         QVERIFY(!w.menuBar()->isVisible());
+    }
+
+    // QHeaderView::restoreState() can crash or hang on such a value.
+    void damagedHeaderStateIsIgnored()
+    {
+        SettingsSandbox sandbox;
+        Settings settings;
+        FakeNetworkMonitor    netMon;
+        FakeConnectionMonitor connMon;
+        FakeDnsResolver       dns;
+        const auto width = [&](int set) {
+            MainWindow w(&settings, &netMon, &connMon, &dns);
+            w.show();
+            auto *header = w.findChild<QTreeView *>()->header();
+            if (set > 0) header->resizeSection(int(ConnectionModel::Column::Iface), set);
+            const int now = header->sectionSize(int(ConnectionModel::Column::Iface));
+            w.close();
+            return now;
+        };
+        const int normal = width(0);
+        QCOMPARE(width(normal + 77), normal + 77);
+        QCOMPARE(width(0), normal + 77);
+
+        const auto key = QStringLiteral("ui/connections/headerState");
+        QByteArray state = QSettings().value(key).toByteArray();
+        QVERIFY(state.size() > 40);
+        state[state.size() / 2] = char(state[state.size() / 2] ^ 0x7f);
+        QSettings().setValue(key, state);
+        QCOMPARE(width(0), normal);
     }
 
     // Whatever the menu's last click toggled, it shows the setting.

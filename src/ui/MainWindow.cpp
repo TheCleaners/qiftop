@@ -1513,6 +1513,7 @@ namespace {
 constexpr auto kUiGeometry         = "ui/geometry";
 constexpr auto kUiWindowState      = "ui/windowState";
 constexpr auto kUiCurrentTab       = "ui/currentTab";
+constexpr auto kUiChecksumSuffix   = QLatin1String("Sum");
 constexpr auto kUiMenuBarVisible   = "ui/menuBarVisible";
 constexpr auto kUiNetSortColumn    = "ui/interfaces/sortColumn";
 constexpr auto kUiNetSortOrder     = "ui/interfaces/sortOrder";
@@ -1524,7 +1525,14 @@ constexpr auto kUiConnHeaderState  = "ui/connections/headerState";
 
 void MainWindow::readUiState()
 {
-    QSettings s;
+    QSettings s = qiftop::platform::openSettings();
+
+    // Qt can crash or hang on a damaged header state.
+    const auto stored = [&s](const char *key) {
+        const QByteArray state = s.value(key).toByteArray();
+        const QVariant   sum   = s.value(QLatin1String(key) + kUiChecksumSuffix);
+        return !sum.isValid() || sum.toUInt() == qChecksum(state) ? state : QByteArray();
+    };
 
     if (const QByteArray geom = s.value(kUiGeometry).toByteArray(); !geom.isEmpty())
         restoreGeometry(geom);
@@ -1549,9 +1557,9 @@ void MainWindow::readUiState()
     // (after sortByColumn so QHeaderView::saveState's serialised sort
     // section index is the one that wins on next save) — Qt's
     // restoreState also pulls in the sort indicator state.
-    if (const QByteArray nh = s.value(kUiNetHeaderState).toByteArray(); !nh.isEmpty())
+    if (const QByteArray nh = stored(kUiNetHeaderState); !nh.isEmpty())
         m_netView->horizontalHeader()->restoreState(nh);
-    if (const QByteArray ch = s.value(kUiConnHeaderState).toByteArray(); !ch.isEmpty())
+    if (const QByteArray ch = stored(kUiConnHeaderState); !ch.isEmpty())
         m_connView->header()->restoreState(ch);
     static_cast<ConnectionTreeView *>(m_connView)->updateStretch();
     menuBar()->setVisible(s.value(kUiMenuBarVisible, true).toBool());
@@ -1562,7 +1570,7 @@ void MainWindow::writeUiState()
     // As root in someone else's home it would leave files they can't change.
     if (qiftop::platform::settingsWriteWouldEscalate())
         return;
-    QSettings s;
+    QSettings s = qiftop::platform::openSettings();
     s.setValue(kUiGeometry,    saveGeometry());
     s.setValue(kUiWindowState, saveState());
     s.setValue(kUiCurrentTab,  m_tabs->currentIndex());
@@ -1575,8 +1583,12 @@ void MainWindow::writeUiState()
     s.setValue(kUiConnSortOrder,
                static_cast<int>(m_connView->header()->sortIndicatorOrder()));
 
-    s.setValue(kUiNetHeaderState,  m_netView->horizontalHeader()->saveState());
-    s.setValue(kUiConnHeaderState, m_connView->header()->saveState());
+    for (const auto &[key, header] : {std::pair{kUiNetHeaderState, m_netView->horizontalHeader()},
+                                      std::pair{kUiConnHeaderState, m_connView->header()}}) {
+        const QByteArray state = header->saveState();
+        s.setValue(key, state);
+        s.setValue(QLatin1String(key) + kUiChecksumSuffix, qChecksum(state));
+    }
 }
 
 void MainWindow::closeEvent(QCloseEvent *event)
@@ -1872,8 +1884,12 @@ void MainWindow::showBanner(BannerKind kind, const QString &text)
 void MainWindow::onConnectionsPermissionDenied(const QString &detail)
 {
     showBanner(BannerKind::Permission,
+#ifdef Q_OS_LINUX
                tr("Cannot enumerate connections — %1. "
                   "Per-flow data requires CAP_NET_ADMIN.").arg(detail));
+#else
+               tr("Cannot enumerate connections — %1.").arg(detail));
+#endif
 }
 
 void MainWindow::onConnectionsAccountingUnavailable(const QString &detail)
@@ -1905,7 +1921,10 @@ void MainWindow::relaunchAsAdmin()
 {
     // Spin up the persistent IPC channel. On READY we'll stop our own data
     // collection and enter proxy mode (parent stays alive as the tray host).
+    if (m_relaunching || m_proxyMode) return; // the prompt is open
+    delete m_pendingHandoff; // of an earlier attempt that came to nothing
     auto *handoff = new util::HandoffServer(this);
+    m_pendingHandoff = handoff;
     const QString sockPath = handoff->listen();
     if (sockPath.isEmpty()) {
         qCWarning(lcVerbose).noquote()
@@ -1925,9 +1944,13 @@ void MainWindow::relaunchAsAdmin()
     esc.setOnHelperExit([self = QPointer<MainWindow>(this),
                          server = QPointer<util::HandoffServer>(sockPath.isEmpty() ? nullptr : handoff),
                          banner = m_connBannerLbl->text()](int code) {
-        if (!self || self->m_proxyMode || code == 0)
+        if (!self || self->m_proxyMode)
             return;
+        self->m_relaunching = false;
+        self->m_connBannerRelaunchBtn->setEnabled(true);
         self->m_connBannerLbl->setText(banner);
+        if (code == 0) // a terminal, which may have gone to the background
+            return;
         self->statusBar()->showMessage(
             tr("Not relaunched: the password prompt was cancelled or failed."), 8000);
         if (server) server->deleteLater();
@@ -1955,6 +1978,8 @@ void MainWindow::relaunchAsAdmin()
     qunsetenv("QIFTOP_HANDOFF_NONCE_FILE");
 
     if (ok) {
+        m_relaunching = true;
+        m_connBannerRelaunchBtn->setEnabled(false);
         m_connBannerLbl->setText(tr("Privileged instance launching via %1. "
                                      "This window will minimise to the tray "
                                      "once it is ready.").arg(used));
@@ -1962,9 +1987,14 @@ void MainWindow::relaunchAsAdmin()
         if (handoff) handoff->deleteLater();
         QMessageBox::warning(this, tr("Relaunch failed"),
             tr("No graphical privilege helper succeeded "
-               "(tried: %1).\n\nRestart qiftop manually with sudo, or grant "
-               "the capability once with:\n\n    sudo setcap cap_net_admin+eip %2")
-               .arg(esc.plannedStrategies().join(QStringLiteral(", ")), self));
+               "(tried: %1).\n\nRestart qiftop manually as root%2")
+               .arg(esc.plannedStrategies().join(QStringLiteral(", ")),
+#ifdef Q_OS_LINUX
+                    tr(", or grant the capability once with:\n\n"
+                       "    sudo setcap cap_net_admin+eip %1").arg(self)));
+#else
+                    QStringLiteral(".")));
+#endif
     }
 }
 

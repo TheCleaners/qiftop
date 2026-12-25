@@ -5,7 +5,10 @@
 #include <QProcess>
 #include <QSignalSpy>
 #include <QTest>
+#include <QThread>
 #include <QTimer>
+
+#include <atomic>
 
 #include <csignal>
 
@@ -13,6 +16,55 @@
 #include "dbus/Types.h"
 
 using qiftop::backend::dbus_client::DBusNetworkMonitor;
+
+class Interfaces : public QObject {
+    Q_OBJECT
+    Q_CLASSINFO("D-Bus Interface", "org.qiftop.NetworkAgent1.Interfaces")
+public slots:
+    void SetDesiredIntervalMs(uint) {}
+    qiftop::dbus::InterfaceStatsDtoList GetInterfaces() { return {}; }
+};
+
+// Has the agent's name, and sends small snapshots or megabytes a second.
+class FloodingAgent : public QThread {
+public:
+    std::atomic_bool up = false, flood = false;
+
+    ~FloodingAgent() override
+    {
+        requestInterruption();
+        wait();
+    }
+
+protected:
+    void run() override
+    {
+        const auto name = QStringLiteral("flooding-agent");
+        {
+            auto bus = QDBusConnection::connectToBus(QDBusConnection::SessionBus, name);
+            Interfaces service;
+            const auto path = QStringLiteral("/org/qiftop/NetworkAgent1/Interfaces");
+            bus.registerObject(path, &service, QDBusConnection::ExportAllSlots);
+            up = bus.registerService(QStringLiteral("org.qiftop.NetworkAgent1"));
+            qiftop::dbus::InterfaceStatsDto small, big;
+            small.name = QStringLiteral("eth0");
+            big.name   = QString(1'000'000, QLatin1Char('x'));
+            while (!isInterruptionRequested()) {
+                auto msg = QDBusMessage::createSignal(
+                    path, QStringLiteral("org.qiftop.NetworkAgent1.Interfaces"),
+                    QStringLiteral("StatsChanged"));
+                msg << qulonglong(1)
+                    << QVariant::fromValue(qiftop::dbus::InterfaceStatsDtoList{flood ? big : small});
+                bus.send(msg);
+                QEventLoop loop;
+                QTimer::singleShot(flood ? 10 : 100, &loop, &QEventLoop::quit);
+                loop.exec();
+            }
+            bus.unregisterService(QStringLiteral("org.qiftop.NetworkAgent1"));
+        }
+        QDBusConnection::disconnectFromBus(name);
+    }
+};
 
 class TestAgentLost : public QObject {
     Q_OBJECT
@@ -68,6 +120,36 @@ private slots:
         stats.clear();
         QTRY_VERIFY(!stats.isEmpty());
         QVERIFY(available.isEmpty());
+    }
+
+    // A client that doesn't process messages for a while (stopped, blocked
+    // terminal) while a busy agent keeps sending.
+    void clientRecoversFromAStall()
+    {
+        if (!QDBusConnection::sessionBus().isConnected())
+            QSKIP("no session bus");
+        qiftop::dbus::registerTypes();
+        FloodingAgent agent;
+        agent.start();
+        QTRY_VERIFY(agent.up);
+
+        DBusNetworkMonitor mon(/*useSessionBus=*/true);
+        QSignalSpy stats(&mon, &NetworkMonitor::statsUpdated);
+        QSignalSpy available(&mon, &NetworkMonitor::availableChanged);
+        mon.setDesiredIntervalMs(500);
+        mon.start();
+        QTRY_VERIFY(stats.count() >= 1);
+        QTimer heartbeat;
+        connect(&heartbeat, &QTimer::timeout, &mon, [&mon] { mon.setDesiredIntervalMs(500); });
+        heartbeat.start(1000);
+
+        agent.flood = true;
+        QThread::sleep(3);
+        agent.flood = false;
+        QTest::qWait(1000); // work through what did arrive
+        stats.clear();
+        QTRY_VERIFY_WITH_TIMEOUT(stats.count() >= 3, 15000);
+        QVERIFY(available.isEmpty() || available.last().at(0).toBool());
     }
 
     void cleanup()

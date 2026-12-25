@@ -10,8 +10,10 @@
 
 #include <algorithm>
 #include <limits>
+#include <utility>
 
 #include "backend/ProcessDetails.h"
+#include "AgentLink.h"
 #include "dbus/Types.h"
 #include "util/Logging.h"
 
@@ -23,15 +25,15 @@ constexpr auto kPath    = "/org/qiftop/NetworkAgent1/Connections";
 constexpr auto kIface   = "org.qiftop.NetworkAgent1.Connections";
 } // namespace
 
-static QDBusConnection bus(bool session)
-{
-    return session ? QDBusConnection::sessionBus() : QDBusConnection::systemBus();
-}
-
 DBusConnectionMonitor::DBusConnectionMonitor(bool useSessionBus, QObject *parent)
     : ConnectionMonitor(parent)
-    , m_useSessionBus(useSessionBus)
+    , m_link(AgentLink::get(useSessionBus))
 {
+    connect(m_link.get(), &AgentLink::reconnected, this, [this] {
+        if (!m_started) return;
+        subscribe();
+        requestState();
+    });
 }
 
 DBusConnectionMonitor::~DBusConnectionMonitor() { DBusConnectionMonitor::stop(); }
@@ -40,9 +42,13 @@ void DBusConnectionMonitor::start()
 {
     if (m_started) return;
     m_started = true;
-    m_gotSignal = false;
+    subscribe();
+    requestState();
+}
 
-    auto conn = bus(m_useSessionBus);
+void DBusConnectionMonitor::subscribe()
+{
+    auto conn = m_link->bus();
     conn.connect(QString::fromLatin1(kService),
                  QString::fromLatin1(kPath),
                  QString::fromLatin1(kIface),
@@ -70,13 +76,16 @@ void DBusConnectionMonitor::start()
                  this, SLOT(onAccountingChanged(bool)));
     // A new agent only reports changes, and its state may differ from the old
     // one's. (GetConnections also makes it repeat PermissionDenied.)
-    auto *watcher = new QDBusServiceWatcher(QString::fromLatin1(kService), conn,
+    delete m_watcher;
+    m_watcher = new QDBusServiceWatcher(QString::fromLatin1(kService), conn,
                                             QDBusServiceWatcher::WatchForRegistration, this);
-    connect(watcher, &QDBusServiceWatcher::serviceRegistered, this, [this] {
-        m_gotSignal = false;
-        requestInitialSnapshot();
-        requestAccountingState();
-    });
+    connect(m_watcher, &QDBusServiceWatcher::serviceRegistered, this,
+            [this] { requestState(); });
+}
+
+void DBusConnectionMonitor::requestState()
+{
+    m_gotSignal = false;
     requestInitialSnapshot();
     requestAccountingState();
     if (m_desiredMs > 0)
@@ -95,7 +104,7 @@ void DBusConnectionMonitor::setDesiredIntervalMs(int ms)
 
 void DBusConnectionMonitor::sendDesiredIntervalAsync(int ms)
 {
-    auto conn = bus(m_useSessionBus);
+    auto conn = m_link->bus();
     auto call = QDBusMessage::createMethodCall(QString::fromLatin1(kService),
                                                QString::fromLatin1(kPath),
                                                QString::fromLatin1(kIface),
@@ -107,7 +116,7 @@ void DBusConnectionMonitor::sendDesiredIntervalAsync(int ms)
 void DBusConnectionMonitor::requestProcessDetails(qint32 pid)
 {
     if (pid <= 0) return;
-    auto conn = bus(m_useSessionBus);
+    auto conn = m_link->bus();
     auto call = QDBusMessage::createMethodCall(QString::fromLatin1(kService),
                                                QString::fromLatin1(kPath),
                                                QString::fromLatin1(kIface),
@@ -142,7 +151,7 @@ void DBusConnectionMonitor::setDesiredAttributionEagerness(const QString &mode)
     // Remember the request so a restart re-asserts it (mirrors m_desiredMs).
     m_desiredEagerness = mode;
     if (!m_started) return;
-    auto conn = bus(m_useSessionBus);
+    auto conn = m_link->bus();
     auto call = QDBusMessage::createMethodCall(QString::fromLatin1(kService),
                                                QString::fromLatin1(kPath),
                                                QString::fromLatin1(kIface),
@@ -163,7 +172,8 @@ void DBusConnectionMonitor::stop()
 {
     if (!m_started) return;
     m_started = false;
-    auto conn = bus(m_useSessionBus);
+    delete std::exchange(m_watcher, nullptr);
+    auto conn = m_link->bus();
     conn.disconnect(QString::fromLatin1(kService), QString::fromLatin1(kPath),
                     QString::fromLatin1(kIface), QStringLiteral("ConnectionsChanged"),
                     this, SLOT(onConnectionsChanged(QDBusMessage)));
@@ -187,7 +197,7 @@ void DBusConnectionMonitor::stop()
 
 void DBusConnectionMonitor::requestInitialSnapshot()
 {
-    auto conn = bus(m_useSessionBus);
+    auto conn = m_link->bus();
     auto call = QDBusMessage::createMethodCall(QString::fromLatin1(kService),
                                                QString::fromLatin1(kPath),
                                                QString::fromLatin1(kIface),
@@ -269,7 +279,7 @@ void DBusConnectionMonitor::requestAccountingState()
         QString::fromLatin1(kService), QString::fromLatin1(kPath),
         QStringLiteral("org.freedesktop.DBus.Properties"), QStringLiteral("Get"));
     call << QString::fromLatin1(kIface) << QStringLiteral("AccountingEnabled");
-    auto *watcher = new QDBusPendingCallWatcher(bus(m_useSessionBus).asyncCall(call), this);
+    auto *watcher = new QDBusPendingCallWatcher(m_link->bus().asyncCall(call), this);
     connect(watcher, &QDBusPendingCallWatcher::finished, this,
             [this](QDBusPendingCallWatcher *w) {
                 w->deleteLater();

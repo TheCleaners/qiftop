@@ -92,6 +92,32 @@ private slots:
         QVERIFY(srv.hasChild());
     }
 
+    // On a busy machine the first statistics arrive together with HELLO.
+    void acceptsLongDataRightAfterHello()
+    {
+        util::HandoffServer srv;
+        const QString path = srv.listen();
+        QVERIFY(!path.isEmpty());
+        QSignalSpy stats(&srv, &util::HandoffServer::childStats);
+        QList<InterfaceStats> many(40);
+        for (auto &s : many) {
+            s.name = QStringLiteral("interface0");
+            s.type = QStringLiteral("ethernet");
+            s.operState = 6;
+        }
+        QLocalSocket sock;
+        sock.connectToServer(path);
+        QVERIFY(sock.waitForConnected(1000));
+        sock.write("HELLO\t" + srv.nonce().toLatin1() + "\nREADY\nSTATS\t"
+                   + util::handoff::encodeStats(many) + "\n");
+        sock.flush();
+        QVERIFY(stats.wait(1000));
+        const auto got = stats.first().first().value<QList<InterfaceStats>>();
+        QCOMPARE(got.size(), 40);
+        QCOMPARE(got.first().type, QStringLiteral("ethernet"));
+        QCOMPARE(int(got.first().operState), 6);
+    }
+
     void disconnectsOnOversizedPreAuthPayload()
     {
         util::HandoffServer srv;

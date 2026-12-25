@@ -99,6 +99,9 @@ void BsdConnectionWorker::refreshLocalState()
             } else if (fam == AF_INET6) {
                 const auto *sin6 = reinterpret_cast<sockaddr_in6 *>(ifa->ifa_addr);
                 const QHostAddress a = addressFromIn6(&sin6->sin6_addr);
+                // lo0's fe80::1 is many a router's address as well.
+                if (loop && a.isLinkLocal())
+                    continue;
                 (loop ? m_loopbackAddrs : m_localAddrs).insert(a);
                 m_addrIfIndex.insert(a, if_nametoindex(ifa->ifa_name));
             }
@@ -219,9 +222,7 @@ void BsdConnectionWorker::start()
 
     if (m_handles.isEmpty() && !m_warned) {
         m_warned = true;
-        emit accountingUnavailable(
-            QStringLiteral("Per-flow capture could not start (need read access "
-                           "to /dev/bpf*; run with elevated privileges)."));
+        emit permissionDenied(QStringLiteral("no read access to /dev/bpf*"));
         emit connectionsUpdated({}, qiftop::backend::monotonicMs());
         return;
     }

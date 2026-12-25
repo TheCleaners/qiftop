@@ -268,7 +268,9 @@ void HandoffServer::handleReadyRead()
     m_readBuf += m_client->readAll();
     // Cap pre-auth buffer so a non-cooperative peer can't OOM us by sending
     // a giant unterminated line before HELLO.
-    if (!m_authenticated && m_readBuf.size() > 1024) {
+    // More may follow HELLO in the same read, so only its own line counts.
+    if (!m_authenticated && m_readBuf.size() > 1024
+        && !QByteArrayView(m_readBuf).first(1024).contains('\n')) {
         rejectClient("oversized pre-auth payload");
         return;
     }
@@ -367,6 +369,8 @@ QByteArray encodeStats(const QList<InterfaceStats> &stats)
         o.insert(QStringLiteral("t"), double(s.txBytes));
         o.insert(QStringLiteral("l"), s.isLoopback);
         o.insert(QStringLiteral("u"), s.isUp);
+        o.insert(QStringLiteral("y"), s.type);
+        o.insert(QStringLiteral("o"), int(s.operState));
         arr.append(o);
     }
     QJsonObject root;
@@ -389,6 +393,8 @@ QList<InterfaceStats> decodeStats(const QByteArray &payload)
         s.txBytes    = quint64(o.value(QStringLiteral("t")).toDouble());
         s.isLoopback = o.value(QStringLiteral("l")).toBool();
         s.isUp       = o.value(QStringLiteral("u")).toBool();
+        s.type       = o.value(QStringLiteral("y")).toString();
+        s.operState  = decltype(s.operState)(qBound(0, o.value(QStringLiteral("o")).toInt(), 255));
         out.append(s);
     }
     return out;
