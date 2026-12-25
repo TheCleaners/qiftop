@@ -123,6 +123,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Wrong process.** A program listening on all addresses is no longer credited
   with connections routed through this machine or belonging to a container, and
   a connection accepted by one process and handed to another shows the latter.
+- **Containers on hosts mixing cgroup v1 and v2** are recognised.
 - **Hosts with more than about 20,000 TCP connections** no longer lose the
   process of some of them.
 - **`poll.base_interval_ms`** applies from the start, not only after the first

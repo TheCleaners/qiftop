@@ -126,7 +126,7 @@ void InterfacesService::onStatsUpdated(const QList<InterfaceStats> &stats, qint6
 
 void InterfacesService::onCadenceChanged(int ms)
 {
-    if (ms <= 0) m_reply->setStale();
+    m_reply->setPaused(ms <= 0);
     emit CadenceChanged(static_cast<uint>(qMax(0, ms)));
 }
 

@@ -4,6 +4,7 @@
 #include <optional>
 
 #include "agent/ConnectionsService.h"
+#include "agent/FreshReply.h"
 #include "agent/InterfacesService.h"
 #include "agent/AttributionHintManager.h"
 #include "backend/DeepAttributionWorker.h"
@@ -195,6 +196,23 @@ private slots:
         QCOMPARE(cached.size(), 2);
         QCOMPARE(cached[0].name, QStringLiteral("eth0"));
         QCOMPARE(cached[1].name, QStringLiteral("lo"));
+    }
+
+    void snapshotArrivingAfterPauseIsNotFresh()
+    {
+        qiftop::agent::FreshReply reply([] { return QVariant(); }, nullptr);
+        QVERIFY(!reply.isFresh());
+        reply.setPaused(false);
+        reply.setFresh();
+        QVERIFY(reply.isFresh());
+        reply.setPaused(true);
+        QVERIFY(!reply.isFresh());
+        reply.setFresh();            // a poll that was still running
+        QVERIFY(!reply.isFresh());
+        reply.setPaused(false);
+        QVERIFY(!reply.isFresh());   // until the next poll delivers
+        reply.setFresh();
+        QVERIFY(reply.isFresh());
     }
 
     void connectionsServiceCapsAndEnrichesFakeSnapshot()

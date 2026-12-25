@@ -207,6 +207,56 @@ private slots:
         }
     }
 
+    // Host 10.0.0.1 in namespace 1; a container in namespace 2.
+    void birthsOnlyMatchFlowsOfTheirOwnNamespace()
+    {
+        BpfBirthResolver r([](qint32){ return quint64(0); });
+        r.setHostScope(1, [](const QHostAddress &a) {
+            return a.isLoopback() || a == QHostAddress(QStringLiteral("10.0.0.1"));
+        });
+        r.setLoaded(true);
+        const auto born = [&](const BirthKey &key, qint32 pid, quint32 netns) {
+            auto rec = mkRec(pid, "x", quint64(pid));
+            rec.netns = netns;
+            r.onBirth(key, rec);
+        };
+        const auto from = [](const char *local, quint16 port, L4Proto p = L4Proto::Udp) {
+            auto f = mkFlow(port, "203.0.113.7", 3478, p);
+            f.local.address = QHostAddress(QString::fromLatin1(local));
+            return f;
+        };
+
+        // The host's own sendto(): not the owner of a LAN client's packets
+        // that we forward from the same port to the same server.
+        born(wildcardBirthKeyOf(from("10.0.0.1", 41641)), 100, 1);
+        QCOMPARE(r.resolvePid(from("10.0.0.1", 41641)), qint32(100));
+        QCOMPARE(r.resolvePid(from("192.168.1.50", 41641)), qint32(0));
+
+        // A container's sendto(): not the owner of the host's flow. Both may
+        // use the same port without making each other ambiguous.
+        born(wildcardBirthKeyOf(from("172.17.0.2", 5000)), 200, 2);
+        QCOMPARE(r.resolvePid(from("172.17.0.2", 5000)), qint32(200));
+        QCOMPARE(r.resolvePid(from("10.0.0.1", 5000)), qint32(0));
+        born(wildcardBirthKeyOf(from("172.17.0.2", 41641)), 201, 2);
+        QCOMPARE(r.resolvePid(from("172.17.0.2", 41641)), qint32(201));
+        QCOMPARE(r.resolvePid(from("10.0.0.1", 41641)), qint32(100));
+
+        // Its loopback isn't ours, for the process or for the direction.
+        for (const auto p : {L4Proto::Udp, L4Proto::Tcp}) {
+            const auto lo = from("127.0.0.1", 6000, p);
+            born(birthKeyOf(lo), 300, 2);
+            QCOMPARE(r.resolvePid(lo), qint32(0));
+            QCOMPARE(r.resolveDirection(lo), Direction::Unknown);
+            born(birthKeyOf(lo), 301, 1);
+            born(birthKeyOf(lo), 300, 2); // can't displace ours either
+            QCOMPARE(r.resolvePid(lo), qint32(301));
+        }
+
+        // Bound to an address this host has lost since.
+        born(birthKeyOf(from("10.9.9.9", 7000)), 400, 1);
+        QCOMPARE(r.resolvePid(from("10.9.9.9", 7000)), qint32(400));
+    }
+
     void unconnectedUdpMatchesByWildcard()
     {
         BpfBirthResolver r([](qint32){ return quint64(0); });

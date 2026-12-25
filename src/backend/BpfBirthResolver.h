@@ -51,10 +51,22 @@ public:
     {
     }
 
+    // Our own network namespace, and which addresses are ours (loopback
+    // included). Flows of this host then only match births from this
+    // namespace, and flows of others only births from elsewhere; without it a
+    // packet we merely forward could be credited to a local process that sent
+    // from the same port. Call before the first birth. Unset: no distinction.
+    void setHostScope(quint32 netns, std::function<bool(const QHostAddress &)> isOurs)
+    {
+        m_ownNetns = isOurs ? netns : 0;
+        m_isOurs   = std::move(isOurs);
+    }
+
     // Feed a captured birth (called by the ring-buffer reader thread, or a
     // test). Thread-safe: serialised with resolvePid via the same mutex.
-    void onBirth(const BirthKey &key, const BirthRecord &rec)
+    void onBirth(BirthKey key, const BirthRecord &rec)
     {
+        key.foreign = m_ownNetns != 0 && rec.netns != 0 && rec.netns != m_ownNetns;
         std::scoped_lock lock(m_mu);
         const qint64 now = m_clockMs();
         m_cache.insert(key, rec, now);
@@ -257,12 +269,20 @@ private:
     std::optional<BirthRecord> findAndTouch(const Connection &flow, BirthKey &key)
     {
         const qint64 now = m_clockMs();
-        key = birthKeyOf(flow);
-        auto rec = m_cache.find(key, now);
-        if (!rec && flow.proto == L4Proto::Udp) {
-            key = wildcardBirthKeyOf(flow);
-            rec = m_cache.find(key, now);
-        }
+        const bool foreign = m_ownNetns != 0 && !m_isOurs(flow.socketLocal().address);
+        std::optional<BirthRecord> rec;
+        const auto lookUp = [&](BirthKey k, bool isForeign) {
+            if (rec) return;
+            k.foreign = isForeign;
+            key = k;
+            rec = m_cache.find(k, now);
+        };
+        lookUp(birthKeyOf(flow), foreign);
+        // A socket of ours that was bound to an address we have lost since.
+        if (foreign)
+            lookUp(birthKeyOf(flow), false);
+        if (flow.proto == L4Proto::Udp)
+            lookUp(wildcardBirthKeyOf(flow), foreign);
         if (rec && !rec->ambiguous)
             m_cache.touch(key, now);
         return rec;
@@ -280,6 +300,8 @@ private:
     QHash<qint32, EnrichEntry>         m_enrichByPid; // pid → comm/uid from birth
     std::function<quint64(qint32)>     m_startTimeProbe;
     std::function<qint64()>            m_clockMs;
+    quint32                            m_ownNetns = 0;
+    std::function<bool(const QHostAddress &)> m_isOurs;
     bool                               m_loaded = false;
     int                                m_sincePrune = 0;
 };

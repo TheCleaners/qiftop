@@ -106,7 +106,7 @@ void ConnectionsService::setIdleManager(IdleManager *idle)
     if (!m_idle) return;
     connect(m_idle, &IdleManager::cadenceChanged, this, [this](int ms) {
         m_polling = ms > 0;
-        if (!m_polling) m_reply->setStale();
+        m_reply->setPaused(!m_polling);
         applyResolverActive();
     });
 }
