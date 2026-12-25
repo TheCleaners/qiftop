@@ -275,6 +275,31 @@ void ConnectionAggregator::requestResolution(const QHostAddress &addr)
 
 ConnectionAggregator::~ConnectionAggregator() = default;
 
+std::optional<ConnectionAggregator::Counters>
+ConnectionAggregator::countersUnderOtherKey(const FlowKey &k) const
+{
+    for (const bool swapped : {false, true}) {
+        FlowKey other = k;
+        if (swapped) {
+            std::swap(other.localAddress, other.remoteAddress);
+            std::swap(other.localPort, other.remotePort);
+        }
+        const auto seen = [&](quint64 rx, quint64 tx) {
+            return swapped ? Counters{tx, rx, 0, 0} : Counters{rx, tx, 0, 0};
+        };
+        for (const Direction d : {Direction::Unknown, Direction::Outbound, Direction::Inbound}) {
+            if (!swapped && d == k.direction)
+                continue;
+            other.direction = d;
+            if (const auto p = m_prev.constFind(other); p != m_prev.constEnd())
+                return seen(p->rxBytes, p->txBytes);
+            if (const auto m = m_udpMembers.constFind(other); m != m_udpMembers.constEnd())
+                return seen(m->now.rxBytes, m->now.txBytes);
+        }
+    }
+    return std::nullopt;
+}
+
 // One row per peer for UDP and incoming pings; everything else unchanged.
 QList<Connection> ConnectionAggregator::combineByPeer(const QList<Connection> &connections,
                                                       qint64 nowMs)
@@ -298,8 +323,10 @@ QList<Connection> ConnectionAggregator::combineByPeer(const QList<Connection> &c
         const quint16 port = std::exchange(ownPort, 0);
 
         UdpAggMember &mem = m_udpMembers[memberKey];
-        if (!mem.row)
+        if (!mem.row) {
             mem.row = &m_udpAgg[rowKey];
+            mem.old = countersUnderOtherKey(memberKey).value_or(Counters{});
+        }
         UdpAggState &row = *mem.row;
         if (mem.tick != m_tick) {
             mem.tick   = m_tick;
@@ -318,6 +345,7 @@ QList<Connection> ConnectionAggregator::combineByPeer(const QList<Connection> &c
         const bool first = row.tick != m_tick;
         if (first) {
             row.tick = m_tick;
+            row.old  = {};
             rows.append(&row);
         }
         const auto rank = [&](bool hasOwner, quint16 p, const Connection &f) {
@@ -333,8 +361,8 @@ QList<Connection> ConnectionAggregator::combineByPeer(const QList<Connection> &c
 
     // Add what each member moved, and forget the ones that are gone (what they
     // contributed stays in the total). Members go before their rows.
-    for (auto it = m_udpMembers.begin(); it != m_udpMembers.end();) {
-        const UdpAggMember &m = *it;
+    // Not in one loop: erase() may move an entry that was already visited.
+    for (UdpAggMember &m : m_udpMembers) {
         if (m.tick == m_tick) {
             const bool reset = m.now.rxBytes < m.before.rxBytes
                             || m.now.txBytes < m.before.txBytes;
@@ -344,14 +372,22 @@ QList<Connection> ConnectionAggregator::combineByPeer(const QList<Connection> &c
             t.txBytes   += m.now.txBytes - from.txBytes;
             t.rxPackets += m.now.rxPackets - std::min(from.rxPackets, m.now.rxPackets);
             t.txPackets += m.now.txPackets - std::min(from.txPackets, m.now.txPackets);
+            if (std::exchange(m.isNew, false)) {
+                const Counters old = m_newRowsUnknown > 0 ? m.now : m.old;
+                // Fewer now than then: another flow with the same ports.
+                if (m.now.rxBytes >= old.rxBytes && m.now.txBytes >= old.txBytes) {
+                    m.row->old.rxBytes += old.rxBytes;
+                    m.row->old.txBytes += old.txBytes;
+                }
+            }
         }
-        if (nowMs - m.lastSeenMs > m_staleRetentionMsUdp)
-            it = m_udpMembers.erase(it);
-        else
-            ++it;
     }
+    // As long as the rows themselves, or a row would return with an old total.
+    m_udpMembers.removeIf([&](const auto &e) {
+        return nowMs - e.value().lastSeenMs > staleRetentionMs(e.key().proto);
+    });
     std::erase_if(m_udpAgg, [&](const auto &e) {
-        return nowMs - e.second.lastSeenMs > m_staleRetentionMsUdp;
+        return nowMs - e.second.lastSeenMs > staleRetentionMs(e.first.proto);
     });
 
     for (UdpAggState *row : std::as_const(rows)) {
@@ -360,6 +396,7 @@ QList<Connection> ConnectionAggregator::combineByPeer(const QList<Connection> &c
         (c.direction == Direction::Outbound ? c.local.port : c.remote.port) = 0;
         c.rxBytes   = row->total.rxBytes;   c.txBytes   = row->total.txBytes;
         c.rxPackets = row->total.rxPackets; c.txPackets = row->total.txPackets;
+        m_combined.insert(c.flowKey(), row->old);
         row->snapshot = {};
     }
     return out;
@@ -408,6 +445,7 @@ void ConnectionAggregator::updateConnections(QList<Connection> connections, qint
         }
     }
 
+    m_combined.clear();
     if (m_udpAggregateByPeer)
         connections = combineByPeer(connections, nowMs);
 
@@ -431,14 +469,17 @@ void ConnectionAggregator::updateConnections(QList<Connection> connections, qint
                               const Row *stale) -> std::optional<Counters> {
         if (deltaMs <= 0)
             return std::nullopt;
-        const auto of = [](const Connection &p) { return Counters{p.rxBytes, p.txBytes, 0, 0}; };
+        const auto combined = m_combined.constFind(k);
+        const Counters old = combined != m_combined.constEnd() ? *combined : Counters{};
+        const auto of = [&](const Connection &p) {
+            return Counters{p.rxBytes + old.rxBytes, p.txBytes + old.txBytes, 0, 0};
+        };
         if (const auto p = m_prev.constFind(k); p != m_prev.constEnd())
             return of(*p);
-        FlowKey other = k; // the same flow, its direction now known better
-        for (const Direction d : {Direction::Unknown, Direction::Outbound, Direction::Inbound}) {
-            other.direction = d;
-            if (const auto p = m_prev.constFind(other); d != k.direction && p != m_prev.constEnd())
-                return of(*p);
+        if (combined == m_combined.constEnd()) {
+            if (const auto was = countersUnderOtherKey(k);
+                was && c.rxBytes >= was->rxBytes && c.txBytes >= was->txBytes)
+                return was;
         }
         if (m_newRowsUnknown > 0)
             return std::nullopt;
@@ -446,7 +487,7 @@ void ConnectionAggregator::updateConnections(QList<Connection> connections, qint
         // an old one's ports.
         if (stale && c.rxBytes >= stale->current.rxBytes && c.txBytes >= stale->current.txBytes)
             return of(stale->current);
-        return Counters{};
+        return old;
     };
 
     // --- update existing rows / mark survivors as stale ---
@@ -532,10 +573,7 @@ void ConnectionAggregator::updateConnections(QList<Connection> connections, qint
     // proxies and the view a full remove round-trip; a burst of short flows
     // (appended together, expiring together) now goes in one step.
     const auto expired = [&](const Row &r) {
-        const int budget = (r.current.proto == L4Proto::Udp)
-                         ? m_staleRetentionMsUdp
-                         : m_staleRetentionMs;
-        return r.stale && nowMs - r.lastSeenMs > budget;
+        return r.stale && nowMs - r.lastSeenMs > staleRetentionMs(r.current.proto);
     };
     for (qsizetype hi = m_rows.size() - 1; hi >= 0;) {
         if (!expired(m_rows[hi])) {

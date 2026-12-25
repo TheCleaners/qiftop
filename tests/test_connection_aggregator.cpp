@@ -384,6 +384,107 @@ private slots:
             QCOMPARE(r.rxRaw, 0.0);
     }
 
+    // A combined row that expired and returns doesn't bring its old total along.
+    void returningPeerHasNoSpike()
+    {
+        const auto ping = [](quint16 id, quint64 rx) {
+            Connection c = makeFlow(L4Proto::Icmp, "10.0.0.1", 0, "10.0.0.9", id, rx, rx);
+            c.direction = Direction::Inbound;
+            return c;
+        };
+        const Connection other = makeFlow(L4Proto::Tcp, "10.0.0.1", 1, "1.1.1.1", 443, 5, 5);
+        ConnectionAggregator agg;
+        agg.setStaleRetentionMs(0);
+        qint64 t = 1'000;
+        agg.updateConnections({other}, t);
+        for (quint16 id = 1; id < 6; ++id) {
+            agg.updateConnections({other, ping(id, 1'000)}, t += 1'000);
+            QCOMPARE(agg.rowCount(), 2);
+            QCOMPARE(agg.rowAt(1).rxRaw, 1'000.0);
+            QTest::qWait(5);
+            agg.updateConnections({other}, t += 1'000);
+            QTest::qWait(5);
+            agg.updateConnections({other}, t += 1'000);
+            QCOMPARE(agg.rowCount(), 1);
+        }
+    }
+
+    // After an address moved away, the kernel's flows are read the other way
+    // round. None of it is traffic.
+    void swappedEndsAreNoTraffic_data()
+    {
+        QTest::addColumn<L4Proto>("proto");
+        QTest::addColumn<bool>("combine");
+        QTest::newRow("tcp")          << L4Proto::Tcp << false;
+        QTest::newRow("udp")          << L4Proto::Udp << false;
+        QTest::newRow("udp combined") << L4Proto::Udp << true;
+    }
+    void swappedEndsAreNoTraffic()
+    {
+        QFETCH(const L4Proto, proto);
+        QFETCH(const bool, combine);
+        Connection a = makeFlow(proto, "10.0.0.1", 443, "10.0.0.9", 50000, 5'000'000, 7'000);
+        a.direction = Direction::Inbound;
+        Connection b = makeFlow(proto, "10.0.0.9", 50000, "10.0.0.1", 443, 7'100, 5'000'000);
+        b.direction = Direction::Outbound;
+        ConnectionAggregator agg;
+        agg.setUdpAggregateByPeer(combine);
+        agg.updateConnections({a}, 1'000);
+        agg.updateConnections({b}, 2'000);
+        for (const auto &r : agg.rows()) {
+            QCOMPARE(r.rxRaw, r.stale ? 0.0 : 100.0);
+            QCOMPARE(r.txRaw, 0.0);
+            QCOMPARE(r.current.txBytes, r.stale ? 7'000u : 5'000'000u);
+        }
+    }
+
+    void oldFlowJoiningACombinedRowHasNoRateYet()
+    {
+        QList<Connection> full;
+        for (int i = 0; i < 4095; ++i)
+            full << makeFlow(L4Proto::Tcp, "10.0.0.1", quint16(1000 + i), "1.1.1.1", 443, 10, 0);
+        const auto udp = [](quint16 port, quint64 rx) {
+            Connection c = makeFlow(L4Proto::Udp, "10.0.0.1", port, "9.9.9.9", 53, rx, 0);
+            c.direction = Direction::Outbound;
+            return c;
+        };
+        full << udp(40000, 100);
+        ConnectionAggregator agg;
+        agg.updateConnections(full, 1'000);
+        full.last() = udp(40000, 300);
+        full.first() = udp(40001, 5'000'000);
+        agg.updateConnections(full, 2'000);
+        double sum = 0;
+        for (const auto &r : agg.rows()) sum += r.rxRaw;
+        QCOMPARE(sum, 200.0);
+    }
+
+    // Many members come and go; every byte counts exactly once.
+    void combinedChurnMatchesTheTruth()
+    {
+        ConnectionAggregator agg;
+        agg.setStaleRetentionMsUdp(0);
+        const Connection other = makeFlow(L4Proto::Tcp, "10.0.0.1", 1, "1.1.1.1", 443, 0, 0);
+        agg.updateConnections({other}, 1'000);
+        quint32 x = 1;
+        for (int tick = 1; tick < 1500; ++tick) {
+            QList<Connection> flows{other};
+            quint64 moved = 0;
+            for (int n = 0; n < 40; ++n) {
+                x = x * 1664525u + 1013904223u;
+                Connection c = makeFlow(L4Proto::Udp, "10.0.0.1", quint16(tick * 40 + n),
+                                        "9.9.9.9", 53, x >> 20, 0);
+                c.direction = Direction::Outbound;
+                moved += c.rxBytes;
+                flows << c;
+            }
+            agg.updateConnections(flows, 1'000 + tick * 1'000);
+            double sum = 0;
+            for (const auto &r : agg.rows()) sum += r.rxRaw;
+            QCOMPARE(sum, double(moved));
+        }
+    }
+
     // The same flows under other keys are not new traffic.
     void combiningUdpIsNoTraffic()
     {

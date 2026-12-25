@@ -222,7 +222,8 @@ no stamp, so it arrives as `kUnknownAge`: shown, but never a rate baseline
 (`hasRates()` stays false until two stamped snapshots exist). A flow that wasn't
 in the previous snapshot counts from zero (short flows are never listed twice),
 unless it may be an old one: after a full (4096) or empty list, or when row keys
-changed (`ConnectionAggregator::m_newRowsUnknown`). This is
+changed (`ConnectionAggregator::m_newRowsUnknown`). A flow that was listed
+under another key (direction or ends judged differently) keeps its baseline. This is
 the canonical timestamp for downstream rate computation (libqiftop
 history, Prometheus exporter, alerts): it's immune to wall-clock
 jumps and to DBus delivery jitter. It is NOT comparable across agent
