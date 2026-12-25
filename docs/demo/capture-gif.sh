@@ -9,11 +9,13 @@
 # to a palette-optimized GIF. Self-contained cleanup.
 set -uo pipefail
 cd "$(dirname "$0")/../.."
+BUILD="${BUILD:-./build}"
+D=:99; for d in $(seq 200 299); do [ -e /tmp/.X11-unix/X$d ] || { D=:$d; break; }; done
 
 OUT="${1:-/tmp/qiftop-demo.gif}"
 STYLE="${2:-Adwaita-Dark}"    # QT_STYLE_OVERRIDE name, or FUSION (built-in dark)
 SECS="${3:-26}"               # capture duration (must cover the driver below)
-W=1280; H=748
+W=1440; H=842
 FPS=12
 SCALE=1000                    # output width (px); height auto
 RAW=/tmp/qiftop-demo-raw.mp4
@@ -23,12 +25,12 @@ mkdir -p "$OBHOME/.themes" "$OBHOME/.config/openbox"
 cp -r docs/demo/openbox/qiftop-dark "$OBHOME/.themes/"
 cp docs/demo/openbox/rc.xml "$OBHOME/.config/openbox/rc.xml"
 
-Xvfb :99 -screen 0 ${W}x${H}x24 >/tmp/xvfb.log 2>&1 &
+Xvfb $D -screen 0 ${W}x${H}x24 >/tmp/xvfb.log 2>&1 &
 XV=$!
 sleep 2
 # openbox reads rc.xml from XDG_CONFIG_HOME (not HOME) — unset it so it picks
 # up our qiftop-dark theme from $OBHOME/.config.
-env -u XDG_CONFIG_HOME HOME="$OBHOME" DISPLAY=:99 openbox >/tmp/ob.log 2>&1 &
+env -u XDG_CONFIG_HOME HOME="$OBHOME" DISPLAY=$D openbox >/tmp/ob.log 2>&1 &
 WM=$!
 sleep 1
 
@@ -41,8 +43,8 @@ else
     ENVSTYLE=(QT_QPA_PLATFORMTHEME=gnome "QT_STYLE_OVERRIDE=$STYLE")
 fi
 # No --script: the xdotool driver below performs the tour through the real UI.
-env DISPLAY=:99 QT_QPA_PLATFORM=xcb "${ENVSTYLE[@]}" \
-    ./build/qiftop-demo --width $W --height $H $DARKFLAG >/tmp/demo.log 2>&1 &
+env DISPLAY=$D QT_QPA_PLATFORM=xcb "${ENVSTYLE[@]}" \
+    $BUILD/qiftop-demo --width $W --height $H $DARKFLAG >/tmp/demo.log 2>&1 &
 DEMO=$!
 sleep 3   # let data populate before recording starts
 
@@ -51,8 +53,8 @@ sleep 3   # let data populate before recording starts
 # Combo-item selection is done by KEYBOARD (Down/Home + Return) because Qt
 # repositions the popup based on the current item, so item pixel coords drift.
 drive() {
-    export DISPLAY=:99
-    local VIEW="385 75" PREFS="113 75" PARK="640 430"
+    export DISPLAY=$D
+    local VIEW="385 75" PREFS="113 75" PARK="720 560" FILTER="400 158"
     sleep 1.5
     # Flat -> By Container
     xdotool mousemove $VIEW; sleep 0.4; xdotool click 1; sleep 1.3
@@ -63,13 +65,17 @@ drive() {
     # By Process -> Flat
     xdotool mousemove $VIEW; sleep 0.3; xdotool click 1; sleep 1.0
     xdotool key Home Return; sleep 1.6
+    # Filter by a plain word, then clear it
+    xdotool mousemove $FILTER; sleep 0.4; xdotool click 1; sleep 0.5
+    xdotool type --delay 120 firefox; sleep 2.4
+    xdotool key ctrl+a BackSpace; sleep 1.4
     # Open Preferences (gear), then tour the side-nav by KEYBOARD so we don't
     # depend on exact row pixels (the list gains/loses pages over time — a
     # stale Y coordinate is how the Colours page silently stopped being shown).
     # Click the top row once to focus + select "Monitoring", then arrow down:
     # Monitoring -> Display (1) -> ... -> Colors (4 downs total).
     xdotool mousemove $PREFS; sleep 0.5; xdotool click 1; sleep 1.6
-    xdotool mousemove 297 56; sleep 0.4; xdotool click 1; sleep 1.0   # focus list (Monitoring)
+    xdotool mousemove 377 103; sleep 0.4; xdotool click 1; sleep 1.0   # focus list (Monitoring)
     xdotool key Down; sleep 1.8                                       # Display
     xdotool key Down Down Down; sleep 2.8                             # -> Colors (theme + swatches)
     xdotool key Escape; sleep 1.0                                     # close the dialog (robust)
@@ -80,7 +86,7 @@ DRIVER=$!
 
 # Record the X root (with the cursor) for SECS seconds.
 ffmpeg -y -f x11grab -draw_mouse 1 -video_size ${W}x${H} -framerate $FPS \
-    -i :99 -t "$SECS" -pix_fmt yuv420p "$RAW" >/tmp/ffrec.log 2>&1
+    -i $D -t "$SECS" -pix_fmt yuv420p "$RAW" >/tmp/ffrec.log 2>&1
 
 # Two-pass palette for clean GIF colours, then gifsicle for size.
 PAL=/tmp/qiftop-pal.png

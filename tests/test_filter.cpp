@@ -415,6 +415,18 @@ private slots:
             QVERIFY2(!parse(QString::fromLatin1(bad)).error.isEmpty(), bad);
     }
 
+    void regexOnPort()
+    {
+        Connection c;
+        c.proto  = L4Proto::Tcp;
+        c.local  = {QHostAddress(QStringLiteral("10.0.0.1")), 51000};
+        c.remote = {QHostAddress(QStringLiteral("10.0.0.2")), 8080};
+        Context ctx{c, 0, 0, {}, {}};
+        QVERIFY(matches(QStringLiteral("port~80"), ctx));
+        QVERIFY(matches(QStringLiteral("port~^51"), ctx));
+        QVERIFY(!matches(QStringLiteral("port~^80$"), ctx));
+    }
+
     void ipv6WithoutQuotes()
     {
         Connection c;

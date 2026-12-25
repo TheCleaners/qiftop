@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-25
+
 ### Added
 - **Plain-word filters**: `firefox`, `10.0.0.` or `443` searches addresses,
   names, ports, interface, process and container.
@@ -17,18 +19,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the right rates, direction and `ping` process. Incoming pings are one row per
   sender (unless grouping by peer is off).
 - `nqiftop`'s filter and file name prompts accept non-ASCII characters.
-- **eBPF socket-birth attribution.** The
-  birth+conntrack attribution hybrid that the measure-first investigation
-  greenlit (`bench/integration/bpf-eval/`): capturing a flow's owning PID at
-  `connect()`/`accept()`/first-UDP-send — before short-lived processes exit —
-  recovers the attribution conntrack+sock_diag misses (measured: short-flow
-  attribution 0→100%, UDP 19→99%, at <1% of a core). This change lands the
-  transport-neutral, fully unit-tested core: a bounded, TTL'd, PID-reuse-guarded
-  `BirthCache` keyed on the direction-agnostic 5-tuple, and a `BpfBirthResolver`
-  that sits first in the resolver chain (sock_diag fallback) and is inert until
-  the eBPF program loads — so a kernel without BPF/BTF degrades cleanly to the
-  existing conntrack-only attribution. The CO-RE program and its loader are
-  wired in on Linux; the agent advertises `birth-attribution` when active.
+- **eBPF socket-birth attribution (Linux).** The agent records which process
+  opens a connection at that moment, so connections of processes that exit
+  right away are named too (measured: short TCP connections from 0 to 100%, UDP
+  from 19 to 99%, at under 1% of a core). It needs a kernel with BTF; elsewhere
+  attribution works as before. The agent advertises `birth-attribution` when
+  it is active.
   It covers TCP in both directions and UDP over IPv4 and IPv6, including
   unconnected `sendto()`; keeps a flow's process for as long as the flow is
   listed; reports the container of a process that has already exited; and uses
@@ -40,7 +36,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   attributed too, and incoming connections on a shared port are no longer
   credited to another connection's process.
 - **Runtime attribution-eagerness controls in the GUI & TUI.** The agent's
-  runtime eagerness override (added earlier in this cycle) now has a front end:
+  runtime eagerness override (below) has a front end:
   the GUI gains an "Attribution:" toolbar dropdown (Default / Off / Balanced /
   Eager) and the TUI an `e` key that cycles the same values. The choice is
   persisted and re-asserted on the existing agent heartbeat so it survives the
@@ -68,7 +64,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   **container** flow whose socket lives in a not-yet-scanned namespace
   attributes in ~one scan instead of waiting up to a full periodic cycle.
   Additive over `NetworkAgent1`: advertises the `attribution-async-refinement`
-  capability token (Version stays **0.7**). Runtime `eagerness=off` quiesces the
+  capability token. Runtime `eagerness=off` quiesces the
   deep pass; `balanced`/`eager` tune its batch/coalesce budgets.
 - **Runtime attribution-eagerness override (DBus).** Clients can now dial the
   agent's attribution eagerness up or down *at runtime* — no more editing
@@ -83,10 +79,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   rejects when full. Config `eagerness=off` stays an uncancellable kill switch —
   a runtime hint can't re-enable attribution the config turned off. On every
   effective-mode change the live resolver is re-tuned in place (no teardown).
-  Additive over `NetworkAgent1` (no `NetworkAgent2`): bumps the agent `Version`
-  to **0.7** and advertises the `attribution-eagerness-hints` capability token.
-  This PR ships the agent surface + the `DBusConnectionMonitor` client plumbing;
-  GUI/TUI visual controls land separately.
+  Additive over `NetworkAgent1` (no `NetworkAgent2`): advertises the
+  `attribution-eagerness-hints` capability token.
 - GUI: bandwidth gauge on the Interfaces tab — a row-spanning bar scaled to
   the busiest physical link, for parity with the nqiftop interface bars. New
   `Show bandwidth gauge on Interfaces tab` setting (Display), **on by
@@ -118,7 +112,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   nothing.
 - Process names containing `%1` or `%2` are shown as they are.
 - `agent.conf`: a quote in a `#` comment no longer hides the lines after it.
-- `nqiftop` says so when the terminal can't show it (`TERM=dumb`).
+- `nqiftop` says so when the terminal can't show it (`TERM=dumb`), and its
+  column headers are readable in terminals that draw bold black as grey.
 - Example programs: `--help`, errors for unknown options, a message when the
   agent is missing or may not read connections, one line per UDP flow, and no
   terminal control characters from process names.
@@ -786,6 +781,9 @@ privileged DBus daemon).
 - CI also ran packaging QA (`lintian`, `desktop-file-validate`, and a Docker
   smoke install).
 
+[0.4.0]: https://github.com/TheCleaners/qiftop/compare/v0.3.2...v0.4.0
+[0.3.2]: https://github.com/TheCleaners/qiftop/compare/v0.3.1...v0.3.2
+[0.3.1]: https://github.com/TheCleaners/qiftop/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/TheCleaners/qiftop/compare/v0.2.5...v0.3.0
 [0.2.5]: https://github.com/TheCleaners/qiftop/compare/v0.2.4...v0.2.5
 [0.2.4]: https://github.com/TheCleaners/qiftop/compare/v0.2.3...v0.2.4

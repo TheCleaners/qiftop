@@ -19,6 +19,7 @@
 #include <QRandomGenerator>
 #include <QTimer>
 
+#include "DemoUsers.h"
 #include "aggregate/ConnectionAggregator.h"
 #include "aggregate/InterfaceAggregator.h"
 #include "tui/Screen.h"
@@ -92,7 +93,7 @@ int main(int argc, char *argv[])
 {
     QCoreApplication app(argc, argv);
     QCoreApplication::setApplicationName(QStringLiteral("nqiftop-demo"));
-    QCoreApplication::setApplicationVersion(QStringLiteral("0.2.1"));
+    QCoreApplication::setApplicationVersion(QStringLiteral("0.4.0"));
 
     qRegisterMetaType<InterfaceStats>();
     qRegisterMetaType<QList<InterfaceStats>>();
@@ -125,7 +126,7 @@ int main(int argc, char *argv[])
     // Pretend we're talking to a full-capability agent so the v0.3 Process /
     // Container columns and the Fields-overlay column toggles un-gate (the
     // fakes carry process + container attribution).
-    tui.setBackendInfo(true, QStringLiteral("0.7"),
+    tui.setBackendInfo(true, QStringLiteral("0.8"),
                        QStringList{
                            QStringLiteral("process-attribution-wire"),
                            QStringLiteral("container-attribution-wire"),
@@ -187,7 +188,12 @@ int main(int argc, char *argv[])
         {1600, '\n'},                // close the detail overlay
         {1200, 'g'},                 // group by container
         {1800, 'g'},                 // ungroup (back to flat) so all columns show
-        {1800, 'f'},                 // open the Fields overlay (sort + columns)
+        {1800, '/'},                 // filter by a plain word
+        {500, 'f'}, {130, 'i'}, {130, 'r'}, {130, 'e'}, {130, 'f'}, {130, 'o'}, {130, 'x'},
+        {500, '\n'},
+        {2200, '/'},                 // and clear it again
+        {500, 21}, {400, '\n'},      // Ctrl+U
+        {1500, 'f'},                 // open the Fields overlay (sort + columns)
         {1400, 'j'}, {900, 'j'},     // move down the field list
         {1200, ' '},                 // toggle a column's visibility
         {1400, ' '},                 // toggle it back on

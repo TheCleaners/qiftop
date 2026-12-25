@@ -100,7 +100,8 @@ inline QList<Theme> builtinThemes()
     using namespace attr;
     QList<Theme> all = {
         makeTheme(QStringLiteral("dark"), {
-            {Role::Header,        {Black,   Yellow,  Bold}},
+            // Not bold: many terminals draw bold black as grey.
+            {Role::Header,        {Black,   Yellow,  0}},
             {Role::TabActive,     {Default, Default, Reverse | Bold}},
             {Role::TabInactive,   {Default, Default, Dim}},
             {Role::Footer,        {Default, Default, Reverse}},
@@ -113,11 +114,11 @@ inline QList<Theme> builtinThemes()
             {Role::TitleBar,      {White,   Blue,    Bold}},
             {Role::GroupHeader,   {Cyan,    Default, Bold}},
             {Role::MenuKey,       {Default, Default, Reverse | Bold}},
-            {Role::Cursor,        {Black,   Cyan,    Bold}},
+            {Role::Cursor,        {Black,   Cyan,    0}},
             {Role::Detail,        {Cyan,    Default, Dim}},
         }),
         makeTheme(QStringLiteral("light"), {
-            {Role::Header,        {Black,   Yellow,  Bold}},
+            {Role::Header,        {Black,   Yellow,  0}},
             {Role::TabActive,     {Default, Default, Reverse | Bold}},
             {Role::TabInactive,   {Default, Default, Dim}},
             {Role::Footer,        {Default, Default, Reverse}},
@@ -130,11 +131,11 @@ inline QList<Theme> builtinThemes()
             {Role::TitleBar,      {White,   Blue,    Bold}},
             {Role::GroupHeader,   {Blue,    Default, Bold}},
             {Role::MenuKey,       {Default, Default, Reverse | Bold}},
-            {Role::Cursor,        {Black,   Cyan,    Bold}},
+            {Role::Cursor,        {Black,   Cyan,    0}},
             {Role::Detail,        {Blue,    Default, Dim}},
         }),
         makeTheme(QStringLiteral("colorblind"), {
-            {Role::Header,        {Black,   Yellow,  Bold}},
+            {Role::Header,        {Black,   Yellow,  0}},
             {Role::TabActive,     {Default, Default, Reverse | Bold}},
             {Role::TabInactive,   {Default, Default, Dim}},
             {Role::Footer,        {Default, Default, Reverse}},
@@ -147,7 +148,7 @@ inline QList<Theme> builtinThemes()
             {Role::TitleBar,      {White,   Blue,    Bold}},
             {Role::GroupHeader,   {Cyan,    Default, Bold}},
             {Role::MenuKey,       {Default, Default, Reverse | Bold}},
-            {Role::Cursor,        {Black,   Cyan,    Bold}},
+            {Role::Cursor,        {Black,   Cyan,    0}},
             {Role::Detail,        {Cyan,    Default, Dim}},
         }),
         makeTheme(QStringLiteral("mono"), {

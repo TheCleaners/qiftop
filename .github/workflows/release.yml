@@ -379,7 +379,7 @@ jobs:
       - name: Compose release notes preamble
         id: notes
         env:
-          MEDIA_TAG: v0.3.2
+          MEDIA_TAG: v0.4.0
           REPO: ${{ github.repository }}
           REF: ${{ github.ref_name }}
         run: |

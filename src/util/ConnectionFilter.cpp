@@ -747,7 +747,11 @@ private:
             }
             if (known != names.cend()) p.textValue = *known;
         }
-        if (it->isNumeric) {
+        if (op == Op::Regex && it->isNumeric && it->f != Field::Port) {
+            fail(QStringLiteral("field '%1' is a number, ~ is for text").arg(fname), opPos);
+            return {};
+        }
+        if (op != Op::Regex && it->isNumeric) {
             const double n = parseNumeric(val);
             if (std::isnan(n)) {
                 fail(QStringLiteral("expected numeric value for field '%1'").arg(fname), valPos);
@@ -755,10 +759,6 @@ private:
             }
             p.numValue   = n;
             p.hasNumeric = true;
-        }
-        if (op == Op::Regex && it->isNumeric) {
-            fail(QStringLiteral("field '%1' is a number, ~ is for text").arg(fname), opPos);
-            return {};
         }
         if (op == Op::Regex) {
             p.rx = QRegularExpression(QLatin1String(kRegexLimit) + val,
@@ -829,7 +829,7 @@ QString helpHtml()
         "<table cellpadding='2'>"
         "<tr><td><code>:</code></td><td>substring (text) / equals (numeric)</td></tr>"
         "<tr><td><code>=</code> / <code>!=</code></td><td>exact match / negation (case-insensitive)</td></tr>"
-        "<tr><td><code>~</code></td><td>regex (case-insensitive)</td></tr>"
+        "<tr><td><code>~</code></td><td>regex (case-insensitive; text fields and <code>port</code>)</td></tr>"
         "<tr><td><code>&lt; &lt;= &gt; &gt;=</code></td><td>numeric compare</td></tr>"
         "</table>"
         "<p><b>Text fields:</b> <code>proto</code>, <code>src</code>, <code>dst</code>,"
