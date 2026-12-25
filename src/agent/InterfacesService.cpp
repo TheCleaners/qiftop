@@ -1,5 +1,6 @@
 #include "InterfacesService.h"
 
+#include "FreshReply.h"
 #include <QDBusConnection>
 #include <QDBusMessage>
 
@@ -23,7 +24,7 @@ InterfacesService::InterfacesService(NetworkMonitor *monitor, QObject *parent)
     : QObject(parent)
     , m_monitor(monitor)
 {
-    m_clock.start();
+    m_reply = new FreshReply([this] { return QVariant::fromValue(m_last); }, this);
     connect(m_monitor, &NetworkMonitor::statsUpdated,
             this,      &InterfacesService::onStatsUpdated);
 }
@@ -99,6 +100,7 @@ QStringList InterfacesService::capabilities() const
 dbus::InterfaceStatsDtoList InterfacesService::GetInterfaces()
 {
     if (m_idle) m_idle->noteActivity();
+    if (m_reply->defer(*this)) return {};
     return m_last;
 }
 
@@ -113,14 +115,17 @@ void InterfacesService::SetDesiredIntervalMs(uint intervalMs)
         m_idle->noteActivity();
 }
 
-void InterfacesService::onStatsUpdated(const QList<InterfaceStats> &stats)
+void InterfacesService::onStatsUpdated(const QList<InterfaceStats> &stats, qint64 sampleMs)
 {
+    if (sampleMs < 0) sampleMs = backend::monotonicMs();
     m_last = dbus::toDtos(stats);
-    emit StatsChanged(static_cast<qulonglong>(m_clock.elapsed()), m_last);
+    emit StatsChanged(static_cast<qulonglong>(sampleMs), m_last);
+    m_reply->setFresh();
 }
 
 void InterfacesService::onCadenceChanged(int ms)
 {
+    if (ms <= 0) m_reply->setStale();
     emit CadenceChanged(static_cast<uint>(qMax(0, ms)));
 }
 

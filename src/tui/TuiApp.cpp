@@ -26,6 +26,7 @@ namespace qiftop::tui {
 namespace {
 constexpr int kRedrawThrottleMs = 33; // ~30 fps cap
 constexpr int kFlashMs          = 4000; // transient status visible duration
+constexpr qint64 kDetailsTimeoutMs = 3000; // then ask again
 constexpr auto kRepoUrl = "https://github.com/TheCleaners/qiftop";
 
 QString endpointText(const Endpoint &e)
@@ -133,6 +134,16 @@ rowsForIndices(const QList<aggregate::ConnectionAggregator::Row> &rows,
     return out;
 }
 
+// What the user typed as a file name: "~/", and ".csv" when there is no suffix.
+QString expandedPath(QString path)
+{
+    if (path == QLatin1String("~") || path.startsWith(QLatin1String("~/")))
+        path.replace(0, 1, QDir::homePath());
+    if (!QFileInfo(path).fileName().contains(QLatin1Char('.')))
+        path += QStringLiteral(".csv");
+    return path;
+}
+
 QString uniqueExportPath(const QString &baseName, const QString &stamp)
 {
     QDir dir = QDir::current();
@@ -173,23 +184,29 @@ TuiApp::TuiApp(Screen *screen,
         for (int i = 0; i < m_themes.size(); ++i) {
             if (m_themes[i].name.compare(themeName, Qt::CaseInsensitive) == 0) {
                 m_themeIdx = i;
+                m_cliTheme = i;
                 break;
             }
         }
     }
-    if (pollMs > 0)                          // explicit CLI interval wins
+    if (pollMs > 0) {                        // explicit CLI interval wins
         m_pollMs = std::clamp(pollMs, 100, 10000);
+        m_cliPollMs = m_pollMs;
+    }
     if (!viewName.isEmpty()) {
         const QString v = viewName.trimmed().toLower();
         if (v.startsWith(QLatin1Char('i')))
             m_view = View::Interfaces;
         else if (v.startsWith(QLatin1Char('c')))
             m_view = View::Connections;
+        m_cliView = m_view;
     }
     if (!groupName.isEmpty()) {
         const GroupBy g = groupByFromName(groupName);
-        if (g != GroupBy::Count)             // ignore an unrecognised token
+        if (g != GroupBy::Count) {           // ignore an unrecognised token
             m_groupBy = g;
+            m_cliGroup = g;
+        }
     }
     if (m_screen)
         m_screen->setTheme(m_themes[m_themeIdx]);
@@ -218,21 +235,21 @@ TuiApp::TuiApp(Screen *screen,
     m_smoothTimer->setInterval(std::max(100, m_pollMs / 4));
     connect(m_smoothTimer, &QTimer::timeout, this,
             [this] { if (m_connAgg) m_connAgg->advanceSmoothing(); });
-    m_smoothTimer->start();
+    updateSmoothTimer();
 
     // Any data change -> coalesced repaint (suppressed while paused).
     connect(m_ifaceAgg, &aggregate::InterfaceAggregator::didReset,
-            this, &TuiApp::onDataChanged);
+            this, [this] { onDataChanged(View::Interfaces); });
     connect(m_ifaceAgg, &aggregate::InterfaceAggregator::rowsChanged,
-            this, [this](int, int) { onDataChanged(); });
+            this, [this](int, int) { onDataChanged(View::Interfaces); });
     connect(m_connAgg, &aggregate::ConnectionAggregator::rowsInserted,
-            this, &TuiApp::onDataChanged);
+            this, [this] { onDataChanged(View::Connections); });
     connect(m_connAgg, &aggregate::ConnectionAggregator::rowsRemoved,
-            this, &TuiApp::onDataChanged);
+            this, [this] { onDataChanged(View::Connections); });
     connect(m_connAgg, &aggregate::ConnectionAggregator::rowsUpdated,
-            this, [this](int, int) { onDataChanged(); });
+            this, [this](int, int) { onDataChanged(View::Connections); });
     connect(m_connAgg, &aggregate::ConnectionAggregator::viewDataChanged,
-            this, &TuiApp::onDataChanged);
+            this, [this] { onDataChanged(View::Connections); });
 
     requestRedraw();
 }
@@ -280,7 +297,7 @@ void TuiApp::handleKey(int key)
     }
 
     bool &sortDesc = (m_view == View::Interfaces) ? m_ifaceSortDesc : m_connSortDesc;
-    const int bodyH = std::max(1, m_screen ? m_screen->bodyHeight() : 1);
+    const int bodyH = std::max(1, bodyHeight());
 
     switch (key) {
     case 'q':
@@ -301,10 +318,12 @@ void TuiApp::handleKey(int key)
     case '?':
     case KEY_F(1):
         m_overlay = Overlay::Help;
+        m_infoScroll = 0;
         break;
     case 'a':
     case 'A':
         m_overlay = Overlay::About;
+        m_infoScroll = 0;
         break;
     case 'e':
     case 'E':
@@ -318,12 +337,11 @@ void TuiApp::handleKey(int key)
             // unpausing shows fresh data.
             if (m_ifaceAgg) m_frozenIfaceRows = m_ifaceAgg->rows();
             if (m_connAgg)  m_frozenConnRows  = m_connAgg->rows();
-            m_smoothTimer->stop();
         } else {
             m_frozenIfaceRows.clear();
             m_frozenConnRows.clear();
-            m_smoothTimer->start();
         }
+        updateSmoothTimer();
         break;
     case 'w':
         exportCurrentView();           // auto-named, timestamped file
@@ -332,27 +350,28 @@ void TuiApp::handleKey(int key)
         promptExportFilename();         // prompt for a filename ("save as")
         break;
     case '/':
+        setView(View::Connections);     // the filter applies to connections
         m_filterEditing = true;
         m_filterDraft = m_filterText;   // edit the current filter in place
         break;
     case 27: // Esc — clear an active filter
-        if (!m_filterText.isEmpty()) {
+        if (m_view == View::Connections && !m_filterText.isEmpty()) {
             m_filterText.clear();
             m_filterExpr.reset();
-            m_connCursor = 0;
+            cursorToTop();
         } else {
             return; // nothing to do; no repaint
         }
         break;
     case '\t':
     case KEY_BTAB:
-        m_view = (m_view == View::Interfaces) ? View::Connections : View::Interfaces;
+        setView(m_view == View::Interfaces ? View::Connections : View::Interfaces);
         break;
     case '1':
-        m_view = View::Interfaces;
+        setView(View::Interfaces);
         break;
     case '2':
-        m_view = View::Connections;
+        setView(View::Connections);
         break;
     case 's':
         cycleSortField();
@@ -370,10 +389,12 @@ void TuiApp::handleKey(int key)
         }
         break;
     case 'g':
-        m_groupBy = static_cast<GroupBy>((static_cast<int>(m_groupBy) + 1)
-                                         % static_cast<int>(GroupBy::Count));
-        m_connCursor = 0;
-        m_collapsedGroups.clear(); // group keys differ per mode; start fresh
+        if (m_view != View::Connections) {
+            flashMessage(QStringLiteral("Grouping applies to connections (Tab switches)"));
+            return;
+        }
+        setGroupBy(static_cast<GroupBy>((static_cast<int>(m_groupBy) + 1)
+                                        % static_cast<int>(GroupBy::Count)));
         break;
     // --- current-line cursor: vim + arrow navigation ---
     case 'k':
@@ -411,10 +432,7 @@ void TuiApp::handleKey(int key)
     case KEY_ENTER:
         // On a group header, open the group-info window; on a flow row, the
         // per-flow inspector. (Fold/unfold stays on h/l and Space.)
-        if (cursorOnHeader())
-            openGroupDetail();
-        else
-            openDetail();
+        openDetail();
         break;
     case ' ':
         // Space is the quick fold toggle on a header; the inspector on a flow.
@@ -474,9 +492,13 @@ Frame TuiApp::buildFrame()
     struct PlannedRow {
         int         src = -1;       // index into *iRows / *cRows; -1 = group header
         bool        indent = false; // grouped member row (leading "  ")
-        QStringList groupCells;     // precomputed header cells (used when src < 0)
+        int         group = -1;     // index into summaries (used when src < 0)
     };
     QList<PlannedRow> plan;
+    QList<GroupSummary> summaries;
+    QList<int> groupSizes;
+    const int width = m_screen ? m_screen->cols() : 0;
+    f.colWidths = layoutColumns(f.columns, width > 0 ? width : 200, currentSortField());
     const QList<aggregate::InterfaceAggregator::Row>*  iRows = nullptr;
     const QList<aggregate::ConnectionAggregator::Row>* cRows = nullptr;
 
@@ -489,14 +511,14 @@ Frame TuiApp::buildFrame()
             sortedInterfaceIndices(rows, m_ifaceSortField, m_ifaceSortDesc);
         for (int i : order) {
             const auto &row = rows[i];
-            plan       << PlannedRow{i, false, {}};
+            plan       << PlannedRow{i, false};
             f.rowRoles << rowRoleForInterface(row);
             const double cr = combinedRate(row);
             rates << cr;
             maxRate = std::max(maxRate, cr);
             aggRx += row.rxRate;
             aggTx += row.txRate;
-            m_rowRefs << RowRef{true, false, interfaceKey(row), QString()};
+            m_rowRefs << RowRef{false, {}, row.current.name, {}};
         }
     } else {
         f.sortCol  = visualIndexForColumn(f.columns, m_connSortField);
@@ -518,14 +540,14 @@ Frame TuiApp::buildFrame()
         if (m_groupBy == GroupBy::None) {
             for (int i : matched) {
                 const auto &row = rows[i];
-                plan       << PlannedRow{i, false, {}};
+                plan       << PlannedRow{i, false};
                 f.rowRoles << connRole(row);
                 const double cr = combinedRate(row);
                 rates << cr;
                 maxRate = std::max(maxRate, cr);
                 aggRx += row.rxRate;
                 aggTx += row.txRate;
-                m_rowRefs << RowRef{true, false, connectionKey(row), QString()};
+                m_rowRefs << RowRef{false, row.current.flowKey(), {}, {}};
             }
         } else {
             // Bucket by group key. Members within a bucket inherit `matched`'s
@@ -545,7 +567,6 @@ Frame TuiApp::buildFrame()
             // this order is independent of the active row sort). Built in
             // firstSeen order; orderedGroupIndices() then picks the display
             // order per the sortWithinGroups policy.
-            QList<GroupSummary> summaries;
             summaries.reserve(firstSeen.size());
             for (const QString &k : std::as_const(firstSeen)) {
                 const QList<int> &members = buckets[k];
@@ -560,6 +581,7 @@ Frame TuiApp::buildFrame()
                 }
                 gs.label = groupLabelFor(m_groupBy, rows[members.first()].current);
                 summaries << gs;
+                groupSizes << int(members.size());
             }
 
             const QList<int> gorder = orderedGroupIndices(
@@ -570,36 +592,28 @@ Frame TuiApp::buildFrame()
                 const QList<int> &members = buckets[k];
                 const GroupSummary &gs = summaries[oi];
                 const double grx = gs.rxRate, gtx = gs.txRate;
-                const quint64 grb = gs.rxBytes, gtb = gs.txBytes;
                 // Group header row: aggregated, and a landable cursor target so
-                // it can be folded/unfolded. A ▸ (collapsed) / ▾ (expanded)
-                // marker leads the label. Header cells are cheap aggregates, so
-                // they're built here in phase A (only per-flow cells defer).
+                // it can be folded/unfolded.
                 const bool collapsed = m_collapsedGroups.contains(k);
-                const QString marker = collapsed ? QStringLiteral("\u25b8")  // ▸
-                                                 : QStringLiteral("\u25be"); // ▾
-                const QString label =
-                    QStringLiteral("%1 %2  (%3)").arg(marker, gs.label).arg(members.size());
-                plan << PlannedRow{-1, false,
-                                   groupHeaderCells(f.columns, label, grx, gtx, grb, gtb)};
+                plan << PlannedRow{-1, false, oi};
                 f.rowRoles << Role::GroupHeader;
                 const double gcr = grx + gtx;
                 rates << gcr;
                 maxRate = std::max(maxRate, gcr);
                 aggRx += grx;
                 aggTx += gtx;
-                m_rowRefs << RowRef{true, true, QString(), k};
+                m_rowRefs << RowRef{true, {}, {}, k};
                 // Member rows (indented), unless the group is collapsed.
                 if (collapsed)
                     continue;
                 for (int i : members) {
                     const auto &row = rows[i];
-                    plan       << PlannedRow{i, true, {}};
+                    plan       << PlannedRow{i, true};
                     f.rowRoles << connRole(row);
                     const double cr = combinedRate(row);
                     rates << cr;
                     maxRate = std::max(maxRate, cr);
-                    m_rowRefs << RowRef{true, false, connectionKey(row), k};
+                    m_rowRefs << RowRef{false, row.current.flowKey(), {}, k};
                 }
             }
         }
@@ -614,36 +628,47 @@ Frame TuiApp::buildFrame()
             f.rowGauge << gaugeFraction(cr, scale);
     }
 
-    // Summary (top-style): aggregate throughput + the gauge scale + source.
-    // Pad each rate to a fixed width so the right-anchored group doesn't jitter
-    // as the significant-digit count changes (e.g. "990 B/s" -> "10.50 MiB/s").
+    // Summary, longest first; Screen shows the first that fits. Rates have a
+    // fixed width so that the text doesn't move as the digits change.
     constexpr int kSumW = 12; // fits "999.99 MiB/s" / "1023.9 KiB/s"
-    const QString rxStr = util::formatByteRate(aggRx).rightJustified(kSumW);
-    const QString txStr = util::formatByteRate(aggTx).rightJustified(kSumW);
-    const QString scStr = util::formatByteRate(scale).leftJustified(kSumW);
-    const QString src = m_paused
-        ? QStringLiteral("\u23f8 PAUSED \u00b7 %1").arg(m_sourceLabel)
-        : m_sourceLabel;
-    f.sourceLabel = QStringLiteral("\u03a3 %1\u2193 %2\u2191 \u00b7 \u2264%3 \u00b7 %4")
-                        .arg(rxStr, txStr, scStr, src);
+    const QString rates2 = QStringLiteral("\u03a3 %1\u2193 %2\u2191")
+        .arg(util::formatByteRate(aggRx).rightJustified(kSumW),
+             util::formatByteRate(aggTx).rightJustified(kSumW));
+    const QString scaleText = QStringLiteral(" \u00b7 \u2264%1")
+        .arg(util::formatByteRate(scale).leftJustified(kSumW));
+    const QString paused = m_paused ? QStringLiteral("\u23f8 PAUSED") : QString();
+    const QString sep = QStringLiteral(" \u00b7 ");
+    const QString src = m_paused ? paused + sep + m_sourceLabel : m_sourceLabel;
+    f.summary = {rates2 + scaleText + sep + src, rates2 + sep + src};
+    if (m_paused)
+        f.summary << rates2 + sep + paused << paused;
+    f.summary << rates2 << m_sourceLabel;
+
+    f.notice = currentNotice();
+    if (m_view == View::Interfaces)
+        f.emptyText = QStringLiteral("No interfaces to show.");
+    else if (!m_permissionNotice.isEmpty())
+        f.emptyText = QStringLiteral("No connections to show.");
+    else if (m_filterExpr)
+        f.emptyText = QStringLiteral("No connection matches the filter. Esc clears it.");
+    else
+        f.emptyText = QStringLiteral("No connections yet.");
 
     // Current-line cursor: clamp to the row count, then derive the viewport
     // scroll so the cursor stays visible (scroll follows selection).
-    const int body  = m_screen ? m_screen->bodyHeight() : 0;
+    const int body  = bodyHeight();
     const int total = static_cast<int>(plan.size());
     int &cursor = (m_view == View::Interfaces) ? m_ifaceCursor : m_connCursor;
     int &scroll = (m_view == View::Interfaces) ? m_ifaceScroll : m_connScroll;
-    // After a collapse, snap the cursor onto the folded group's header row so
-    // the user stays anchored on it (and can immediately re-expand).
-    if (m_cursorTargetValid) {
-        for (int i = 0; i < m_rowRefs.size(); ++i) {
-            if (m_rowRefs[i].header && m_rowRefs[i].groupKey == m_cursorTargetGroup) {
-                cursor = i;
-                break;
-            }
+    auto &anchor = (m_view == View::Interfaces) ? m_ifaceAnchor : m_connAnchor;
+    if (anchor) {
+        const auto it = std::find_if(m_rowRefs.cbegin(), m_rowRefs.cend(),
+                                     [&](const RowRef &r) { return r.sameAs(*anchor); });
+        if (it != m_rowRefs.cend()) {
+            const int now = static_cast<int>(it - m_rowRefs.cbegin());
+            scroll += now - cursor;
+            cursor = now;
         }
-        m_cursorTargetValid = false;
-        m_cursorTargetGroup.clear();
     }
     if (total <= 0) {
         cursor = 0;
@@ -651,21 +676,16 @@ Frame TuiApp::buildFrame()
         f.cursor = -1;
     } else {
         cursor = std::clamp(cursor, 0, total - 1);
-        // Never rest on a non-selectable row (a group header): snap to the
-        // nearest selectable one so j/k and Enter always act on a real row.
-        if (cursor < m_rowRefs.size() && !m_rowRefs[cursor].selectable) {
-            int up = cursor, dn = cursor;
-            while (dn < total && dn < m_rowRefs.size() && !m_rowRefs[dn].selectable) ++dn;
-            while (up >= 0 && up < m_rowRefs.size() && !m_rowRefs[up].selectable) --up;
-            cursor = (dn < total && dn < m_rowRefs.size()) ? dn
-                   : (up >= 0 ? up : cursor);
-        }
+        // The selected row is gone: stay at this height, on what is there now.
+        if (anchor && !m_rowRefs[cursor].sameAs(*anchor))
+            anchor = m_rowRefs[cursor];
         if (body > 0) {
             if (cursor < scroll)
                 scroll = cursor;
             else if (cursor >= scroll + body)
                 scroll = cursor - body + 1;
             scroll = std::clamp(scroll, 0, std::max(0, total - body));
+            // The last line says "more" while rows follow.
             if (body > 1 && scroll + body < total && cursor >= scroll + body - 1)
                 scroll = std::clamp(cursor - body + 2, 0, std::max(0, total - body));
         }
@@ -689,13 +709,32 @@ Frame TuiApp::buildFrame()
                 continue;
             }
             const PlannedRow &p = plan[i];
-            if (p.src < 0) {                       // group header (precomputed)
-                f.rows << p.groupCells;
+            if (p.src < 0) {
+                const GroupSummary &gs = summaries[p.group];
+                // ▸ folded / ▾ open. Plain concatenation: a name may contain "%1".
+                const QString label =
+                    (m_collapsedGroups.contains(m_rowRefs[i].groupKey)
+                         ? QStringLiteral("\u25b8 ") : QStringLiteral("\u25be "))
+                    + gs.label + QStringLiteral("  (") + QString::number(groupSizes[p.group])
+                    + QLatin1Char(')');
+                f.rows << groupHeaderCells(f.columns, label, gs.rxRate, gs.txRate,
+                                           gs.rxBytes, gs.txBytes);
                 continue;
             }
             QStringList cells = (m_view == View::Interfaces)
                 ? cellsForInterface((*iRows)[p.src])
                 : cellsForConnection(*m_connAgg, (*cRows)[p.src], f.columns);
+            if (m_view == View::Connections && !cells.isEmpty()
+                && cellWidth(cells[0]) + (p.indent ? 2 : 0) > f.colWidths[0])
+                cells[0] = compactFlowText(*m_connAgg, (*cRows)[p.src].current);
+            // Half a pid is worse than none.
+            if (const int pc = visualIndexForColumn(f.columns, ColumnId::Process);
+                m_view == View::Connections && pc >= 0
+                && cellWidth(cells[pc]) > f.colWidths[pc]) {
+                const auto &proc = (*cRows)[p.src].current.process;
+                if (proc.valid() && !proc.comm.isEmpty())
+                    cells[pc] = proc.comm;
+            }
             if (p.indent && !cells.isEmpty())
                 cells[0] = QStringLiteral("  ") + cells[0];
             f.rows << cells;
@@ -703,18 +742,20 @@ Frame TuiApp::buildFrame()
     }
 
     if (m_filterEditing) {
-        // The menu bar becomes the filter input line while editing.
-        f.footer = m_filterError.isEmpty()
-            ? QStringLiteral(" /%1\u2588   (Enter apply · Esc cancel)").arg(m_filterDraft)
-            : QStringLiteral(" /%1\u2588   ! %2").arg(m_filterDraft, m_filterError);
+        // The menu bar becomes the filter input line while editing; a parse
+        // error goes to the notice line, so neither hides the other.
+        f.inputPrompt = QStringLiteral("/");
+        f.input       = m_filterDraft;
+        f.inputHint   = QStringLiteral("(Enter apply · Esc cancel · ^U clear)");
     } else if (m_exportPrompt) {
         // The menu bar becomes the "save as" filename input line.
-        f.footer = QStringLiteral(" save as: %1\u2588   (Enter save · Esc cancel)")
-                       .arg(m_exportDraft);
+        f.inputPrompt = QStringLiteral("save as: ");
+        f.input       = m_exportDraft;
+        f.inputHint   = QStringLiteral("(Enter save · Esc cancel · ^U clear)");
     } else if (!m_flashMsg.isEmpty()) {
         // Transient status (e.g. export confirmation) takes the footer line.
         f.footer = QStringLiteral(" %1").arg(m_flashMsg);
-    } else if (!m_filterText.isEmpty()) {
+    } else if (m_view == View::Connections && !m_filterText.isEmpty()) {
         // Active filter: "filter:" chip + the expression, then edit/clear keys.
         f.footerHints = {
             {QStringLiteral("filter:"), m_filterText},
@@ -725,9 +766,10 @@ Frame TuiApp::buildFrame()
         };
     } else {
         f.footerHints = {
+            // Most needed first: a narrow terminal cuts off the end.
             {QStringLiteral("q"),     QStringLiteral("quit")},
+            {QStringLiteral("?"),     QStringLiteral("help")},
             {QStringLiteral("Tab"),   QStringLiteral("view")},
-            {QStringLiteral("jk"),    QStringLiteral("move")},
             {QStringLiteral("\u21b5"), QStringLiteral("details")},
             {QStringLiteral("s"),     QStringLiteral("sort")},
             {QStringLiteral("f"),     QStringLiteral("fields")},
@@ -736,15 +778,13 @@ Frame TuiApp::buildFrame()
             {QStringLiteral("p"),     QStringLiteral("pause")},
             {QStringLiteral("w"),     QStringLiteral("export")},
             {QStringLiteral("S"),     QStringLiteral("settings")},
-            {QStringLiteral("?"),     QStringLiteral("help")},
         };
         // When grouped, advertise fold/unfold (h/l) right after the group key.
-        if (m_groupBy != GroupBy::None)
-            f.footerHints.insert(7, {QStringLiteral("h/l"), QStringLiteral("fold")});
+        if (m_view == View::Connections && m_groupBy != GroupBy::None)
+            f.footerHints.insert(8, {QStringLiteral("h/l"), QStringLiteral("fold")});
         // Attribution-eagerness control, only when the agent honours it.
         if (m_backendCaps.contains(QStringLiteral("attribution-eagerness-hints")))
-            f.footerHints.insert(f.footerHints.size() - 1,
-                                 {QStringLiteral("e"), QStringLiteral("attr")});
+            f.footerHints.append({QStringLiteral("e"), QStringLiteral("attr")});
     }
 
     buildModal(f);
@@ -759,16 +799,17 @@ void TuiApp::buildModal(Frame &f) const
         f.modal.visible    = true;
         f.modal.selectable = false;
         f.modal.footer     = QStringLiteral("↑↓ next/prev · any other key closes");
+        f.modal.scroll     = m_infoScroll;
         // Group-info window (Enter on a group header): aggregate the group's
         // live members and show the shared attribution + on-demand details.
-        if (!m_detailGroupKey.isEmpty() && m_connAgg) {
+        if (m_detailRow.header && m_connAgg) {
             double grx = 0.0, gtx = 0.0;
             quint64 grb = 0, gtb = 0;
             Connection rep;
             int flows = 0;
             bool found = false;
             for (const auto &r : (m_paused ? m_frozenConnRows : m_connAgg->rows())) {
-                if (groupKeyFor(m_detailGroupBy, r.current) != m_detailGroupKey)
+                if (groupKeyFor(m_detailGroupBy, r.current) != m_detailRow.groupKey)
                     continue;
                 if (!found) { rep = r.current; found = true; }
                 grx += r.rxRate;
@@ -778,13 +819,10 @@ void TuiApp::buildModal(Frame &f) const
                 ++flows;
             }
             if (found) {
-                const qiftop::backend::ProcessDetails *pd = nullptr;
-                if (m_detailGroupBy == GroupBy::Process && rep.process.valid()) {
-                    auto it = m_procDetails.constFind(rep.process.pid);
-                    if (it != m_procDetails.constEnd()) pd = &it.value();
-                }
-                f.modal.title = QStringLiteral("Group — %1")
-                                    .arg(groupLabelFor(m_detailGroupBy, rep));
+                const auto *pd = m_detailGroupBy == GroupBy::Process
+                                     ? detailsFor(rep) : nullptr;
+                f.modal.title = QStringLiteral("Group — ")
+                                + groupLabelFor(m_detailGroupBy, rep);
                 f.modal.items = groupDetailRows(m_detailGroupBy, rep,
                                                 grx, gtx, grb, gtb, flows, pd);
                 return;
@@ -795,21 +833,16 @@ void TuiApp::buildModal(Frame &f) const
         }
         if (m_detailView == View::Interfaces) {
             for (const auto &r : (m_paused ? m_frozenIfaceRows : m_ifaceAgg->rows()))
-                if (interfaceKey(r) == m_detailKey) {
+                if (r.current.name == m_detailRow.iface) {
                     f.modal.title = QStringLiteral("Interface — %1").arg(r.current.name);
                     f.modal.items = interfaceDetailRows(r);
                     return;
                 }
         } else {
             for (const auto &r : (m_paused ? m_frozenConnRows : m_connAgg->rows()))
-                if (connectionKey(r) == m_detailKey) {
-                    const qiftop::backend::ProcessDetails *pd = nullptr;
-                    if (r.current.process.valid()) {
-                        auto it = m_procDetails.constFind(r.current.process.pid);
-                        if (it != m_procDetails.constEnd()) pd = &it.value();
-                    }
+                if (r.current.flowKey() == m_detailRow.flow) {
                     f.modal.title = QStringLiteral("Connection — %1").arg(m_connAgg->protoLabel(r.current));
-                    f.modal.items = connectionDetailRows(*m_connAgg, r, pd);
+                    f.modal.items = connectionDetailRows(*m_connAgg, r, detailsFor(r.current));
                     return;
                 }
         }
@@ -844,7 +877,7 @@ void TuiApp::buildModal(Frame &f) const
         f.modal.title      = QStringLiteral("Help — key bindings");
         f.modal.items = {
             row(QStringLiteral("Tab / 1 / 2"), QStringLiteral("Switch view (Interfaces / Connections)")),
-            row(QStringLiteral("↑↓ / j k"),    QStringLiteral("Move the current-line cursor")),
+            row(QStringLiteral("↑↓ / j k"),    QStringLiteral("Move the cursor. It stays on the selected row while the list re-sorts; on the first row it shows whatever comes first")),
             row(QStringLiteral("Enter"),        QStringLiteral("On a flow: open the detail inspector. On a group header: open the group-info window (process/container details, aggregate)")),
             row(QStringLiteral("Space"),        QStringLiteral("On a flow: detail inspector. On a group header: fold / unfold")),
             row(QStringLiteral("PgUp/PgDn ^F/^B ^U/^D"), QStringLiteral("Page up/down (^F/^B) · half page (^U/^D)")),
@@ -852,12 +885,12 @@ void TuiApp::buildModal(Frame &f) const
             row(QStringLiteral("s"),            QStringLiteral("Cycle the sort field")),
             row(QStringLiteral("f"),            QStringLiteral("Fields: sort and show/hide the Process / Container columns. Unattributed Process cells show the forwarded / orphaned / no-socket reason.")),
             row(QStringLiteral("r"),            QStringLiteral("Reverse the sort order")),
-            row(QStringLiteral("/"),            QStringLiteral("Filter connections (mini-language; Esc clears)")),
+            row(QStringLiteral("/"),            QStringLiteral("Filter connections: a plain word, or an expression such as  proto:tcp and port=443  (Esc clears)")),
             row(QStringLiteral("g"),            QStringLiteral("Group connections by interface / process / container")),
             row(QStringLiteral("h/\u2190  l/\u2192"),  QStringLiteral("Collapse / expand the group under the cursor (when grouped)")),
             row(QStringLiteral("p"),            QStringLiteral("Pause / resume live updates")),
             row(QStringLiteral("w"),            QStringLiteral("Write/export the current view to an auto-named CSV file")),
-            row(QStringLiteral("W"),            QStringLiteral("Export to a CSV file, prompting for the filename")),
+            row(QStringLiteral("W"),            QStringLiteral("Export to a CSV file, prompting for the filename (~/ works)")),
             row(QStringLiteral("z"),            QStringLiteral("Cycle the colour theme")),
             row(QStringLiteral("e"),            QStringLiteral("Cycle the agent's attribution eagerness (default / off / balanced / eager) — needs an agent that advertises it")),
             row(QStringLiteral("S / F2"),       QStringLiteral("Settings (gauge, DNS, smoothing…)")),
@@ -868,7 +901,8 @@ void TuiApp::buildModal(Frame &f) const
             SettingRow{QStringLiteral("Online docs: ") + QString::fromLatin1(kRepoUrl),
                        QString(), QString()},
         };
-        f.modal.footer = QStringLiteral("any key / Esc closes");
+        f.modal.footer = QStringLiteral("any other key closes");
+        f.modal.scroll = m_infoScroll;
     } else if (m_overlay == Overlay::About) {
         const auto row = [](const QString &label, const QString &value) {
             return SettingRow{label.leftJustified(12), value, QString()};
@@ -901,95 +935,68 @@ void TuiApp::buildModal(Frame &f) const
             row(QStringLiteral("Terminal"),    term),
             row(QStringLiteral("Project"),     QString::fromLatin1(kRepoUrl)),
         };
-        f.modal.footer = QStringLiteral("any key / Esc closes · iftop-style net monitor");
+        f.modal.footer = QStringLiteral("any other key closes · iftop-style net monitor");
+        f.modal.scroll = m_infoScroll;
     }
 }
 
-void TuiApp::onDataChanged()
+void TuiApp::onDataChanged(View view)
 {
-    if (m_paused)
+    if (m_paused || view != m_view)
         return;            // frozen: ignore live updates until unpaused
     requestRedraw();
 }
 
+const TuiApp::RowRef *TuiApp::cursorRef() const
+{
+    const int c = cursorRow();
+    return c >= 0 && c < m_rowRefs.size() ? &m_rowRefs[c] : nullptr;
+}
+
 void TuiApp::moveCursor(int delta)
 {
+    if (m_rowRefs.isEmpty())
+        return;
+    const int last = static_cast<int>(m_rowRefs.size()) - 1;
     int &cursor = (m_view == View::Interfaces) ? m_ifaceCursor : m_connCursor;
-    const int total = m_rowRefs.size();
-    if (total <= 0) { cursor = 0; requestRedraw(); return; }
-
-    const int step = (delta >= 0) ? 1 : -1;
-    int remaining = std::abs(delta);
-    int pos = std::clamp(cursor, 0, total - 1);
-    // Advance |delta| selectable rows, hopping over group headers (the only
-    // non-selectable rows now that detail is a modal, not inline).
-    while (remaining > 0) {
-        int next = pos + step;
-        while (next >= 0 && next < total && !m_rowRefs[next].selectable)
-            next += step;                 // skip group headers
-        if (next < 0 || next >= total)
-            break;                        // hit an edge — stay on the last good row
-        pos = next;
-        --remaining;
-    }
-    // If we started on a non-selectable row (e.g. just toggled grouping), make
-    // sure we land on a selectable one in the requested direction.
-    if (!m_rowRefs[pos].selectable) {
-        int p = pos;
-        while (p >= 0 && p < total && !m_rowRefs[p].selectable) p += step;
-        if (p < 0 || p >= total) { p = pos; while (p >= 0 && p < total && !m_rowRefs[p].selectable) p -= step; }
-        if (p >= 0 && p < total) pos = p;
-    }
-    cursor = pos;
+    auto &anchor = (m_view == View::Interfaces) ? m_ifaceAnchor : m_connAnchor;
+    cursor = std::clamp(std::clamp(cursor, 0, last) + delta, 0, last);
+    if (cursor == 0)
+        anchor.reset();
+    else
+        anchor = m_rowRefs[cursor];
     requestRedraw();
+}
+
+void TuiApp::cursorToTop()
+{
+    m_connCursor = 0;
+    m_connScroll = 0;
+    m_connAnchor.reset();
 }
 
 void TuiApp::openDetail()
 {
-    const int cursor = (m_view == View::Interfaces) ? m_ifaceCursor : m_connCursor;
-    if (cursor < 0 || cursor >= m_rowRefs.size())
+    const RowRef *ref = cursorRef();
+    if (!ref)
         return;
-    const RowRef &ref = m_rowRefs[cursor];
-    if (!ref.selectable || ref.key.isEmpty())
-        return;                           // group header / empty — nothing to inspect
-    m_detailKey      = ref.key;
-    m_detailView     = m_view;
-    m_detailGroupKey.clear();             // a per-flow / interface detail
-    m_detailGroupBy  = GroupBy::None;
-    m_overlay        = Overlay::Detail;
-    // Warm on-demand process details for the flow's pid (filled live on reply).
-    if (m_view == View::Connections && m_connAgg) {
-        for (const auto &r : (m_paused ? m_frozenConnRows : m_connAgg->rows()))
-            if (connectionKey(r) == m_detailKey) {
-                if (r.current.process.valid())
-                    ensureProcessDetails(r.current.process.pid);
-                break;
-            }
-    }
-    requestRedraw();
-}
-
-void TuiApp::openGroupDetail()
-{
-    // Enter on a group header → a group-info overlay (aggregate + the
-    // representative attribution; for a process group, on-demand exe/cmdline).
-    if (m_view != View::Connections || m_groupBy == GroupBy::None)
-        return;
-    const int cursor = m_connCursor;
-    if (cursor < 0 || cursor >= m_rowRefs.size() || !m_rowRefs[cursor].header)
-        return;
-    m_detailGroupKey = m_rowRefs[cursor].groupKey;
-    m_detailGroupBy  = m_groupBy;
-    m_detailView     = View::Connections;
-    m_overlay        = Overlay::Detail;
-    // For a process group, warm the representative pid's details.
-    if (m_groupBy == GroupBy::Process && m_connAgg) {
-        for (const auto &r : (m_paused ? m_frozenConnRows : m_connAgg->rows()))
-            if (groupKeyFor(m_groupBy, r.current) == m_detailGroupKey
-                && r.current.process.valid()) {
-                ensureProcessDetails(r.current.process.pid);
-                break;
-            }
+    m_detailRow     = *ref;
+    m_detailView    = m_view;
+    m_detailGroupBy = m_groupBy;
+    m_overlay       = Overlay::Detail;
+    m_infoScroll    = 0;
+    // Ask for the process details; they appear when the answer arrives.
+    if (m_view == View::Connections && m_connAgg
+        && (!ref->header || m_groupBy == GroupBy::Process)) {
+        for (const auto &r : (m_paused ? m_frozenConnRows : m_connAgg->rows())) {
+            const Connection &c = r.current;
+            if (ref->header ? groupKeyFor(m_groupBy, c) != ref->groupKey
+                            : c.flowKey() != ref->flow)
+                continue;
+            if (c.process.valid())
+                ensureProcessDetails(c.process.pid);
+            break;
+        }
     }
     requestRedraw();
 }
@@ -998,9 +1005,15 @@ void TuiApp::ensureProcessDetails(qint32 pid)
 {
     if (pid <= 0 || !m_requestDetails)
         return;
-    if (m_procDetails.contains(pid) || m_detailsRequested.contains(pid))
-        return;                           // cached or already in flight
-    m_detailsRequested.insert(pid);
+    // An exited process gets no answer, hence the time limit. Known details
+    // are shown meanwhile, but always asked for again: the process may have
+    // changed directory, or the pid its owner.
+    m_detailsRequested.removeIf([](const auto &it) {
+        return it.value().hasExpired(kDetailsTimeoutMs);
+    });
+    if (m_detailsRequested.contains(pid))
+        return;
+    m_detailsRequested[pid].start();
     m_requestDetails(pid);
 }
 
@@ -1008,6 +1021,8 @@ void TuiApp::onProcessDetails(const qiftop::backend::ProcessDetails &d)
 {
     if (d.pid <= 0)
         return;
+    if (m_procDetails.size() >= 256)
+        m_procDetails.clear();
     m_procDetails.insert(d.pid, d);
     m_detailsRequested.remove(d.pid);
     // Repaint if an overlay that could show these details is open.
@@ -1027,56 +1042,37 @@ void TuiApp::setAttributionEagernessRequester(std::function<void(QString)> fn)
 
 bool TuiApp::cursorOnHeader() const
 {
-    const int cursor = (m_view == View::Interfaces) ? m_ifaceCursor : m_connCursor;
-    return cursor >= 0 && cursor < m_rowRefs.size() && m_rowRefs[cursor].header;
+    const RowRef *ref = cursorRef();
+    return ref && ref->header;
 }
 
+// Grouping only exists in the Connections view. The "(unattributed)" bucket has
+// an EMPTY key, which is still a valid group: gate on the mode, not on the key.
 void TuiApp::collapseAtCursor()
 {
-    // Grouping only exists in the Connections view; the "(unattributed)" /
-    // "(no container)" bucket has an EMPTY group key, which is still a valid
-    // collapse target — so gate on the grouping mode, not on a non-empty key.
-    if (m_view != View::Connections || m_groupBy == GroupBy::None)
+    const RowRef *ref = cursorRef();
+    if (m_view != View::Connections || m_groupBy == GroupBy::None || !ref
+        || m_collapsedGroups.contains(ref->groupKey))
         return;
-    const int cursor = m_connCursor;
-    if (cursor < 0 || cursor >= m_rowRefs.size())
-        return;
-    const QString gk = m_rowRefs[cursor].groupKey;
-    if (m_collapsedGroups.contains(gk))
-        return;                               // already collapsed
-    m_collapsedGroups.insert(gk);
-    m_cursorTargetGroup = gk;                  // keep cursor on the folded header
-    m_cursorTargetValid = true;
+    m_collapsedGroups.insert(ref->groupKey);
+    m_connAnchor = RowRef{true, {}, {}, ref->groupKey};  // onto the folded header
     requestRedraw();
 }
 
 void TuiApp::expandAtCursor()
 {
-    if (m_view != View::Connections || m_groupBy == GroupBy::None)
-        return;
-    const int cursor = m_connCursor;
-    if (cursor < 0 || cursor >= m_rowRefs.size() || !m_rowRefs[cursor].header)
-        return;
-    if (m_collapsedGroups.remove(m_rowRefs[cursor].groupKey)) // no-op if expanded
+    if (cursorOnHeader() && m_collapsedGroups.remove(cursorRef()->groupKey))
         requestRedraw();
 }
 
 void TuiApp::toggleCollapseAtCursor()
 {
-    if (m_view != View::Connections || m_groupBy == GroupBy::None)
+    if (!cursorOnHeader())
         return;
-    const int cursor = m_connCursor;
-    if (cursor < 0 || cursor >= m_rowRefs.size() || !m_rowRefs[cursor].header)
-        return;
-    const QString gk = m_rowRefs[cursor].groupKey;
-    if (m_collapsedGroups.contains(gk)) {
-        m_collapsedGroups.remove(gk);
-    } else {
-        m_collapsedGroups.insert(gk);
-        m_cursorTargetGroup = gk;
-        m_cursorTargetValid = true;
-    }
-    requestRedraw();
+    if (m_collapsedGroups.contains(cursorRef()->groupKey))
+        expandAtCursor();
+    else
+        collapseAtCursor();
 }
 
 void TuiApp::flashMessage(const QString &msg)
@@ -1118,10 +1114,7 @@ void TuiApp::exportCurrentView(const QString &explicitPath)
         path = uniqueExportPath(iface ? QStringLiteral("qiftop-interfaces")
                                       : QStringLiteral("qiftop-connections"), stamp);
     } else {
-        path = explicitPath;
-        // Convenience: default to a .csv extension when the user omitted one.
-        if (!QFileInfo(path).fileName().contains(QLatin1Char('.')))
-            path += QStringLiteral(".csv");
+        path = expandedPath(explicitPath);
     }
 
     if (util::exporter::save(path, data, &err))
@@ -1139,6 +1132,7 @@ void TuiApp::promptExportFilename()
         m_view == View::Interfaces ? QStringLiteral("qiftop-interfaces")
                                    : QStringLiteral("qiftop-connections"), stamp);
     m_exportPrompt = true;
+    m_exportExisting.clear();
     requestRedraw();
 }
 
@@ -1152,24 +1146,36 @@ void TuiApp::handleExportKey(int key)
     case '\n':
     case '\r':
     case KEY_ENTER:
+        if (const QString typed = m_exportDraft.trimmed(); !typed.isEmpty()) {
+            const QString path = expandedPath(typed);
+            if (QFileInfo::exists(path) && path != m_exportExisting) {
+                m_exportExisting = path;     // warn once, see currentNotice()
+                break;
+            }
+            exportCurrentView(typed);
+        }
         m_exportPrompt = false;
-        if (!m_exportDraft.trimmed().isEmpty())
-            exportCurrentView(m_exportDraft.trimmed());
         m_exportDraft.clear();
+        break;
+    case 21: // Ctrl-U
+        m_exportDraft.clear();
+        m_exportExisting.clear();
         break;
     case KEY_BACKSPACE:
     case 127:
     case 8:
         if (!m_exportDraft.isEmpty())
             m_exportDraft.chop(1);
+        m_exportExisting.clear();
         break;
     case KEY_RESIZE:
         break;
     default:
         // Allow printable characters for a path/filename (incl. '/', '.', '-').
-        if (key >= 0x20 && key < 0x7f)
+        if (key >= 0x20 && key < 0x7f) {
             m_exportDraft.append(QChar(key));
-        else
+            m_exportExisting.clear();
+        } else
             return; // ignore, no repaint
         break;
     }
@@ -1184,30 +1190,16 @@ void TuiApp::handleDetailKey(int key)
     case 'j':
     case KEY_DOWN:
     case 'k':
-    case KEY_UP: {
+    case KEY_UP:
         moveCursor(key == 'j' || key == KEY_DOWN ? 1 : -1);
-        const int c = (m_view == View::Interfaces) ? m_ifaceCursor : m_connCursor;
-        if (c >= 0 && c < m_rowRefs.size() && m_rowRefs[c].selectable) {
-            if (m_rowRefs[c].header) {
-                // Landed on a group header → show the group-info window.
-                m_detailGroupKey = m_rowRefs[c].groupKey;
-                m_detailGroupBy  = m_groupBy;
-                m_detailKey.clear();
-            } else {
-                // Landed on a flow → show the per-flow inspector.
-                m_detailKey = m_rowRefs[c].key;
-                m_detailGroupKey.clear();
-                m_detailGroupBy = GroupBy::None;
-            }
-        }
+        openDetail();
         break;
-    }
     case KEY_RESIZE:
         break;
     default:
+        if (scrollInfo(key))
+            break;
         m_overlay = Overlay::None;        // Esc / Enter / q / l / any → close
-        m_detailGroupKey.clear();
-        m_detailGroupBy = GroupBy::None;
         break;
     }
     requestRedraw();
@@ -1222,7 +1214,7 @@ void TuiApp::commitFilter()
     m_filterExpr  = res.expr;
     m_filterText  = m_filterDraft.trimmed();
     m_filterEditing = false;
-    m_connScroll = 0;      // result set changed; start at the top
+    cursorToTop();         // result set changed
 }
 
 void TuiApp::handleFilterKey(int key)
@@ -1243,6 +1235,10 @@ void TuiApp::handleFilterKey(int key)
     case 8:
         if (!m_filterDraft.isEmpty())
             m_filterDraft.chop(1);
+        m_filterError.clear();
+        break;
+    case 21: // Ctrl-U
+        m_filterDraft.clear();
         m_filterError.clear();
         break;
     case KEY_RESIZE:
@@ -1266,6 +1262,7 @@ void TuiApp::applyAggregatorSettings()
     m_connAgg->setUdpAggregateByPeer(m_udpAggregate);
     m_connAgg->setRateSmoothingMs(m_smoothing ? 300 : 0);
     m_connAgg->setHostnameResolutionEnabled(m_dnsEnabled);
+    updateSmoothTimer();
 }
 
 void TuiApp::loadSettings()
@@ -1341,7 +1338,8 @@ void TuiApp::saveSettings() const
     }
     QSettings s;
     s.beginGroup(QStringLiteral("nqiftop"));
-    s.setValue(QStringLiteral("view"), int(m_view));
+    if (m_cliView != m_view)
+        s.setValue(QStringLiteral("view"), int(m_view));
     s.setValue(QStringLiteral("ifaceSortField"), columnIdToken(m_ifaceSortField));
     s.setValue(QStringLiteral("ifaceSortDesc"), m_ifaceSortDesc);
     s.setValue(QStringLiteral("connSortField"), columnIdToken(m_connSortField));
@@ -1354,10 +1352,12 @@ void TuiApp::saveSettings() const
     s.setValue(QStringLiteral("sortWithinGroups"), m_sortWithinGroups);
     s.setValue(QStringLiteral("showProcessColumn"), m_showProcessColumn);
     s.setValue(QStringLiteral("showContainerColumn"), m_showContainerColumn);
-    s.setValue(QStringLiteral("pollMs"), m_pollMs);
+    if (m_cliPollMs != m_pollMs)
+        s.setValue(QStringLiteral("pollMs"), m_pollMs);
     s.setValue(QStringLiteral("attributionEagerness"), m_attributionEagerness);
-    s.setValue(QStringLiteral("groupBy"), int(m_groupBy));
-    if (!m_themes.isEmpty())
+    if (m_cliGroup != m_groupBy)
+        s.setValue(QStringLiteral("groupBy"), int(m_groupBy));
+    if (!m_themes.isEmpty() && m_cliTheme != m_themeIdx)
         s.setValue(QStringLiteral("theme"), m_themes[m_themeIdx].name);
     s.endGroup();
 }
@@ -1430,9 +1430,8 @@ void TuiApp::buildSettingItems()
         [this] { return groupByName(m_groupBy); },
         [this](int dir) {
             const int n = static_cast<int>(GroupBy::Count);
-            m_groupBy = static_cast<GroupBy>(
-                (static_cast<int>(m_groupBy) + (dir >= 0 ? 1 : n - 1)) % n);
-            m_connScroll = 0;
+            setGroupBy(static_cast<GroupBy>(
+                (static_cast<int>(m_groupBy) + (dir >= 0 ? 1 : n - 1)) % n));
         }});
 
     // Poll interval — refresh cadence in ms (250-step, clamped 100..10000).
@@ -1441,7 +1440,10 @@ void TuiApp::buildSettingItems()
         QStringLiteral("Refresh cadence. ←/→ adjusts by 250 ms (100 ms – 10 s)."),
         [this] { return QStringLiteral("%1 ms").arg(m_pollMs); },
         [this](int dir) {
-            m_pollMs = std::clamp(m_pollMs + dir * 250, 100, 10000);
+            // Whole steps, so that 100 ms leads back to 250, 500, …
+            const int next = dir > 0 ? (m_pollMs / 250 + 1) * 250
+                                     : ((m_pollMs + 249) / 250 - 1) * 250;
+            m_pollMs = std::clamp(next, 100, 10000);
             applyPollInterval();
         }});
 
@@ -1684,8 +1686,88 @@ void TuiApp::handleInfoKey(int key)
         requestRedraw();
         return;
     }
-    m_overlay = Overlay::None;
+    if (key == 'j' || key == KEY_DOWN || key == 'k' || key == KEY_UP) {
+        const int d = key == 'j' || key == KEY_DOWN ? 1 : -1;
+        m_infoScroll = std::clamp(m_infoScroll + d, 0,
+                                  m_screen ? m_screen->modalMaxScroll() : 0);
+    } else if (!scrollInfo(key)) {
+        m_overlay = Overlay::None;
+    }
     requestRedraw();
+}
+
+bool TuiApp::scrollInfo(int key)
+{
+    const int max  = m_screen ? m_screen->modalMaxScroll() : 0;
+    const int page = m_screen ? m_screen->modalPage() : 1;
+    switch (key) {
+    case KEY_NPAGE: case ' ': case 6: m_infoScroll += page; break;
+    case KEY_PPAGE: case 2:           m_infoScroll -= page; break;
+    case KEY_HOME:                    m_infoScroll = 0;     break;
+    case KEY_END: case 'G':           m_infoScroll = max;   break;
+    default: return false;
+    }
+    m_infoScroll = std::clamp(m_infoScroll, 0, max);
+    return max > 0 || key != ' ';     // nothing to page through: Space closes
+}
+
+void TuiApp::setView(View v)
+{
+    if (m_view == v)
+        return;
+    m_view = v;
+    updateSmoothTimer();
+}
+
+void TuiApp::setGroupBy(GroupBy g)
+{
+    m_groupBy = g;
+    m_collapsedGroups.clear();        // group keys differ per mode
+    cursorToTop();
+}
+
+void TuiApp::updateSmoothTimer()
+{
+    if (!m_smoothTimer)
+        return;
+    const bool run = m_smoothing && !m_paused && m_view == View::Connections;
+    if (run != m_smoothTimer->isActive())
+        run ? m_smoothTimer->start() : m_smoothTimer->stop();
+}
+
+void TuiApp::setNotice(QString &slot, const QString &text)
+{
+    if (slot == text)
+        return;
+    slot = text;
+    requestRedraw();
+}
+
+QString TuiApp::currentNotice() const
+{
+    if (m_filterEditing && !m_filterError.isEmpty())
+        return m_filterError;
+    if (m_exportPrompt && !m_exportExisting.isEmpty())
+        return QStringLiteral("The file exists. Enter again overwrites it.");
+    if (!m_sourceNotice.isEmpty())
+        return m_sourceNotice;
+    if (m_view != View::Connections)
+        return {};
+    return !m_permissionNotice.isEmpty() ? m_permissionNotice : m_accountingNotice;
+}
+
+int TuiApp::bodyHeight() const
+{
+    return m_screen ? m_screen->bodyHeight(!currentNotice().isEmpty()) : 0;
+}
+
+const qiftop::backend::ProcessDetails *TuiApp::detailsFor(const Connection &c) const
+{
+    if (!c.process.valid())
+        return nullptr;
+    const auto it = m_procDetails.constFind(c.process.pid);
+    // Another name: the pid has been reused (or the process called exec).
+    return it != m_procDetails.constEnd() && it->comm == c.process.comm ? &*it : nullptr;
 }
 
 } // namespace qiftop::tui

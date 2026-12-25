@@ -81,6 +81,8 @@ public:
     QHash<qint32, int> chainCalls;
     qiftop::backend::ResolverTuning lastTuning;
     int tuningApplied = 0;
+    bool active = true;
+    void setActive(bool on) override { active = on; }
 
 private:
     QHash<quint16, qint32> m_pidByLocalPort;
@@ -300,6 +302,25 @@ private slots:
         QVERIFY(caps.contains(QStringLiteral("on-demand-process-details")));
     }
 
+    // A client that starts after the denial must learn of it too.
+    void permissionDeniedIsRepeatedUntilOver()
+    {
+        qiftop::tests::FakeConnectionMonitor monitor;
+        qiftop::agent::ConnectionsService service(&monitor);
+        QSignalSpy denied(&service, &qiftop::agent::ConnectionsService::PermissionDenied);
+        emit monitor.permissionDenied(QStringLiteral("no"));
+        QCOMPARE(denied.count(), 1);
+        (void)service.GetConnections();
+        QCOMPARE(denied.count(), 2);
+        QCOMPARE(denied.last().at(0).toString(), QStringLiteral("no"));
+
+        Connection c;
+        c.proto = L4Proto::Tcp;
+        emit monitor.connectionsUpdated({c}, 1);
+        (void)service.GetConnections();
+        QCOMPARE(denied.count(), 2);
+    }
+
     void attributionEagernessSurfaceMirrorsHintManager()
     {
         using Eagerness = qiftop::backend::AttributionEagerness;
@@ -329,11 +350,16 @@ private slots:
         QCOMPARE(resolver.tuningApplied, 1);
         QCOMPARE(resolver.lastTuning, qiftop::backend::eagerResolverTuning());
 
-        // Lowering to off re-tunes again to the off preset (resolver is
-        // re-tuned, never torn down — that's the runtime-off semantics).
+        // Off stops the resolver's background work and nobody asks it anything
+        // any more; it is never torn down.
+        resolver.mapPortToProcess(50000, {.pid = 5, .comm = QStringLiteral("x")});
+        monitor.emitSnapshot({makeFlow(50000, 1)});
+        QCOMPARE(service.GetConnections().front().pid, quint32(5));
         QVERIFY(mgr.setHint(QStringLiteral(":1.99"), Eagerness::Off));
         QCOMPARE(service.attributionEagerness(), QStringLiteral("off"));
-        QCOMPARE(resolver.lastTuning, qiftop::backend::offResolverTuning());
+        QVERIFY(!resolver.active);
+        monitor.emitSnapshot({makeFlow(50000, 1)});
+        QCOMPARE(service.GetConnections().front().pid, quint32(0));
 
         // The method itself always returns the current effective mode. An
         // in-process call has no bus sender, so it records nothing — but the
@@ -343,6 +369,37 @@ private slots:
         QCOMPARE(service.SetDesiredAttributionEagerness(QStringLiteral("garbage")),
                  QStringLiteral("off"));
         QCOMPARE(resolver.tuningApplied, before);
+    }
+
+    // The admin's explicit intervals outrank the preset a client switches to.
+    void refreshOverridesSurviveEagernessChange()
+    {
+        using Eagerness = qiftop::backend::AttributionEagerness;
+        qiftop::tests::FakeConnectionMonitor monitor;
+        qiftop::agent::ConnectionsService service(&monitor);
+        FakeResolver resolver;
+        service.setProcessResolver(&resolver, false);
+        service.setRefreshOverrides(3000, 60'000);
+        qiftop::agent::AttributionHintManager mgr(Eagerness::Balanced, 10'000);
+        service.setAttributionHintManager(&mgr);
+        QVERIFY(mgr.setHint(QStringLiteral(":1.1"), Eagerness::Eager));
+        QCOMPARE(resolver.lastTuning.cacheRefreshMs, 3000);
+        QCOMPARE(resolver.lastTuning.netnsRefreshMs, 60'000);
+    }
+
+    // A flow nobody owns gets one round of retries, not one per snapshot.
+    void weakFlowIsEnqueuedOnce()
+    {
+        qiftop::tests::FakeConnectionMonitor monitor;
+        qiftop::agent::ConnectionsService service(&monitor);
+        FakeDeepWorker worker;
+        service.setDeepWorker(&worker);
+        for (int i = 0; i < 3; ++i)
+            monitor.emitSnapshot({makeWeakLocalFlow(40000, 500)});
+        QCOMPARE(worker.enqueued.size(), 1);
+        monitor.emitSnapshot({});                              // gone...
+        monitor.emitSnapshot({makeWeakLocalFlow(40000, 500)}); // ...and new
+        QCOMPARE(worker.enqueued.size(), 2);
     }
 
     void deepWorkerEnqueuesWeakFlowsAndPatchesOnRefine()

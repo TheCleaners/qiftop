@@ -24,6 +24,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QTimer>
 
 #include <cstdio>
 
@@ -55,6 +56,8 @@ int main(int argc, char **argv)
                      agg,     &InterfaceAggregator::updateStats);
 
     const auto emitSnapshot = [agg, once, &app] {
+        if (once && !agg->hasRates())
+            return;     // rates need two samples
         QJsonArray ifaces;
         for (const InterfaceAggregator::Row &r : agg->rows()) {
             ifaces.append(QJsonObject{
@@ -82,8 +85,16 @@ int main(int argc, char **argv)
     QObject::connect(agg, &InterfaceAggregator::rowsChanged, &app,
                      [emitSnapshot](int, int) { emitSnapshot(); });
 
-    monitor->setPollIntervalMs(1000);
+    constexpr int intervalMs = 1000;
+    monitor->setDesiredIntervalMs(intervalMs);
     monitor->start();
+
+    // The agent stops polling when nobody asks for data for a while (60 s by
+    // default) and forgets the interval after 10 s, so keep asking.
+    auto *heartbeat = new QTimer(&app);
+    QObject::connect(heartbeat, &QTimer::timeout, monitor,
+                     [monitor] { monitor->setDesiredIntervalMs(intervalMs); });
+    heartbeat->start(4000);
 
     return app.exec();
 }

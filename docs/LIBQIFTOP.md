@@ -1,6 +1,6 @@
 # libqiftop — the qiftop data facility
 
-`libqiftop` is the Qt6::Core-only shared library that carries everything
+`libqiftop` is the shared library (Qt Core, Network and DBus) that carries everything
 qiftop knows about network traffic *except the GUI*. It exists so the same
 data plane can feed many frontends and tools — not just the Qt app.
 
@@ -30,9 +30,15 @@ a daemon). `qiftop` (GUI) and `qiftop-agent` both link it.
 
 * **Source** — `DBus{Network,Connection}Monitor` subscribe to the agent's
   `org.qiftop.NetworkAgent1` signals and re-emit `statsUpdated` /
-  `connectionsUpdated`. (The privileged in-process capture path —
-  `backend/linux` — is *not* shipped in the lib; consumers stream from the
-  agent. That keeps libqiftop unprivileged and platform-agnostic.)
+  `connectionsUpdated`, with the time the counters were read, which the
+  aggregators use for rates. Connect the signal straight to the aggregator slot
+  (or forward both arguments), and check `hasRates()` before trusting a rate:
+  it is false until two snapshots could be compared.
+  Call `setDesiredIntervalMs()` again every few seconds (the examples use 4 s):
+  the agent forgets the interval after 10 s and pauses after 60 s without calls.
+  (The library binary also contains the in-process capture code the frontends
+  fall back to, hence its libnl / libnetfilter_conntrack / libbpf dependencies;
+  its headers aren't installed. Consumers stream from the agent.)
   `DBusConnectionMonitor` also re-emits the agent's deep-pass
   `AttributionChanged` patches on `connectionsAttributionRefined` (an
   attribution-only delta — feed it to the aggregator, never into rate math),

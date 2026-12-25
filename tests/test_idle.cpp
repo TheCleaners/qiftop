@@ -188,6 +188,18 @@ private slots:
         QCOMPARE(idle.currentIntervalMs(), cfg.activeIntervalMs);
     }
 
+    // idle.timeout_secs=0 is documented as "never pause"; the schedule's last
+    // window must not pause either.
+    void zeroTimeoutNeverPauses()
+    {
+        FakeNet net; FakeConn conn;
+        auto cfg = fastConfig();
+        cfg.idleTimeoutMs = 0;
+        qiftop::agent::IdleManager idle(&net, &conn, cfg);
+        QTest::qWait(1200); // past every window, including one evaluation
+        QCOMPARE(idle.currentIntervalMs(), cfg.slow2IntervalMs);
+    }
+
     void nameOwnerChangedDropsHint()
     {
         FakeNet net; FakeConn conn;

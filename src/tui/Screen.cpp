@@ -10,33 +10,11 @@
 // ncurses last: it defines lower-case macros (erase, move, refresh, timeout…)
 // that would clash with Qt/STL identifiers if included before them.
 #include "tui/Curses.h"
+#include "tui/KeyDecoder.h"
 
 namespace qiftop::tui {
 
 namespace {
-
-constexpr int kSep       = 2;   // gap between columns
-constexpr int kNumColCap = 13;  // max width for a numeric column
-
-// Truncate/pad `text` to exactly `width` display cells (approx: 1 cell per
-// QChar, which holds for our mostly-ASCII content + the single → glyph).
-QString fitCell(const QString &text, int width, bool rightAlign)
-{
-    if (width <= 0)
-        return {};
-    QString t = text;
-    if (t.size() > width) {
-        if (width >= 1)
-            t = t.left(width - 1) + QChar(0x2026); // …
-        else
-            t = t.left(width);
-    }
-    const int pad = width - t.size();
-    if (pad <= 0)
-        return t;
-    const QString spaces(pad, QLatin1Char(' '));
-    return rightAlign ? spaces + t : t + spaces;
-}
 
 // Map the backend-agnostic attr bits to ncurses A_* attributes.
 long ncursesAttr(int bits)
@@ -69,7 +47,7 @@ std::wstring toWide(const QString &s)
 // add_wch/addwstr is portable across ncurses and BSD curses.
 void putAt(int y, int x, const QString &s)
 {
-    const std::wstring w = toWide(s);
+    const std::wstring w = toWide(printable(s));
     mvaddwstr(y, x, w.c_str());
 }
 
@@ -80,6 +58,7 @@ void putLine(int y, const QString &s)
 
 } // namespace
 
+Screen::Screen() : m_keys(std::make_unique<KeyDecoder>()) {}
 Screen::~Screen() { shutdown(); }
 
 void Screen::init()
@@ -106,7 +85,8 @@ void Screen::init()
     nodelay(stdscr, TRUE);
     keypad(stdscr, TRUE);
     curs_set(0);
-    if (has_colors()) {
+    // https://no-color.org
+    if (has_colors() && qEnvironmentVariableIsEmpty("NO_COLOR")) {
         start_color();
         use_default_colors();
         m_hasColor = true;
@@ -186,63 +166,10 @@ long Screen::attrFor(Role r) const
 int Screen::rows() const { return m_active ? getmaxy(stdscr) : 0; }
 int Screen::cols() const { return m_active ? getmaxx(stdscr) : 0; }
 
-int Screen::bodyHeight() const
+int Screen::bodyHeight(bool notice) const
 {
-    const int h = rows() - 3; // title bar + menu bar + column header
+    const int h = rows() - 3 - (notice ? 1 : 0); // title bar, menu bar, column header
     return h > 0 ? h : 0;
-}
-
-void Screen::feedInput(const char *data, int len)
-{
-    if (data && len > 0)
-        m_inbuf.append(data, len);
-}
-
-int Screen::pollKey()
-{
-    if (m_inbuf.isEmpty())
-        return ERR;
-
-    const auto u = [&](int i) { return static_cast<unsigned char>(m_inbuf[i]); };
-    const unsigned char c = u(0);
-
-    // Non-escape byte: return it as-is (handleKey deals with raw bytes like
-    // 'q', Tab=9, Enter=10/13, Backspace=8/127).
-    if (c != 27) {
-        m_inbuf.remove(0, 1);
-        return c;
-    }
-
-    // ESC: could be a lone Escape key or the start of a CSI/SS3 sequence.
-    // Because we decode from a buffer filled per read() burst, a complete
-    // sequence normally arrives together; if only ESC is buffered, treat it as
-    // the Escape key (matches the previous wgetch behaviour).
-    if (m_inbuf.size() == 1) {
-        m_inbuf.remove(0, 1);
-        return 27;
-    }
-    const unsigned char b1 = u(1);
-    if (b1 != '[' && b1 != 'O') {
-        // ESC + some other byte (e.g. Alt-key): surface ESC, keep the rest.
-        m_inbuf.remove(0, 1);
-        return 27;
-    }
-    if (m_inbuf.size() < 3)
-        return ERR;                    // incomplete CSI/SS3; wait for more bytes
-    const unsigned char b2 = u(2);
-    switch (b2) {
-    case 'A': m_inbuf.remove(0, 3); return KEY_UP;
-    case 'B': m_inbuf.remove(0, 3); return KEY_DOWN;
-    case 'C': m_inbuf.remove(0, 3); return KEY_RIGHT;
-    case 'D': m_inbuf.remove(0, 3); return KEY_LEFT;
-    case 'H': m_inbuf.remove(0, 3); return KEY_HOME;
-    case 'F': m_inbuf.remove(0, 3); return KEY_END;
-    case '5': if (m_inbuf.size() < 4) return ERR; m_inbuf.remove(0, 4); return KEY_PPAGE; // ESC [ 5 ~
-    case '6': if (m_inbuf.size() < 4) return ERR; m_inbuf.remove(0, 4); return KEY_NPAGE; // ESC [ 6 ~
-    case '1': if (m_inbuf.size() < 4) return ERR; m_inbuf.remove(0, 4); return KEY_HOME;  // ESC [ 1 ~
-    case '4': if (m_inbuf.size() < 4) return ERR; m_inbuf.remove(0, 4); return KEY_END;   // ESC [ 4 ~
-    default:  m_inbuf.remove(0, 3); return ERR;                                           // unknown; drop
-    }
 }
 
 void Screen::render(const Frame &f)
@@ -253,7 +180,8 @@ void Screen::render(const Frame &f)
 
     const int width = cols();
     const int height = rows();
-    if (width < 1 || height < 3) {
+    if (width < 20 || height < 4) {
+        putAt(0, 0, fitCell(QStringLiteral("Window too small"), width));
         refresh();
         return;
     }
@@ -274,92 +202,77 @@ void Screen::render(const Frame &f)
             // Active tab pops; inactive tabs blend into the title bar.
             attrset(attrFor(i == f.activeTab ? Role::TabActive : Role::TitleBar));
             putAt(0, x, label);
-            x += label.size() + 1;
+            x += cellWidth(label) + 1;
         }
-        const QString src = f.sourceLabel;
-        const int sx = width - src.size() - 1;
-        if (sx > x) {
+        for (const QString &text : f.summary) {
+            const int sx = width - cellWidth(text) - 1;
+            if (sx < x)
+                continue;            // try the next, shorter one
             attrset(attrFor(Role::TitleBar));
-            putAt(0, sx, src);
+            putAt(0, sx, text);
+            break;
         }
         attrset(A_NORMAL);
     }
 
     // --- line 1: menu / key-help bar (UI chrome) ---
     fillLine(1, Role::Footer);
-    if (!f.footerHints.isEmpty()) {
+    if (!f.inputPrompt.isEmpty()) {
+        const int room = std::max(1, width - cellWidth(f.inputPrompt) - 3);
+        QString text = f.input;
+        while (cellWidth(text) > room)
+            text.remove(0, text.size() > 1 && text[0].isHighSurrogate() ? 2 : 1);
+        QString line = QStringLiteral(" %1%2\u2588").arg(f.inputPrompt, text);
+        if (cellWidth(line) + 3 + cellWidth(f.inputHint) < width)
+            line += QStringLiteral("   ") + f.inputHint;
+        attrset(attrFor(Role::Footer));
+        putAt(1, 0, fitCell(line, width));
+        attrset(A_NORMAL);
+    } else if (!f.footerHints.isEmpty()) {
         // Structured menu bar: each key glyph pops in the MenuKey colour, its
         // label follows in the Footer colour, items separated by " · ". Stops
         // cleanly at the right edge.
         int x = 1;
         for (int i = 0; i < f.footerHints.size(); ++i) {
             const KeyHint &h = f.footerHints[i];
-            if (x + h.key.size() + 1 >= width)
-                break;
+            const int need = cellWidth(h.key) + (h.desc.isEmpty() ? 0 : 1 + cellWidth(h.desc));
+            if (i > 0 && x + need > width)
+                break;                 // whole hints only
             attrset(attrFor(Role::MenuKey));
             putAt(1, x, h.key);
-            x += h.key.size();
+            x += cellWidth(h.key);
             QString lbl = h.desc.isEmpty() ? QStringLiteral(" ")
                                            : QStringLiteral(" %1").arg(h.desc);
             if (i + 1 < f.footerHints.size())
                 lbl += QStringLiteral(" \u00b7 "); // middle dot separator
-            if (x + lbl.size() > width)
-                lbl = lbl.left(width - x);
+            if (x + cellWidth(lbl) > width)
+                lbl = lbl.left(prefixForCells(lbl, std::max(0, width - x)));
             attrset(attrFor(Role::Footer));
             putAt(1, x, lbl);
-            x += lbl.size();
+            x += cellWidth(lbl);
         }
         attrset(A_NORMAL);
     } else {
         attrset(attrFor(Role::Footer));
-        putAt(1, 0, fitCell(f.footer, width, false));
+        putAt(1, 0, fitCell(f.footer, width));
         attrset(A_NORMAL);
     }
 
-    // --- column widths ---
-    // NOTE (PERF #12 coupling): TuiApp formats cells only for the visible
-    // scroll window; off-screen f.rows entries are empty placeholders. The
-    // content-based natural-width scan below therefore must only run for
-    // columns that are NOT data-sized — and today every column except the
-    // flexible col 0 has a fixed width (numeric rate/total columns plus the
-    // fixed-width Process / Container text columns), so the scan never actually
-    // executes. If a future flex (fixedWidth==0) column at index >= 1 is added,
-    // its width would be derived from the visible rows only (and could jitter on
-    // scroll); size such a column from the aggregator, not from f.rows.
+    // --- columns (laid out by TuiApp, see layoutColumns) ---
     const QList<Column> &cols = f.columns;
-    const int n = static_cast<int>(cols.size());
-    QList<int> w(n, 0);
-    int fixedSum = 0;
-    for (int c = 1; c < n; ++c) {
-        if (cols[c].fixedWidth > 0) {
-            w[c] = cols[c].fixedWidth;
-        } else {
-            int natural = cols[c].title.size();
-            for (const QStringList &row : f.rows)
-                if (c < row.size())
-                    natural = std::max(natural, static_cast<int>(row[c].size()));
-            w[c] = std::min(natural, kNumColCap);
-        }
-        fixedSum += w[c];
-    }
-    // Flow / Interface (col 0) flexes to fill the rest, but never below 4. When
-    // a wide optional column set + fixed columns overflow a narrow terminal,
-    // the flex floor can push the assembled line past `width`; rowText() clips
-    // the final line so it truncates at the right edge instead of wrapping and
-    // garbling the layout.
-    w[0] = width - fixedSum - kSep * (n - 1);
-    w[0] = std::max(w[0], 4);
+    const QList<int> &w = f.colWidths;
+    const int n = static_cast<int>(std::min(cols.size(), w.size()));
 
     const auto rowText = [&](const QStringList &cells) {
         QString line;
         for (int c = 0; c < n; ++c) {
-            if (c > 0)
-                line += QString(kSep, QLatin1Char(' '));
+            if (w[c] <= 0)
+                continue;
+            if (!line.isEmpty())
+                line += QString(kColumnGap, QLatin1Char(' '));
             const QString cell = c < cells.size() ? cells[c] : QString();
             line += fitCell(cell, w[c], cols[c].rightAlign);
         }
-        if (line.size() > width)            // clip to the terminal's right edge
-            line.truncate(width);
         return line;
     };
 
@@ -378,7 +291,7 @@ void Screen::render(const Frame &f)
     }
 
     // --- body (starts at line 3: title bar, menu bar, header above) ---
-    const int body = bodyHeight();
+    const int body = bodyHeight(!f.notice.isEmpty());
     const int total = static_cast<int>(f.rows.size());
     const bool showMore = body > 1 && (f.scrollOffset + body) < total;
     const int dataLines = showMore ? body - 1 : body;
@@ -417,6 +330,20 @@ void Screen::render(const Frame &f)
         attrset(A_NORMAL);
     }
 
+    if (total == 0 && body > 0 && !f.emptyText.isEmpty()) {
+        attrset(attrFor(Role::Normal));
+        const QStringList lines = wrapToWidth(f.emptyText, std::max(10, width - 4));
+        for (int i = 0; i < lines.size() && 1 + i < body; ++i)
+            putAt(4 + i, 2, lines[i]);
+        attrset(A_NORMAL);
+    }
+    if (!f.notice.isEmpty()) {
+        attrset(attrFor(Role::Accent) | A_REVERSE);
+        // The last cell stays free: writing it scrolls some terminals.
+        putAt(height - 1, 0, fitCell(QStringLiteral(" ! ") + f.notice, width - 1));
+        attrset(A_NORMAL);
+    }
+
     // --- modal panel (drawn last, on top of everything) ---
     if (f.modal.visible)
         renderModal(f.modal);
@@ -424,22 +351,26 @@ void Screen::render(const Frame &f)
     refresh();
 }
 
-void Screen::renderModal(const ModalPanel &s) const
+void Screen::renderModal(const ModalPanel &s)
 {
     if (!m_active)
         return;
     const int W = cols();
     const int H = rows();
-    if (W < 20 || H < 8)
+    if (W < 30 || H < 8) {
+        attrset(attrFor(Role::Accent) | A_REVERSE);
+        putAt(H - 1, 0, fitCell(QStringLiteral(" Enlarge the window to see this panel (Esc closes it)"), W - 1));
+        attrset(A_NORMAL);
         return;
+    }
 
     // Widest "label   value" line, plus the help/title/footer, bounds the box.
-    int contentW = s.title.size();
+    int contentW = cellWidth(s.title) + 2;
     for (const SettingRow &it : s.items)
-        contentW = std::max<int>(contentW, it.label.size() + 3 + it.value.size());
+        contentW = std::max<int>(contentW, cellWidth(it.label) + 5 + cellWidth(it.value));
     for (const SettingRow &it : s.items)
-        contentW = std::max<int>(contentW, it.help.size());
-    contentW = std::max<int>(contentW, s.footer.size());
+        contentW = std::max<int>(contentW, cellWidth(it.help));
+    contentW = std::max<int>(contentW, cellWidth(s.footer));
 
     const int innerW = std::min(W - 4, std::max(40, contentW));
     const int boxW   = innerW + 2;                       // + side borders
@@ -459,7 +390,7 @@ void Screen::renderModal(const ModalPanel &s) const
         int maxLabel = 0;
         for (const SettingRow &it : s.items)
             if (!it.value.isEmpty())
-                maxLabel = std::max<int>(maxLabel, it.label.size());
+                maxLabel = std::max<int>(maxLabel, cellWidth(it.label));
         constexpr int kIndent = 2, kGutter = 2;
         labelColW = kIndent + std::min(maxLabel, innerW / 2) + kGutter;
         const int valueColW = std::max(8, innerW - labelColW);
@@ -477,9 +408,22 @@ void Screen::renderModal(const ModalPanel &s) const
 
     // Inner content rows (between the borders): blank, N content lines, blank,
     // [help (selectable only)], footer. The title lives in the top border.
-    const int helpLines = s.selectable ? 1 : 0;
+    // Help wraps rather than being cut: reserve room for the longest one, so
+    // the box doesn't change size while moving through the list.
+    int helpLines = 0;
+    if (s.selectable)
+        for (const SettingRow &it : s.items)
+            helpLines = std::max<int>(helpLines, wrapToWidth(it.help, innerW).size());
     const int contentLines = s.selectable ? int(s.items.size()) : int(vlines.size());
-    const int innerH = 1 + contentLines + 1 + helpLines + 1;
+    // More than fits: give up the blank lines, then scroll.
+    const int pad = contentLines + helpLines + 5 <= H ? 1 : 0;
+    const int visibleLines = std::clamp(H - 3 - helpLines - 2 * pad, 1, std::max(1, contentLines));
+    const int maxScroll = std::max(0, contentLines - visibleLines);
+    const int first = s.selectable ? std::clamp(s.selected - visibleLines + 1, 0, maxScroll)
+                                   : std::clamp(s.scroll, 0, maxScroll);
+    m_modalMaxScroll = s.selectable ? 0 : maxScroll;
+    m_modalPage      = std::max(1, visibleLines - 1);
+    const int innerH = visibleLines + 2 * pad + helpLines + 1;
     const int boxH   = innerH + 2;
     const int x0 = (W - boxW) / 2;
     const int y0 = std::max(0, (H - boxH) / 2);
@@ -495,18 +439,8 @@ void Screen::renderModal(const ModalPanel &s) const
         putAt(y, x0, line);
         attrset(A_NORMAL);
     };
-    const auto put = [&](int y, const QString &text, long a, bool center) {
-        QString inner = text;
-        if (inner.size() > innerW)
-            inner = inner.left(innerW - 1) + QChar(0x2026);
-        const int pad = innerW - inner.size();
-        QString body;
-        if (center) {
-            const int l = pad / 2;
-            body = QString(l, QLatin1Char(' ')) + inner + QString(pad - l, QLatin1Char(' '));
-        } else {
-            body = inner + QString(pad, QLatin1Char(' '));
-        }
+    const auto put = [&](int y, const QString &text, long a) {
+        const QString body = fitCell(text, innerW);
         attrset(border);
         mvaddwstr(y, x0, L"\u2502"); // │ left border
         attrset(a);
@@ -521,8 +455,9 @@ void Screen::renderModal(const ModalPanel &s) const
     {
         QString top = QStringLiteral("\u250c"); // ┌
         QString title = QStringLiteral(" %1 ").arg(s.title);
-        int dashes = boxW - 2 - title.size();
-        if (dashes < 0) { title = title.left(boxW - 2); dashes = 0; }
+        if (cellWidth(title) > boxW - 2)
+            title = fitCell(title, boxW - 2);
+        const int dashes = boxW - 2 - cellWidth(title);
         const int left = dashes / 2;
         top += QString(left, QChar(0x2500));
         top += title;
@@ -533,16 +468,18 @@ void Screen::renderModal(const ModalPanel &s) const
         attrset(A_NORMAL);
     }
     ++y;
-    put(y++, QString(), normal, false);                   // blank
+    if (pad)
+        put(y++, QString(), normal);
     if (!s.selectable) {
         // Read-only info panel: render the wrapped definition-list lines. The
         // label column is drawn in the Accent role (bold/colour) so field
         // names stand out; continuation lines are indented under the value.
         const long labelAttr = attrFor(Role::Accent);
-        for (const VLine &vl : vlines) {
+        for (int i = first; i < first + visibleLines && i < vlines.size(); ++i) {
+            const VLine &vl = vlines[i];
             if (vl.value.isEmpty() && vl.labelStart) {
                 // Heading / pre-formatted line — whole line in Accent.
-                put(y, QStringLiteral("  ") + vl.label, labelAttr, false);
+                put(y, QStringLiteral("  ") + vl.label, labelAttr);
                 ++y;
                 continue;
             }
@@ -551,12 +488,12 @@ void Screen::renderModal(const ModalPanel &s) const
                 row += vl.label;
             // Pad to the value column; if a label is unexpectedly wider than
             // the column, still keep one space so it never touches the value.
-            if (row.size() < labelColW)
-                row += QString(labelColW - row.size(), QLatin1Char(' '));
+            if (cellWidth(row) < labelColW)
+                row += QString(labelColW - cellWidth(row), QLatin1Char(' '));
             else if (!vl.value.isEmpty())
                 row += QLatin1Char(' ');
             row += vl.value;
-            put(y, row, normal, false);
+            put(y, row, normal);
             // Overpaint the label span (first line of an item only) in Accent.
             if (vl.labelStart && !vl.label.isEmpty()) {
                 attrset(labelAttr);
@@ -566,29 +503,36 @@ void Screen::renderModal(const ModalPanel &s) const
             ++y;
         }
     } else
-    for (int i = 0; i < s.items.size(); ++i) {
+    for (int i = first; i < first + visibleLines && i < s.items.size(); ++i) {
         const SettingRow &it = s.items[i];
         const bool selected = (i == s.selected);
         const QString marker = selected ? QStringLiteral("\u25b8 ") : QStringLiteral("  "); // ▸
         // "▸ Label" left, "[value]" right.
         const QString value = QStringLiteral("[%1]").arg(it.value);
         QString row = marker + it.label;
-        const int gap = innerW - row.size() - value.size();
+        const int gap = innerW - cellWidth(row) - cellWidth(value);
         if (gap > 0)
             row += QString(gap, QLatin1Char(' '));
         row += value;
-        put(y++, row, selected ? sel : normal, false);
+        put(y++, row, selected ? sel : normal);
     }
-    put(y++, QString(), normal, false);                   // blank
+    if (pad)
+        put(y++, QString(), normal);
     // Help line for the selected item (selectable panels only).
     if (s.selectable) {
         const QString h = (s.selected >= 0 && s.selected < s.items.size())
                                ? s.items[s.selected].help
                                : QString();
-        put(y++, h, help, false);
+        const QStringList lines = wrapToWidth(h, innerW);
+        for (int i = 0; i < helpLines; ++i)
+            put(y++, i < lines.size() ? lines[i] : QString(), help);
     }
     // Footer key hints.
-    put(y++, s.footer, help, false);
+    QString footer = s.footer;
+    if (m_modalMaxScroll > 0)
+        footer = QStringLiteral("PgUp/PgDn scroll (%1\u2013%2 of %3) \u00b7 ")
+                     .arg(first + 1).arg(first + visibleLines).arg(contentLines) + footer;
+    put(y++, footer, help);
     // Bottom border.
     borderRow(y, QChar(0x2500));
     // Redraw bottom corners over the filled line.

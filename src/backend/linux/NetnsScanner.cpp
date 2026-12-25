@@ -12,6 +12,7 @@
 #include <QHash>
 #include <QHostAddress>
 #include <QObject>
+#include <QScopeGuard>
 #include <QThread>
 #include <QTimer>
 
@@ -160,14 +161,18 @@ private slots:
     {
         if (m_stop && m_stop->load()) return;
         if (m_anchorFd < 0)            return;
-
-        // Pick up any runtime re-tune (setTuning publishes to the atomic on
-        // the agent main thread; we own the QTimer so we re-arm it here).
-        if (m_timer) {
-            const int want = m_owner->m_refreshIntervalMs.load();
-            if (m_timer->interval() != want)
-                m_timer->setInterval(want);
+        if (!m_owner->m_active.load()) { // idle, or attribution switched off
+            m_timer->stop();
+            return;
         }
+        QElapsedTimer cost;
+        cost.start();
+        const auto pace = qScopeGuard([&] {
+            // Never spend more than ~1/5 of the time scanning.
+            const int want = std::max<int>(m_owner->m_refreshIntervalMs.load(),
+                                           int(std::min<qint64>(5 * cost.elapsed(), 60'000)));
+            m_timer->start(want);
+        });
 
         // 1) Walk /proc once, grouping pids by netns inode. The first pid
         //    in each bucket remains the representative used for setns().
@@ -429,9 +434,17 @@ void NetnsScanner::setTuning(const ResolverTuning &tuning)
     m_refreshIntervalMs.store(safeRefreshIntervalMs(tuning.netnsRefreshMs));
 }
 
+void NetnsScanner::setActive(bool active)
+{
+    if (m_active.exchange(active) == active || !active)
+        return; // the worker stops its own timer at the next tick
+    if (m_ready && m_worker)
+        QMetaObject::invokeMethod(m_worker, "tick", Qt::QueuedConnection);
+}
+
 void NetnsScanner::requestDeepScan()
 {
-    if (!m_ready || m_worker == nullptr)
+    if (!m_ready || m_worker == nullptr || !m_active.load())
         return;
 
     // Rate-limit so a burst of unresolved top-talkers can't storm the scanner
@@ -525,10 +538,10 @@ qint32 NetnsScanner::resolvePid(const Connection &flow)
                                                      : quint8{0});
     if (proto == 0) return 0;
 
+    const Endpoint &local  = flow.socketLocal();
+    const Endpoint &remote = flow.socketRemote();
     const QByteArray key = sockdiag::makeFlowKey(
-        proto,
-        flow.local.address,  flow.local.port,
-        flow.remote.address, flow.remote.port);
+        proto, local.address, local.port, remote.address, remote.port);
 
     qint32  pid       = 0;
     quint64 startTime = 0;
@@ -541,8 +554,8 @@ qint32 NetnsScanner::resolvePid(const Connection &flow)
             // ifIndex 0: the flow's ifindex is a HOST-netns index and means
             // nothing against these per-netns sockets (device keys dropped
             // at merge time, see refresh).
-            inode = sockdiag::lookupLocalInode(m_keyToInode, proto, flow.local.address,
-                                               flow.local.port, /*ifIndex=*/0);
+            inode = sockdiag::lookupLocalInode(m_keyToInode, proto, local.address,
+                                               local.port, /*ifIndex=*/0);
         }
         if (sockdiag::isAmbiguousLocalInode(inode)) return 0;
         auto itPid = m_inodeToPid.constFind(inode);
@@ -574,20 +587,7 @@ std::optional<ProcessInfo> NetnsScanner::enrichPid(qint32 pid)
 
     ProcessInfo info;
     info.pid = pid;
-    // Minimal read — comm only. Full enrichment (cmdline/exe) lives in
-    // SockDiagResolver; for cross-netns attribution the pid + container
-    // badge from CgroupClassifier is the usual identifier the user
-    // actually wants.
-    QFile status(QStringLiteral("/proc/%1/status").arg(pid));
-    if (status.open(QIODevice::ReadOnly)) {
-        const QByteArray data = status.read(4096);
-        for (const auto &line : data.split('\n')) {
-            if (line.startsWith("Name:")) {
-                info.comm = QString::fromUtf8(line.mid(5).trimmed());
-                break;
-            }
-        }
-    }
+    procsnap::readProcStatus(pid, info.comm, info.uid);
     return info;
 }
 

@@ -91,6 +91,10 @@ QVariant NetworkModel::data(const QModelIndex &index, int role) const
         const bool   dark = base.lightness() < 128;
         return dark ? QColor(90, 90, 90) : QColor(190, 190, 190);
     }
+    case Qt::ToolTipRole: // the cell elides; deliberate rich text, so escaped
+        return QStringLiteral("<qt>%1 (%2)</qt>")
+            .arg(row.current.name.toHtmlEscaped(),
+                 data(index, DetailsRole).toString().toHtmlEscaped());
     case DetailsRole: {
         QStringList parts;
         if (!row.current.type.isEmpty())
@@ -170,9 +174,9 @@ QVariantList NetworkModel::exportRow(int row) const
     };
 }
 
-void NetworkModel::updateStats(QList<InterfaceStats> stats)
+void NetworkModel::updateStats(QList<InterfaceStats> stats, qint64 sampleMs)
 {
-    m_agg.updateStats(std::move(stats));
+    m_agg.updateStats(std::move(stats), sampleMs);
 }
 
 void NetworkModel::setThroughputGaugeEnabled(bool v)

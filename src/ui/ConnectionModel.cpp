@@ -16,6 +16,15 @@ using qiftop::aggregate::ConnectionAggregator;
 // gauge at ~100% on every new connection.
 static constexpr quint64 kGaugeWarmupSamples = 4;
 
+namespace {
+// Without a process there is nothing to look a container up for, so "(host)"
+// would be a guess (and wrong for a VM's traffic routed through this machine).
+bool containerUnknown(const Connection &c)
+{
+    return c.process.pid <= 0 && c.reason != AttributionReason::Resolved;
+}
+} // namespace
+
 ConnectionModel::ConnectionModel(QObject *parent)
     : QAbstractTableModel(parent)
 {
@@ -143,7 +152,7 @@ QVariant ConnectionModel::data(const QModelIndex &index, int role) const
         case Column::Container: {
             const auto &ci = c.container;
             if (ci.runtime.isEmpty() && ci.name.isEmpty() && ci.id.isEmpty())
-                return QStringLiteral("(host)");
+                return containerUnknown(c) ? QStringLiteral("—") : QStringLiteral("(host)");
             const QString display = !ci.name.isEmpty() ? ci.name : ci.id.left(12);
             const QString primary = ci.runtime.isEmpty()
                                         ? display
@@ -166,7 +175,12 @@ QVariant ConnectionModel::data(const QModelIndex &index, int role) const
         case Column::TxTotal: return static_cast<qulonglong>(c.txBytes);
         case Column::RxMax:   return m_agg.rxReference(row);
         case Column::TxMax:   return m_agg.txReference(row);
-        case Column::Process: return static_cast<qulonglong>(c.process.pid);
+        case Column::Process:
+            // By name, then pid; flows without a process sort after all names.
+            return c.process.pid > 0
+                       ? QStringLiteral("%1\u0001%2").arg(c.process.comm.toLower())
+                             .arg(c.process.pid, 10, 10, QLatin1Char('0'))
+                       : QStringLiteral("\uffff%1").arg(static_cast<int>(c.reason));
         case Column::Container: {
             const auto &ci = c.container;
             if (!ci.name.isEmpty()) return ci.name;
@@ -261,7 +275,9 @@ QVariant ConnectionModel::data(const QModelIndex &index, int role) const
         case Column::Container: {
             if (c.container.runtime.isEmpty() && c.container.id.isEmpty()
                 && c.container.name.isEmpty()) {
-                return QStringLiteral("Host process (no container)");
+                return containerUnknown(c)
+                    ? QStringLiteral("Unknown: the flow has no local process to look up")
+                    : QStringLiteral("Host process (no container)");
             }
             QString s = QStringLiteral("runtime: %1<br>id: %2<br>name: %3")
                 .arg(c.container.runtime.isEmpty() ? QStringLiteral("?") : esc(c.container.runtime),
@@ -302,7 +318,7 @@ QVariant ConnectionModel::data(const QModelIndex &index, int role) const
         const QColor base = QApplication::palette().color(QPalette::Base);
         const bool   dark = base.lightness() < 128;
         if (m_tintRowByDirection) {
-            if (m_agg.isForwardedFlow(c))
+            if (c.reason == AttributionReason::Forwarded)
                 return dark ? QColor(130, 110, 40) : QColor(235, 215, 130);
             if (c.direction == Direction::Outbound)
                 return dark ? QColor(60, 130, 60) : QColor(170, 220, 170);
@@ -346,7 +362,7 @@ QVariant ConnectionModel::data(const QModelIndex &index, int role) const
         if (m_tintRowByDirection) {
             const QColor baseCol = QApplication::palette().color(QPalette::Base);
             const bool   dark    = baseCol.lightness() < 128;
-            if (m_agg.isForwardedFlow(c)) {
+            if (c.reason == AttributionReason::Forwarded) {
                 if (m_gaugeEnabled)
                     return dark ? QColor(45, 40, 22) : QColor(252, 248, 230);
                 return dark ? QColor(60, 52, 28) : QColor(248, 240, 200);
@@ -365,7 +381,8 @@ QVariant ConnectionModel::data(const QModelIndex &index, int role) const
         return {};
 
     case Qt::TextAlignmentRole:
-        if (col == Column::Flow || col == Column::Iface)
+        if (col == Column::Flow || col == Column::Iface
+            || col == Column::Process || col == Column::Container)
             return static_cast<int>(Qt::AlignLeft | Qt::AlignVCenter);
         return static_cast<int>(Qt::AlignRight | Qt::AlignVCenter);
     default:

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QHash>
+#include <algorithm>
 #include <QString>
 
 #include "backend/ProcessResolver.h"
@@ -34,9 +35,12 @@ public:
         m_local.clear();
     }
 
-    void add(L4Proto proto, const Endpoint &local, const Endpoint &remote,
-             const Attribution &who)
+    void add(L4Proto proto, Endpoint local, Endpoint remote, const Attribution &who)
     {
+        // An IPv6 socket carrying IPv4 names its ends ::ffff:a.b.c.d; the
+        // packets are plain IPv4.
+        local.address  = unmapped(local.address);
+        remote.address = unmapped(remote.address);
         if (local.address.isNull() || local.port == 0)
             return;
         // A connected socket owns that one flow and says nothing about others
@@ -47,7 +51,7 @@ public:
         }
         // Listeners and unconnected UDP. Several processes on one port
         // (SO_REUSEPORT) can't be told apart: name nobody rather than guess.
-        const QString key = flowKeyLocal(proto, local);
+        const FlowKey key = flowKeyLocal(proto, local);
         if (auto it = m_local.find(key); it == m_local.end())
             m_local.insert(key, who);
         else if (it->process.pid != who.process.pid)
@@ -55,7 +59,7 @@ public:
     }
 
     // Connected socket, then one bound to this address, then one bound to any
-    // address of the family.
+    // address of the family. IPv4 can also arrive at a socket bound to "::".
     [[nodiscard]] OwnerMatch lookup(L4Proto proto, const Endpoint &local,
                                     const Endpoint &remote) const
     {
@@ -65,15 +69,30 @@ public:
         if (auto it = m_local.constFind(flowKeyLocal(proto, local));
             it != m_local.constEnd())
             return {it.value(), false};
-        const Endpoint any{QHostAddress(local.isIPv6() ? QHostAddress::AnyIPv6
-                                                       : QHostAddress::AnyIPv4),
-                           local.port};
-        return {m_local.value(flowKeyLocal(proto, any)), false};
+        if (!local.isIPv6()) {
+            const Endpoint any4{QHostAddress(QHostAddress::AnyIPv4), local.port};
+            if (auto it = m_local.constFind(flowKeyLocal(proto, any4));
+                it != m_local.constEnd())
+                return {it.value(), false};
+        }
+        const Endpoint any6{QHostAddress(QHostAddress::AnyIPv6), local.port};
+        return {m_local.value(flowKeyLocal(proto, any6)), false};
     }
 
 private:
-    QHash<QString, Attribution> m_exact;
-    QHash<QString, Attribution> m_local; // invalid Attribution = ambiguous
+    static QHostAddress unmapped(const QHostAddress &a)
+    {
+        // Not toIPv4Address() alone: it also converts "::" and "::1".
+        if (a.protocol() != QAbstractSocket::IPv6Protocol)
+            return a;
+        static constexpr quint8 kPrefix[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
+        const Q_IPV6ADDR raw = a.toIPv6Address();
+        return std::equal(std::begin(kPrefix), std::end(kPrefix), raw.c)
+            ? QHostAddress(a.toIPv4Address()) : a;
+    }
+
+    QHash<FlowKey, Attribution> m_exact;
+    QHash<FlowKey, Attribution> m_local; // invalid Attribution = ambiguous
 };
 
 // The owner a flow is shown with. Outlives the process: once it exits its

@@ -10,6 +10,8 @@
 
 #include <QHash>
 
+#include <utility>
+
 static constexpr int kPollIntervalMs = 1000;
 
 namespace {
@@ -121,11 +123,15 @@ void NetlinkWorker::setPollIntervalMs(int ms)
 {
     if (!m_timer) return;
     if (ms <= 0) {
-        if (m_timer->isActive()) m_timer->stop();
-    } else {
-        m_timer->setInterval(ms);
-        if (!m_timer->isActive()) m_timer->start();
+        m_timer->stop();
+        return;
     }
+    // Coming out of a pause or a slow cadence, whoever asked is waiting.
+    const bool overdue = !m_timer->isActive()
+                      || qiftop::backend::monotonicMs() - m_lastPollMs >= ms;
+    m_timer->start(ms);
+    if (overdue && !std::exchange(m_pollQueued, true))
+        QMetaObject::invokeMethod(this, &NetlinkWorker::poll, Qt::QueuedConnection);
 }
 
 void NetlinkWorker::poll()
@@ -133,6 +139,9 @@ void NetlinkWorker::poll()
     if (!m_sock || !m_linkCache || !m_addrCache)
         return;
 
+    m_pollQueued = false;
+    const qint64 sampleMs = qiftop::backend::monotonicMs();
+    m_lastPollMs = sampleMs;
     nl_cache_refill(m_sock, m_linkCache);
     nl_cache_refill(m_sock, m_addrCache);
 
@@ -185,5 +194,5 @@ void NetlinkWorker::poll()
         stats.append(std::move(s));
     }
 
-    emit statsUpdated(stats);
+    emit statsUpdated(stats, sampleMs);
 }

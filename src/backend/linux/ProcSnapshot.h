@@ -17,6 +17,9 @@
 #include <cstdio>
 #include <optional>
 
+#include <QFile>
+#include <QString>
+
 #if defined(Q_OS_LINUX)
 #  include <fcntl.h>
 #  include <unistd.h>
@@ -159,6 +162,25 @@ inline std::optional<quint64> pidStartTime(qint32 pid)
         return v;
     }
     return readPidStartTime(pid);
+}
+
+// Parse /proc/<pid>/status — extract Name (first token, comm) and Uid
+// (real uid, first of 4 fields). Returns false on any I/O error.
+inline bool readProcStatus(qint32 pid, QString &comm, quint32 &uid)
+{
+    QFile f(QStringLiteral("/proc/%1/status").arg(pid));
+    if (!f.open(QIODevice::ReadOnly)) return false;
+    // /proc/<pid>/status is typically <4 KiB.
+    const QByteArray data = f.read(4096);
+    for (const auto &line : data.split('\n')) {
+        if (line.startsWith("Name:")) {
+            comm = QString::fromUtf8(line.mid(5).trimmed());
+        } else if (line.startsWith("Uid:")) {
+            const auto parts = QByteArray(line.mid(4)).simplified().split(' ');
+            if (!parts.isEmpty()) uid = parts.first().toUInt();
+        }
+    }
+    return true;
 }
 
 } // namespace qiftop::backend::linuximpl::procsnap

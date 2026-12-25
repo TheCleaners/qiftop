@@ -44,6 +44,21 @@
   </screenshots>
 
   <releases>
+    <release version="0.3.2" date="2026-06-18">
+      <description>
+        <p>Colour themes, and process and container columns in the terminal UI.</p>
+      </description>
+    </release>
+    <release version="0.3.1" date="2026-06-17">
+      <description>
+        <p>Settings for how hard the agent works on attribution.</p>
+      </description>
+    </release>
+    <release version="0.3.0" date="2026-06-17">
+      <description>
+        <p>FreeBSD and NetBSD support, and the reason why a flow has no process.</p>
+      </description>
+    </release>
     <release version="0.2.3" date="2026-06-10">
       <description>
         <p>Distribution polish release.</p>

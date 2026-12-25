@@ -201,7 +201,7 @@ void BsdNetworkWorker::poll()
     }
 
     freeifaddrs(ifap);
-    emit statsUpdated(out);
+    emit statsUpdated(out, qiftop::backend::monotonicMs());
 }
 
 } // namespace qiftop::backend::bsd

@@ -6,6 +6,8 @@
 #include <QStringList>
 #include <QtDebug>
 
+#include <algorithm>
+#include <limits>
 #include <optional>
 
 #include "util/Logging.h"
@@ -28,6 +30,24 @@ T clampCfg(const char *key, T raw, T lo, T hi, T fallback)
         return fallback;
     }
     return raw;
+}
+
+// A typo must not turn into 0, which often means "disabled".
+qint64 parseInt(const QString &key, const QString &text, qint64 fallback)
+{
+    bool ok = false;
+    const qint64 v = text.trimmed().toLongLong(&ok);
+    if (ok) return std::clamp<qint64>(v, std::numeric_limits<int>::min(),
+                                      std::numeric_limits<int>::max());
+    qWarning().noquote() << "agent: config key" << key << "value" << text
+                         << "is not a number — ignoring it";
+    return fallback;
+}
+
+qint64 readInt(const QSettings &ini, const QString &iniKey, qint64 fallback)
+{
+    if (!ini.contains(iniKey)) return fallback;
+    return parseInt(iniKey, ini.value(iniKey).toString(), fallback);
 }
 
 std::optional<bool> parseBoolToken(QString value)
@@ -60,7 +80,7 @@ bool readBoolCfg(const QSettings &ini, const QString &iniKey,
 int readAttributionOverrideMs(const QSettings &ini, const QString &iniKey,
                               const char *warnKey, int lo, int hi)
 {
-    const int raw = ini.value(iniKey, 0).toInt();
+    const int raw = int(readInt(ini, iniKey, 0));
     if (raw == 0) return 0;
     if (raw < lo || raw > hi) {
         qWarning().noquote()
@@ -99,7 +119,7 @@ IdleManager::Config loadIdleConfig(const QString &path)
     // multiplying, which doesn't save you from the overflow itself.
     constexpr qint64 kMaxSec = qint64(24) * 60 * 60;
     auto secsToMs = [&](const char *key, const QString &iniKey, int defaultMs) -> int {
-        const qint64 raw = ini.value(iniKey, qint64(defaultMs) / 1000).toLongLong();
+        const qint64 raw = readInt(ini, iniKey, qint64(defaultMs) / 1000);
         if (raw < 0 || raw > kMaxSec) {
             qWarning().noquote()
                 << "agent: config key" << key << "value" << raw
@@ -121,12 +141,12 @@ IdleManager::Config loadIdleConfig(const QString &path)
     };
 
     cfg.minIntervalMs    = clampCfg("poll/min_interval_ms",
-                                    ini.value(QStringLiteral("poll/min_interval_ms"),
-                                              cfg.minIntervalMs).toInt(),
+                                    int(readInt(ini, QStringLiteral("poll/min_interval_ms"),
+                                                cfg.minIntervalMs)),
                                     kMinMs, kMaxMs, cfg.minIntervalMs);
     cfg.activeIntervalMs = clampCfg("poll/base_interval_ms",
-                                    ini.value(QStringLiteral("poll/base_interval_ms"),
-                                              cfg.activeIntervalMs).toInt(),
+                                    int(readInt(ini, QStringLiteral("poll/base_interval_ms"),
+                                                cfg.activeIntervalMs)),
                                     cfg.minIntervalMs, kMaxMs, cfg.activeIntervalMs);
     cfg.idleTimeoutMs    = secsToMs("idle/timeout_secs",
                                     QStringLiteral("idle/timeout_secs"),
@@ -146,10 +166,10 @@ IdleManager::Config loadIdleConfig(const QString &path)
         const auto parts = pairs[0].split(QLatin1Char(':'));
         if (parts.size() == 2) {
             cfg.activeWindowMs  = secsToMsInline("idle/schedule window1",
-                                                 parts[0].trimmed().toLongLong(),
+                                                 parseInt("idle/schedule", parts[0], -1),
                                                  cfg.activeWindowMs);
             cfg.slow1IntervalMs = clampCfg("idle/schedule slow1 (ms)",
-                                           parts[1].trimmed().toInt(),
+                                           int(parseInt("idle/schedule", parts[1], -1)),
                                            cfg.minIntervalMs, kMaxMs, cfg.slow1IntervalMs);
         }
     }
@@ -157,10 +177,10 @@ IdleManager::Config loadIdleConfig(const QString &path)
         const auto parts = pairs[1].split(QLatin1Char(':'));
         if (parts.size() == 2) {
             cfg.slow1WindowMs   = secsToMsInline("idle/schedule window2",
-                                                 parts[0].trimmed().toLongLong(),
+                                                 parseInt("idle/schedule", parts[0], -1),
                                                  cfg.slow1WindowMs);
             cfg.slow2IntervalMs = clampCfg("idle/schedule slow2 (ms)",
-                                           parts[1].trimmed().toInt(),
+                                           int(parseInt("idle/schedule", parts[1], -1)),
                                            cfg.minIntervalMs, kMaxMs, cfg.slow2IntervalMs);
         }
     }
@@ -168,7 +188,7 @@ IdleManager::Config loadIdleConfig(const QString &path)
         const auto parts = pairs[2].split(QLatin1Char(':'));
         if (parts.size() == 2) {
             cfg.slow2WindowMs = secsToMsInline("idle/schedule window3",
-                                               parts[0].trimmed().toLongLong(),
+                                               parseInt("idle/schedule", parts[0], -1),
                                                cfg.slow2WindowMs);
             // third interval is the "paused" sentinel; we keep idleTimeoutMs separate
         }
@@ -220,6 +240,8 @@ AttributionConfig loadAttributionConfig(const QString &path)
         ini, QStringLiteral("attribution/netns_refresh_ms"),
         "attribution/netns_refresh_ms", 250, 5 * 60 * 1000);
     cfg.tuning = resolverTuningFor(cfg.eagerness, cacheOverrideMs, netnsOverrideMs);
+    cfg.cacheRefreshOverrideMs = cacheOverrideMs;
+    cfg.netnsRefreshOverrideMs = netnsOverrideMs;
 
     if (cfg.eagerness == AttributionEagerness::Off) {
         cfg.processAttribution = false;

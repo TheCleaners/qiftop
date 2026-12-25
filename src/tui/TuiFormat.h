@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cwchar>
 #include <numeric>
 
 #include "aggregate/BandwidthScale.h"
@@ -24,6 +25,82 @@
 namespace qiftop::tui {
 
 enum class View { Interfaces, Connections };
+
+// --- text measured in terminal cells ----------------------------------------
+// Process, container and host names are not ours: they can hold double-width
+// characters, combining marks and control characters.
+
+// Characters a terminal would act on instead of showing (escape sequences,
+// newlines, text-direction overrides).
+inline bool isUnprintable(char32_t c)
+{
+    const auto cat = QChar::category(c);
+    return cat == QChar::Other_Control || cat == QChar::Other_Format
+        || cat == QChar::Other_Surrogate || cat == QChar::Separator_Line
+        || cat == QChar::Separator_Paragraph;
+}
+
+inline int charCells(char32_t c)
+{
+    if (c >= 0x20 && c < 0x7f)
+        return 1;
+    if (isUnprintable(c))
+        return 1;                    // shown as one replacement character
+    const int w = ::wcwidth(static_cast<wchar_t>(c));
+    return w < 0 ? 1 : w;            // -1: unknown to this locale
+}
+
+inline int cellWidth(const QString &s)
+{
+    int w = 0;
+    for (const char32_t c : s.toUcs4())
+        w += charCells(c);
+    return w;
+}
+
+// The longest prefix of `s` that fits in `width` cells, in QChars.
+inline int prefixForCells(const QString &s, int width)
+{
+    int w = 0;
+    int i = 0;
+    while (i < s.size()) {
+        const bool pair = s[i].isHighSurrogate() && i + 1 < s.size()
+                          && s[i + 1].isLowSurrogate();
+        w += charCells(pair ? QChar::surrogateToUcs4(s[i], s[i + 1]) : s[i].unicode());
+        if (w > width)
+            break;
+        i += pair ? 2 : 1;
+    }
+    return i;
+}
+
+inline QString printable(QString s)
+{
+    for (int i = 0; i < s.size(); ++i) {
+        if (s[i].isHighSurrogate() && i + 1 < s.size() && s[i + 1].isLowSurrogate()) {
+            ++i;
+            continue;
+        }
+        if (isUnprintable(s[i].unicode()))
+            s[i] = QChar(QChar::ReplacementCharacter);
+    }
+    return s;
+}
+
+// `text` cut or padded to exactly `width` cells.
+inline QString fitCell(const QString &text, int width, bool rightAlign = false)
+{
+    if (width <= 0)
+        return {};
+    QString t = text;
+    int w = cellWidth(t);
+    if (w > width) {
+        t = t.left(prefixForCells(t, width - 1)) + QChar(0x2026); // …
+        w = cellWidth(t);
+    }
+    const QString spaces(std::max(0, width - w), QLatin1Char(' '));
+    return rightAlign ? spaces + t : t + spaces;
+}
 
 // Stable column identity. Once columns can be hidden (Process / Container), a
 // bare visual index is no longer a safe primary key — the sort field and the
@@ -110,6 +187,71 @@ inline QList<Column> columnsFor(View v, OptionalColumns optional = {},
         cols.append({ColumnId::Container, QStringLiteral("Container"),
                      false, kContainerW, /*hideable*/true});
     return cols;
+}
+
+// Column widths for a terminal of `width` cells; 0 = left out. What matters
+// least goes first, so a narrow terminal still shows who talks to whom and how
+// fast. The sorted column stays as long as possible.
+constexpr int kColumnGap = 2;
+
+inline QList<int> layoutColumns(const QList<Column> &cols, int width, ColumnId sortField)
+{
+    const int n = static_cast<int>(cols.size());
+    QList<int> w(n, 0);
+    if (n == 0)
+        return w;
+    const bool ifaces = cols[0].id == ColumnId::Interface;
+    const int firstMin  = ifaces ? 24 : 36;  // then other columns are dropped
+    const int firstLast = 16;                // then even the rates are
+    const int firstGood = 48;                // an IPv4 flow in full
+
+    const auto isText = [](ColumnId id) {
+        return id == ColumnId::Process || id == ColumnId::Container;
+    };
+    constexpr int kRates = 6;
+    const auto rank = [&](const Column &c) {
+        if (c.id == sortField) return 10;
+        switch (c.id) {
+        case ColumnId::ErrDrop:   return 0;
+        case ColumnId::Mtu:       return 1;
+        case ColumnId::Container: return 2;
+        case ColumnId::State:     return 3;
+        case ColumnId::RxTotal:
+        case ColumnId::TxTotal:   return 4;
+        case ColumnId::Process:   return 5;
+        default:                  return kRates;
+        }
+    };
+    int used = 0;
+    for (int i = 1; i < n; ++i) {
+        w[i] = isText(cols[i].id) ? 12 : cols[i].fixedWidth;
+        used += w[i] + kColumnGap;
+    }
+    for (;;) {
+        int lowest = 99;
+        for (int i = 1; i < n; ++i)
+            if (w[i] > 0)
+                lowest = std::min(lowest, rank(cols[i]));
+        if (lowest == 99 || used + (lowest < kRates ? firstMin : firstLast) <= width)
+            break;
+        for (int i = 1; i < n; ++i) {
+            if (w[i] > 0 && rank(cols[i]) == lowest) {
+                used -= w[i] + kColumnGap;
+                w[i] = 0;
+            }
+        }
+    }
+    int spare = std::max(0, width - used - firstGood);
+    for (int i = 1; i < n; ++i) {
+        if (w[i] > 0 && isText(cols[i].id)) {
+            const int grow = std::min(spare, cols[i].fixedWidth - w[i]);
+            w[i]  += grow;
+            used  += grow;
+            spare -= grow;
+        }
+    }
+    w[0] = std::max(1, width - used);
+    return w;
 }
 
 // Every selectable field for the Fields overlay (Connections always includes
@@ -292,8 +434,12 @@ inline QString processCellText(const Connection &c)
 inline QString containerCellText(const Connection &c)
 {
     const auto &ci = c.container;
-    if (ci.runtime.isEmpty() && ci.name.isEmpty() && ci.id.isEmpty())
-        return QStringLiteral("(host)");
+    if (ci.runtime.isEmpty() && ci.name.isEmpty() && ci.id.isEmpty()) {
+        // No known process, nothing to look a container up for: don't guess.
+        return !c.process.valid() && c.reason != AttributionReason::Resolved
+                   ? QStringLiteral("\u2014")
+                   : QStringLiteral("(host)");
+    }
     const QString display = !ci.name.isEmpty() ? ci.name : ci.id.left(12);
     QString primary = ci.runtime.isEmpty()
                           ? display
@@ -308,6 +454,20 @@ inline QString connectionFlowText(const aggregate::ConnectionAggregator &agg,
 {
     return QStringLiteral("%1  %2 \u2192 %3")
         .arg(agg.protoLabel(c), agg.endpointText(c.local), agg.endpointText(c.remote));
+}
+
+// For a column too narrow for both ends: our own address gives way, because
+// the peer is what tells flows apart. Forwarded flows have no own end.
+inline QString compactFlowText(const aggregate::ConnectionAggregator &agg,
+                               const Connection &c)
+{
+    if (c.reason == AttributionReason::Forwarded || agg.isForwardedFlow(c))
+        return connectionFlowText(agg, c);
+    return c.local.port > 0
+        ? QStringLiteral("%1  :%2 \u2192 %3")
+              .arg(agg.protoLabel(c)).arg(c.local.port).arg(agg.endpointText(c.remote))
+        : QStringLiteral("%1  \u2192 %2")
+              .arg(agg.protoLabel(c), agg.endpointText(c.remote));
 }
 
 // Column-driven cell formatting: returns one cell per entry in `columns`, in
@@ -436,8 +596,8 @@ inline void appendProcessDetailRows(QList<SettingRow> &rows,
         return;
     if (!pd->exe.isEmpty())
         rows << SettingRow{QStringLiteral("Exe"), pd->exe, {}};
-    if (!pd->cmdline.isEmpty())
-        rows << SettingRow{QStringLiteral("Cmdline"), pd->cmdline, {}};
+    if (!pd->cmdline.isEmpty())          // may span lines: sh -c '…'
+        rows << SettingRow{QStringLiteral("Cmdline"), pd->cmdline.simplified(), {}};
     if (!pd->cwd.isEmpty())
         rows << SettingRow{QStringLiteral("Cwd"), pd->cwd, {}};
 }
@@ -477,6 +637,14 @@ inline QList<SettingRow> connectionDetailRows(const aggregate::ConnectionAggrega
                                .arg(c.container.runtime,
                                     c.container.name.isEmpty() ? c.container.id : c.container.name,
                                     c.container.id), {}};
+    if (c.containerChain.size() >= 2) {
+        QStringList chain;
+        for (const auto &ci : c.containerChain)
+            chain << QStringLiteral("%1:%2").arg(ci.runtime,
+                                                 ci.name.isEmpty() ? ci.id : ci.name);
+        rows << SettingRow{QStringLiteral("Nested in"),
+                           chain.join(QStringLiteral(" \u2192 ")), {}};
+    }
     rows << SettingRow{QStringLiteral("RX rate"), util::formatByteRate(r.rxRate), {}};
     rows << SettingRow{QStringLiteral("TX rate"), util::formatByteRate(r.txRate), {}};
     rows << SettingRow{QStringLiteral("RX total"), util::formatBytes(c.rxBytes), {}};
@@ -507,7 +675,7 @@ inline Role rowRoleForConnection(const aggregate::ConnectionAggregator &agg,
     if (r.stale)
         return Role::Stale;
     const Connection &c = r.current;
-    if (agg.isForwardedFlow(c))
+    if (c.reason == AttributionReason::Forwarded || agg.isForwardedFlow(c))
         return Role::Forwarded;
     if (c.direction == Direction::Outbound)
         return Role::Outbound;
@@ -559,30 +727,63 @@ inline QList<int> sortedInterfaceIndices(const QList<aggregate::InterfaceAggrega
     return idx;
 }
 
+// Sort by name, then number (process and pid, address and port).
+struct TextKey {
+    QString text;
+    QByteArray bytes;
+    qint64  number = 0;
+    friend bool operator<(const TextKey &a, const TextKey &b)
+    {
+        if (a.text != b.text) return a.text < b.text;
+        if (a.bytes != b.bytes) return a.bytes < b.bytes;
+        return a.number < b.number;
+    }
+};
+
+// Keys are made once per row, not once per comparison.
+template <typename Key>
+inline void sortByKey(QList<int> &idx, const QList<Key> &keys)
+{
+    std::stable_sort(idx.begin(), idx.end(),
+                     [&](int a, int b) { return keys[a] < keys[b]; });
+}
+
 inline QList<int> sortedConnectionIndices(const QList<aggregate::ConnectionAggregator::Row> &rows,
                                           ColumnId field, bool descending)
 {
     QList<int> idx(rows.size());
     std::iota(idx.begin(), idx.end(), 0);
-    const auto num = [&](int i) -> double {
-        const auto &r = rows[i];
-        switch (field) {
-        case ColumnId::RxRate:  return r.rxRate;
-        case ColumnId::TxRate:  return r.txRate;
-        case ColumnId::RxTotal: return static_cast<double>(r.current.rxBytes);
-        case ColumnId::TxTotal: return static_cast<double>(r.current.txBytes);
-        case ColumnId::Process: return static_cast<double>(r.current.process.pid);
-        default:                return 0.0;
+    if (field == ColumnId::Flow || field == ColumnId::Process
+        || field == ColumnId::Container) {
+        QList<TextKey> keys;
+        keys.reserve(rows.size());
+        for (const auto &r : rows) {
+            const Connection &c = r.current;
+            if (field == ColumnId::Flow) {
+                const Q_IPV6ADDR a = c.remote.address.toIPv6Address();
+                keys << TextKey{{}, QByteArray(reinterpret_cast<const char *>(a.c), 16),
+                                c.remote.port};
+            } else if (field == ColumnId::Process) {
+                keys << TextKey{c.process.comm.toCaseFolded(), {}, c.process.pid};
+            } else {
+                keys << TextKey{containerSortKey(c), {}, 0};
+            }
         }
-    };
-    std::stable_sort(idx.begin(), idx.end(), [&](int a, int b) {
-        if (field == ColumnId::Flow)
-            return rows[a].current.remote.address.toString()
-                 < rows[b].current.remote.address.toString();
-        if (field == ColumnId::Container)
-            return containerSortKey(rows[a].current) < containerSortKey(rows[b].current);
-        return num(a) < num(b);
-    });
+        sortByKey(idx, keys);
+    } else {
+        QList<double> keys;
+        keys.reserve(rows.size());
+        for (const auto &r : rows) {
+            switch (field) {
+            case ColumnId::RxRate:  keys << r.rxRate; break;
+            case ColumnId::TxRate:  keys << r.txRate; break;
+            case ColumnId::RxTotal: keys << static_cast<double>(r.current.rxBytes); break;
+            case ColumnId::TxTotal: keys << static_cast<double>(r.current.txBytes); break;
+            default:                keys << 0.0; break;
+            }
+        }
+        sortByKey(idx, keys);
+    }
     if (descending)
         std::reverse(idx.begin(), idx.end());
     return idx;
@@ -755,14 +956,15 @@ inline QStringList wrapToWidth(const QString &text, int width)
     const auto flush = [&] { out << line; line.clear(); };
     for (const QString &w : words) {
         QString word = w;
-        while (word.size() > width) {          // hard-break an over-long token
+        while (cellWidth(word) > width) {      // hard-break an over-long token
             if (!line.isEmpty()) flush();
-            out << word.left(width);
-            word = word.mid(width);
+            const int n = std::max(1, prefixForCells(word, width));
+            out << word.left(n);
+            word = word.mid(n);
         }
         if (line.isEmpty())
             line = word;
-        else if (line.size() + 1 + word.size() <= width)
+        else if (cellWidth(line) + 1 + cellWidth(word) <= width)
             line += QLatin1Char(' ') + word;
         else { flush(); line = word; }
     }

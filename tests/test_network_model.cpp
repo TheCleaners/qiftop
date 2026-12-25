@@ -44,8 +44,8 @@ private slots:
     void gaugeOffYieldsInvalidRoles()
     {
         NetworkModel m;
-        m.updateStats({mkIface("eth0", 0, 0)});
-        m.updateStats({mkIface("eth0", 1000, 1000)});
+        m.updateStats({mkIface("eth0", 0, 0)}, 0);
+        m.updateStats({mkIface("eth0", 1000, 1000)}, 1000);
 
         const QModelIndex idx =
             m.index(0, static_cast<int>(NetworkModel::Column::RxRate));
@@ -59,8 +59,8 @@ private slots:
     {
         NetworkModel m;
         m.setThroughputGaugeEnabled(true);
-        m.updateStats({mkIface("eth0", 0, 0)});
-        m.updateStats({mkIface("eth0", 4096, 4096)});
+        m.updateStats({mkIface("eth0", 0, 0)}, 0);
+        m.updateStats({mkIface("eth0", 4096, 4096)}, 1000);
 
         const QModelIndex idx =
             m.index(0, static_cast<int>(NetworkModel::Column::RxRate));
@@ -82,9 +82,9 @@ private slots:
         NetworkModel m;
         m.setThroughputGaugeEnabled(true);
         m.updateStats({mkIface("eth0", 0, 0),
-                       mkIface("lo", 0, 0, /*loopback=*/true)});
+                       mkIface("lo", 0, 0, /*loopback=*/true)}, 0);
         m.updateStats({mkIface("eth0", 2000, 2000),
-                       mkIface("lo", 50'000'000, 50'000'000, true)});
+                       mkIface("lo", 50'000'000, 50'000'000, true)}, 1000);
 
         const int eth = rowOf(m, QStringLiteral("eth0"));
         QVERIFY(eth >= 0);
@@ -101,7 +101,7 @@ private slots:
     void toggleEmitsDataChanged()
     {
         NetworkModel m;
-        m.updateStats({mkIface("eth0", 0, 0)});
+        m.updateStats({mkIface("eth0", 0, 0)}, 0);
         QSignalSpy spy(&m, &QAbstractItemModel::dataChanged);
         m.setThroughputGaugeEnabled(true);
         QCOMPARE(spy.count(), 1);

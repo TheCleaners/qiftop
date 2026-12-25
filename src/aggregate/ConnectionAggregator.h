@@ -9,6 +9,7 @@
 
 #include <deque>
 
+#include "backend/SampleClock.h"
 #include "backend/Connection.h"
 
 class DnsResolver;
@@ -68,6 +69,9 @@ public:
     // implicit (inline) destructor would be emitted into every consumer.
     ~ConnectionAggregator() override;
 
+    // False until two snapshots could be compared: rates are then just 0.
+    [[nodiscard]] bool hasRates() const { return m_hasRates; }
+
     // --- computation / DNS settings (forwarded from the model setters) ---
     void setDnsResolver(DnsResolver *resolver);
     void setHostnameResolutionEnabled(bool enabled);
@@ -102,7 +106,9 @@ public:
     [[nodiscard]] QString peerAddressText(int row) const;
 
 public slots:
-    void updateConnections(QList<Connection> connections);
+    // `sampleMs`: when the counters were read, see backend/SampleClock.h.
+    void updateConnections(QList<Connection> connections,
+                qint64 sampleMs = qiftop::backend::kUnstamped);
     void advanceSmoothing();
 
     // Apply an attribution-only patch (v0.4 §5 deep pass). For each entry,
@@ -140,6 +146,8 @@ private:
     QHash<FlowKey, Connection> m_prev;
     QElapsedTimer              m_elapsed;
     qint64                     m_lastElapsedMs = 0;
+    qiftop::backend::SampleClock m_clock;
+    bool                       m_hasRates = false;
 
     struct UdpAggMember {
         quint64 rxBytes = 0, txBytes = 0;

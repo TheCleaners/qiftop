@@ -81,6 +81,8 @@ int main(int argc, char **argv)
                      agg,     &ConnectionAggregator::updateConnections);
 
     const auto emitSnapshot = [agg, once, &app] {
+        if (once && !agg->hasRates())
+            return;     // rates need two samples
         const qint64 t = QDateTime::currentMSecsSinceEpoch();
         for (const ConnectionAggregator::Row &r : agg->rows()) {
             const Connection &c = r.current;
@@ -115,19 +117,19 @@ int main(int argc, char **argv)
             app.quit();
     };
 
-    auto *timer = new QTimer(&app);
-    timer->setInterval(intervalMs);
-    QObject::connect(timer, &QTimer::timeout, &app, emitSnapshot);
+    // Connected after the aggregator's own slot, so it sees the new rows. One
+    // batch per snapshot: when the agent stops, so does the output.
+    QObject::connect(monitor, &ConnectionMonitor::connectionsUpdated, &app, emitSnapshot);
 
     monitor->setDesiredIntervalMs(intervalMs);
     monitor->start();
 
-    if (once) {
-        // Need two polls before rates are meaningful; emit after a short grace.
-        QTimer::singleShot(intervalMs * 2 + 500, &app, emitSnapshot);
-    } else {
-        timer->start();
-    }
+    // The agent stops polling when nobody asks for data for a while (60 s by
+    // default) and forgets the interval after 10 s, so keep asking.
+    auto *heartbeat = new QTimer(&app);
+    QObject::connect(heartbeat, &QTimer::timeout, monitor,
+                     [monitor, intervalMs] { monitor->setDesiredIntervalMs(intervalMs); });
+    heartbeat->start(4000);
 
     return app.exec();
 }

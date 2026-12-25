@@ -115,6 +115,30 @@ private slots:
         QVERIFY(!matches(QStringLiteral("src~^192\\."), ctx));
     }
 
+    // src/dst follow the arrow on screen: the one who connected is the source.
+    void srcDstFollowDirection()
+    {
+        Connection c = mkConn(L4Proto::Tcp, "10.0.0.1", 22, "10.0.0.7", 50000);
+        c.direction = Direction::Inbound;
+        Context ctx{c, 0, 0, {}, {}};
+        QVERIFY(matches(QStringLiteral("src=10.0.0.7 and sport=50000"), ctx));
+        QVERIFY(matches(QStringLiteral("dst=10.0.0.1 and dport=22"), ctx));
+        QVERIFY(!matches(QStringLiteral("dport=50000"), ctx));
+    }
+
+    void bareWordSearchesEverywhere()
+    {
+        Connection c = mkConn(L4Proto::Tcp, "10.0.0.1", 1234, "1.1.1.1", 443);
+        c.process.comm = QStringLiteral("firefox");
+        c.container.name = QStringLiteral("web");
+        Context ctx{c, 0, 0, {}, QStringLiteral("one.example")};
+        for (const char *hit : {"fire", "web", "1.1.1", "443", "EXAMPLE", "\"fire\"",
+                                "firefox and dport=443", "not chrome", "tcp"})
+            QVERIFY2(matches(QString::fromLatin1(hit), ctx), hit);
+        for (const char *miss : {"chrome", "44", "firefox and udp"})
+            QVERIFY2(!matches(QString::fromLatin1(miss), ctx), miss);
+    }
+
     // ---- Evaluator: numeric fields ------------------------------------
     void portFields()
     {

@@ -132,8 +132,10 @@ void IdleManager::evaluate()
     int target;
     // idle.timeout and slow2 both collapse to "pause polling" (target 0);
     // fold them into one condition so they don't read as a copy-paste bug.
-    if      ((m_cfg.idleTimeoutMs > 0 && elapsed >= m_cfg.idleTimeoutMs)
-          || (m_cfg.slow2WindowMs  > 0 && elapsed >= m_cfg.slow2WindowMs))  target = 0;
+    // Without a timeout the agent never pauses, whatever the schedule says.
+    if      (m_cfg.idleTimeoutMs > 0
+             && (elapsed >= m_cfg.idleTimeoutMs
+                 || (m_cfg.slow2WindowMs > 0 && elapsed >= m_cfg.slow2WindowMs))) target = 0;
     else if (m_cfg.slow1WindowMs  > 0 && elapsed >= m_cfg.slow1WindowMs)  target = qMax(m_cfg.slow2IntervalMs, active);
     else if (m_cfg.activeWindowMs > 0 && elapsed >= m_cfg.activeWindowMs) target = qMax(m_cfg.slow1IntervalMs, active);
     else                                                                  target = active;
@@ -143,20 +145,13 @@ void IdleManager::evaluate()
 
 void IdleManager::applyInterval(int ms)
 {
-    const int prev = m_currentMs;
     m_currentMs = ms;
-    // Promote the "we just paused / slowed down" log to qWarning so an
-    // admin tailing the journal can see when the agent went quiet without
-    // having to enable verbose logging first. qCInfo is a macro (not a
-    // value-returning function) so we can't conditional-operator the two;
-    // branch explicitly.
-    const bool degrade = (prev > 0 && (ms <= 0 || ms > prev));
-    const QString msg = (ms <= 0) ? QStringLiteral("paused")
-                                  : QStringLiteral("%1 ms").arg(ms);
-    if (degrade)
-        qWarning().noquote() << "IdleManager: polling interval ->" << msg;
+    // An admin tailing the journal should see when the agent went quiet.
+    // Everything else happens whenever a client comes or goes.
+    if (ms <= 0)
+        qWarning("IdleManager: no clients, polling paused");
     else
-        qCInfo(lcVerbose).noquote() << "IdleManager: polling interval ->" << msg;
+        qCInfo(lcVerbose).noquote() << "IdleManager: polling interval ->" << ms << "ms";
     if (m_net)  m_net ->setPollIntervalMs(ms);
     if (m_conn) m_conn->setPollIntervalMs(ms);
     emit cadenceChanged(ms);

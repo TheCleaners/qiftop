@@ -1,6 +1,7 @@
 #include "BsdConnectionWorker.h"
 #include "BsdFlowKey.h"
 #include "BsdSocketResolver.h"
+#include "backend/SampleClock.h"
 #include "util/ConnectionHeuristics.h"
 
 #include <algorithm>
@@ -16,7 +17,6 @@
 
 #include <pcap.h>
 
-#include <QDateTime>
 #include <QSocketNotifier>
 #include <QtEndian>
 
@@ -27,6 +27,7 @@ namespace qiftop::backend::bsd {
 namespace {
 
 constexpr int    kSnapLen        = 128;   // enough for L2 + IPv6 + TCP headers
+constexpr qint64 kSyncMs         = 3000;  // look for new interfaces this often
 constexpr int    kCaptureTimeout = 100;   // pcap to_ms
 constexpr qint64 kFlowTtlMs      = 30000; // prune flows unseen this long
 constexpr int    kMaxFlows       = 16384; // hard cap on tracked flows
@@ -41,19 +42,14 @@ constexpr qint64 kRefreshGapPerCost   = 5;
 // come from another process that was given the same port.
 constexpr qint64 kUdpReuseIdleMs      = 2000;
 
-// Read an L4 (TCP/UDP) port pair from the start of the transport header.
-bool readPorts(const quint8 *p, quint32 avail, quint16 *sport, quint16 *dport)
+LinkType linkTypeOf(int datalink)
 {
-    if (avail < 4)
-        return false;
-    *sport = qFromBigEndian<quint16>(p);
-    *dport = qFromBigEndian<quint16>(p + 2);
-    return true;
-}
-
-L4Proto protoFromIp(quint8 ipproto)
-{
-    return fromIanaProto(ipproto);
+    switch (datalink) {
+    case DLT_EN10MB: return LinkType::Ethernet;
+    case DLT_NULL:
+    case DLT_LOOP:   return LinkType::AddressFamily;
+    default:         return LinkType::Raw;
+    }
 }
 
 // Stable ordering used to normalise both-local / forwarded flows so the two
@@ -81,6 +77,7 @@ void BsdConnectionWorker::refreshLocalState()
 {
     m_localAddrs.clear();
     m_loopbackAddrs.clear();
+    m_addrIfIndex.clear();
 
     ifaddrs *ifap = nullptr;
     if (getifaddrs(&ifap) == 0 && ifap) {
@@ -93,12 +90,12 @@ void BsdConnectionWorker::refreshLocalState()
                 const auto *sin = reinterpret_cast<sockaddr_in *>(ifa->ifa_addr);
                 QHostAddress a(qFromBigEndian<quint32>(&sin->sin_addr.s_addr));
                 (loop ? m_loopbackAddrs : m_localAddrs).insert(a);
+                m_addrIfIndex.insert(a, if_nametoindex(ifa->ifa_name));
             } else if (fam == AF_INET6) {
                 const auto *sin6 = reinterpret_cast<sockaddr_in6 *>(ifa->ifa_addr);
-                Q_IPV6ADDR raw;
-                memcpy(&raw, &sin6->sin6_addr, 16);
-                QHostAddress a(raw);
+                const QHostAddress a = addressFromIn6(&sin6->sin6_addr);
                 (loop ? m_loopbackAddrs : m_localAddrs).insert(a);
+                m_addrIfIndex.insert(a, if_nametoindex(ifa->ifa_name));
             }
         }
         freeifaddrs(ifap);
@@ -114,27 +111,34 @@ void BsdConnectionWorker::refreshLocalState()
         m_ephHigh = static_cast<quint16>(v);
 }
 
-void BsdConnectionWorker::openCaptures()
+void BsdConnectionWorker::syncCaptures()
 {
+    m_sinceSync.start();
     ifaddrs *ifap = nullptr;
-    if (getifaddrs(&ifap) != 0 || !ifap) {
-        if (ifap) freeifaddrs(ifap);
+    if (getifaddrs(&ifap) != 0 || !ifap)
         return;
+
+    QHash<QString, quint32> up;
+    for (ifaddrs *ifa = ifap; ifa; ifa = ifa->ifa_next)
+        if (ifa->ifa_name && ifa->ifa_addr && ifa->ifa_addr->sa_family == AF_LINK
+            && (ifa->ifa_flags & IFF_UP))
+            up.insert(QString::fromUtf8(ifa->ifa_name), if_nametoindex(ifa->ifa_name));
+    freeifaddrs(ifap);
+
+    // Gone, down, replaced by another of the same name, or closed after an error.
+    for (auto h = m_handles.begin(); h != m_handles.end();) {
+        const auto it = up.constFind(h->iface);
+        if (h->pcap && it != up.constEnd() && *it == h->ifIndex) {
+            up.remove(h->iface);
+            ++h;
+        } else {
+            closeCapture(*h);
+            h = m_handles.erase(h);
+        }
     }
 
-    QSet<QString> seen;
-    for (ifaddrs *ifa = ifap; ifa; ifa = ifa->ifa_next) {
-        if (!ifa->ifa_name || !ifa->ifa_addr)
-            continue;
-        if (ifa->ifa_addr->sa_family != AF_LINK)
-            continue;
-        if (!(ifa->ifa_flags & IFF_UP))
-            continue;
-        const QString name = QString::fromUtf8(ifa->ifa_name);
-        if (seen.contains(name))
-            continue;
-        seen.insert(name);
-
+    for (auto it = up.constBegin(); it != up.constEnd(); ++it) {
+        const QString &name = it.key();
         char errbuf[PCAP_ERRBUF_SIZE] = {};
         // Use pcap_create + pcap_activate (not pcap_open_live) so we can set
         // IMMEDIATE MODE: on the BSDs, BPF buffers captured packets and only
@@ -144,7 +148,7 @@ void BsdConnectionWorker::openCaptures()
         // on FreeBSD until a buffer fills (effectively never for light flows).
         // Immediate mode delivers each packet as it arrives, which is what
         // makes the notifier fire. (pcap_open_live cannot request it.)
-        pcap_t *p = pcap_create(ifa->ifa_name, errbuf);
+        pcap_t *p = pcap_create(name.toUtf8().constData(), errbuf);
         if (!p) {
             qCInfo(lcVerbose).noquote()
                 << "bsd-capture: create failed for" << name << ":" << errbuf;
@@ -170,50 +174,43 @@ void BsdConnectionWorker::openCaptures()
         }
         CaptureHandle h;
         h.pcap     = p;
-        h.datalink = pcap_datalink(p);
+        h.fd       = fd;
+        h.link     = linkTypeOf(pcap_datalink(p));
         h.iface    = name;
-        h.ifIndex  = if_nametoindex(ifa->ifa_name);
-        m_handles.append(h);
-    }
-    freeifaddrs(ifap);
-
-    // Wire up readable notifiers AFTER the list is fully built so the stored
-    // CaptureHandle pointers don't dangle through reallocation.
-    for (CaptureHandle &h : m_handles) {
-        const int fd = pcap_get_selectable_fd(h.pcap);
+        h.ifIndex  = it.value();
         h.notifier = new QSocketNotifier(fd, QSocketNotifier::Read, this);
         connect(h.notifier, &QSocketNotifier::activated,
                 this, &BsdConnectionWorker::onReadable);
+        m_handles.append(h);
     }
 }
 
-void BsdConnectionWorker::closeCaptures()
+void BsdConnectionWorker::closeCapture(CaptureHandle &h)
 {
-    for (CaptureHandle &h : m_handles) {
-        if (h.notifier) {
-            h.notifier->setEnabled(false);
-            delete h.notifier;
-            h.notifier = nullptr;
-        }
-        if (h.pcap) {
-            pcap_close(h.pcap);
-            h.pcap = nullptr;
-        }
+    if (h.notifier) {
+        // Not deleted here: this may be running from its own signal.
+        h.notifier->setEnabled(false);
+        h.notifier->deleteLater();
+        h.notifier = nullptr;
     }
-    m_handles.clear();
+    if (h.pcap) {
+        pcap_close(h.pcap);
+        h.pcap = nullptr;
+    }
+    h.fd = -1;
 }
 
 void BsdConnectionWorker::start()
 {
     refreshLocalState();
-    openCaptures();
+    syncCaptures();
 
     if (m_handles.isEmpty() && !m_warned) {
         m_warned = true;
         emit accountingUnavailable(
             QStringLiteral("Per-flow capture could not start (need read access "
                            "to /dev/bpf*; run with elevated privileges)."));
-        emit connectionsUpdated({});
+        emit connectionsUpdated({}, qiftop::backend::monotonicMs());
         return;
     }
 
@@ -235,7 +232,9 @@ void BsdConnectionWorker::stop()
         m_newFlowTimer->stop();
         m_newFlowTimer = nullptr;
     }
-    closeCaptures();
+    for (CaptureHandle &h : m_handles)
+        closeCapture(h);
+    m_handles.clear();
     m_flows.clear();
     m_newFlows.clear();
 }
@@ -253,9 +252,9 @@ void BsdConnectionWorker::setPollIntervalMs(int ms)
 
 void BsdConnectionWorker::onReadable(int fd)
 {
-    const CaptureHandle *target = nullptr;
-    for (const CaptureHandle &h : m_handles) {
-        if (h.pcap && pcap_get_selectable_fd(h.pcap) == fd) {
+    CaptureHandle *target = nullptr;
+    for (CaptureHandle &h : m_handles) {
+        if (h.pcap && h.fd == fd) {
             target = &h;
             break;
         }
@@ -275,8 +274,14 @@ void BsdConnectionWorker::onReadable(int fd)
         }
     };
     std::pair<BsdConnectionWorker *, const CaptureHandle *> ctx{this, target};
-    pcap_dispatch(target->pcap, -1, &Trampoline::cb,
-                  reinterpret_cast<u_char *>(&ctx));
+    if (pcap_dispatch(target->pcap, -1, &Trampoline::cb,
+                      reinterpret_cast<u_char *>(&ctx)) < 0) {
+        // Interface gone or down. Left open, the fd stays readable and this
+        // would run in a loop; syncCaptures() reopens what comes back.
+        qCInfo(lcVerbose).noquote() << "bsd-capture: closing" << target->iface << ":"
+                                    << pcap_geterr(target->pcap);
+        closeCapture(*target);
+    }
     resolveNewFlows();
 }
 
@@ -305,7 +310,7 @@ void BsdConnectionWorker::resolveNewFlows()
         return;
     }
     refreshOwners();
-    for (const QString &key : std::as_const(m_newFlows)) {
+    for (const FlowKey &key : std::as_const(m_newFlows)) {
         if (auto it = m_flows.find(key); it != m_flows.end()) {
             --it->eagerLookupsLeft;
             it->owner.update(m_resolver.lookup(it->proto, it->local, it->remote));
@@ -317,76 +322,13 @@ void BsdConnectionWorker::resolveNewFlows()
 void BsdConnectionWorker::handlePacket(const CaptureHandle &h, const quint8 *data,
                                        quint32 caplen, quint32 wireLen)
 {
-    // --- locate the L3 (IP) header for this link-layer type ---
-    quint32 off = 0;
-    switch (h.datalink) {
-    case DLT_EN10MB: {
-        if (caplen < 14) return;
-        quint16 ethertype = qFromBigEndian<quint16>(data + 12);
-        off = 14;
-        if (ethertype == 0x8100) { // 802.1Q VLAN
-            if (caplen < 18) return;
-            ethertype = qFromBigEndian<quint16>(data + 16);
-            off = 18;
-        }
-        if (ethertype != 0x0800 && ethertype != 0x86DD)
-            return;
-        break;
-    }
-    case DLT_NULL:
-    case DLT_LOOP:
-        off = 4; // 4-byte address-family header
-        break;
-    default:
-        off = 0; // DLT_RAW and friends: IP starts immediately
-        break;
-    }
-    if (caplen <= off)
+    const auto packet = m_parser.parse(h.link, data, caplen);
+    if (!packet)
         return;
-
-    // --- parse the IP header (version nibble drives the family) ---
-    const quint8 *ip = data + off;
-    const quint32 ipAvail = caplen - off;
-    const quint8  version = ip[0] >> 4;
-
-    Endpoint src, dst;
-    quint8   ipproto = 0;
-    quint32  l4off   = 0;
-
-    if (version == 4) {
-        if (ipAvail < 20) return;
-        const quint32 ihl = (ip[0] & 0x0F) * 4u;
-        if (ihl < 20 || ipAvail < ihl) return;
-        ipproto = ip[9];
-        src.address = QHostAddress(qFromBigEndian<quint32>(ip + 12));
-        dst.address = QHostAddress(qFromBigEndian<quint32>(ip + 16));
-        l4off = off + ihl;
-    } else if (version == 6) {
-        if (ipAvail < 40) return;
-        ipproto = ip[6]; // next header (extension headers not chased)
-        Q_IPV6ADDR s6, d6;
-        memcpy(&s6, ip + 8, 16);
-        memcpy(&d6, ip + 24, 16);
-        src.address = QHostAddress(s6);
-        dst.address = QHostAddress(d6);
-        l4off = off + 40;
-    } else {
-        return;
-    }
-
-    const L4Proto proto = protoFromIp(ipproto);
-    bool pureSyn = false; // TCP SYN without ACK: sender is the initiator
-    if (proto == L4Proto::Tcp || proto == L4Proto::Udp) {
-        quint16 sp = 0, dp = 0;
-        if (l4off < caplen && readPorts(data + l4off, caplen - l4off, &sp, &dp)) {
-            src.port = sp;
-            dst.port = dp;
-        }
-    }
-    if (proto == L4Proto::Tcp && l4off + 14 <= caplen) {
-        const quint8 flags = data[l4off + 13]; // TCP flags byte
-        pureSyn = (flags & 0x02) && !(flags & 0x10); // SYN set, ACK clear
-    }
+    const Endpoint &src = packet->src;
+    const Endpoint &dst = packet->dst;
+    const L4Proto proto = packet->proto;
+    const bool pureSyn  = packet->pureSyn;
 
     // --- orient: which side is "this host", and is this tx or rx? ---
     const auto isLocal = [&](const QHostAddress &a) {
@@ -406,7 +348,7 @@ void BsdConnectionWorker::handlePacket(const CaptureHandle &h, const quint8 *dat
         else                           { local = dst; remote = src; isTx = false; }
     }
 
-    const QString key = flowKeyExact(proto, local, remote);
+    const FlowKey key = flowKeyExact(proto, local, remote);
     auto it = m_flows.find(key);
     if (it == m_flows.end()) {
         // Bounded cache: at the cap, stop tracking NEW flows (existing ones
@@ -423,13 +365,21 @@ void BsdConnectionWorker::handlePacket(const CaptureHandle &h, const quint8 *dat
         }
         FlowAcc acc;
         acc.local = local; acc.remote = remote; acc.proto = proto;
-        acc.iface = h.iface; acc.ifIndex = h.ifIndex;
         it = m_flows.insert(key, acc);
     }
     FlowAcc &acc = it.value();
+    const qint64 nowMs = qiftop::backend::monotonicMs();
+    const bool owns = m_addrIfIndex.value(local.address) == h.ifIndex;
+    CaptureChoice &capture = isTx ? acc.txCapture : acc.rxCapture;
+    const bool counts = capture.accept(h.ifIndex, owns, nowMs);
+    if (acc.ifIndex == 0 || (owns && acc.ifIndex != h.ifIndex)) {
+        acc.iface   = h.iface;
+        acc.ifIndex = h.ifIndex;
+    }
+    if (!counts)
+        return;
     if (isTx) { acc.txBytes += wireLen; ++acc.txPackets; }
     else      { acc.rxBytes += wireLen; ++acc.rxPackets; }
-    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
     const bool resumed = proto == L4Proto::Udp && isTx && ls && acc.lastSeenMs != 0
                       && nowMs - acc.lastSeenMs > kUdpReuseIdleMs;
     acc.lastSeenMs = nowMs;
@@ -452,11 +402,14 @@ void BsdConnectionWorker::handlePacket(const CaptureHandle &h, const quint8 *dat
 
 void BsdConnectionWorker::emitSnapshot()
 {
+    const qint64 sampleMs = qiftop::backend::monotonicMs();
     refreshLocalState();
     refreshOwners();
     m_newFlows.clear(); // this pass covers them
 
-    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    if (m_sinceSync.elapsed() >= kSyncMs)
+        syncCaptures();
+    const qint64 now = sampleMs;
     QList<Connection> out;
     out.reserve(m_flows.size());
 
@@ -506,7 +459,7 @@ void BsdConnectionWorker::emitSnapshot()
         out.resize(kSnapshotCap);
     }
 
-    emit connectionsUpdated(out);
+    emit connectionsUpdated(out, sampleMs);
 }
 
 } // namespace qiftop::backend::bsd

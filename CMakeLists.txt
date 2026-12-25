@@ -401,15 +401,19 @@ foreach(_hdr_dir aggregate dbus config dns util)
     install(DIRECTORY src/${_hdr_dir}/
             DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/qiftop/${_hdr_dir}
             COMPONENT libqiftop-dev
-            FILES_MATCHING PATTERN "*.h")
+            FILES_MATCHING PATTERN "*.h"
+            # Privilege plumbing of the frontends, not part of the library.
+            PATTERN "Handoff*" EXCLUDE
+            PATTERN "PrivilegeEscalator.h" EXCLUDE)
 endforeach()
 # backend/ recursively (dbus client proxies + abstract ifaces + null), but
-# NOT backend/linux (the libnl/conntrack capture impl).
+# NOT the capture implementations.
 install(DIRECTORY src/backend/
         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/qiftop/backend
         COMPONENT libqiftop-dev
         FILES_MATCHING PATTERN "*.h"
-        PATTERN "linux" EXCLUDE)
+        PATTERN "linux" EXCLUDE
+        PATTERN "bsd" EXCLUDE)
 
 # CMake package config (find_package(qiftop) -> qiftop::qiftop).
 configure_package_config_file(
@@ -716,7 +720,7 @@ set(CPACK_DEBIAN_QIFTOP-AGENT_DESCRIPTION
 qiftop-agent is a small system-bus daemon that publishes per-interface
 and per-connection network statistics on the well-known DBus name
 org.qiftop.NetworkAgent1. It is activated on demand and runs as root
-with CAP_NET_ADMIN only.")
+in a sandbox with only the capabilities it needs.")
 
 # Run systemctl/dbus reload hooks on install/remove + declare /etc conffiles.
 set(CPACK_DEBIAN_QIFTOP-AGENT_PACKAGE_CONTROL_EXTRA
@@ -796,12 +800,14 @@ set(CPACK_RPM_QIFTOP_PACKAGE_NAME     "qiftop")
 set(CPACK_RPM_QIFTOP_PACKAGE_SUMMARY  "Qt6 iftop-style network monitor (GUI)")
 # Weak dep on the agent (rpm Recommends), matching the DEB Recommends. Pinned
 # to the exact version built alongside it.
+# The library's soname does not change with its ABI yet, so pin the version.
+set(CPACK_RPM_QIFTOP_PACKAGE_REQUIRES   "qiftop-libs = ${CPACK_PACKAGE_VERSION}")
 set(CPACK_RPM_QIFTOP_PACKAGE_RECOMMENDS "qiftop-agent = ${CPACK_PACKAGE_VERSION}")
 
 # Agent subpackage
 set(CPACK_RPM_QIFTOP-AGENT_PACKAGE_NAME    "qiftop-agent")
 set(CPACK_RPM_QIFTOP-AGENT_PACKAGE_SUMMARY "Privileged DBus agent for qiftop")
-set(CPACK_RPM_QIFTOP-AGENT_PACKAGE_REQUIRES   "dbus, shadow-utils")
+set(CPACK_RPM_QIFTOP-AGENT_PACKAGE_REQUIRES   "dbus, shadow-utils, qiftop-libs = ${CPACK_PACKAGE_VERSION}")
 set(CPACK_RPM_QIFTOP-AGENT_PACKAGE_RECOMMENDS "nftables, libbpf")
 
 # libqiftop runtime + dev subpackages. RPM auto-req resolves the SONAME
@@ -816,11 +822,13 @@ set(CPACK_RPM_LIBQIFTOP-DEV_PACKAGE_REQUIRES "qiftop-libs = ${CPACK_PACKAGE_VERS
 # nqiftop rpm: auto-req resolves libqiftop.so.0 + ncursesw + Qt6.
 set(CPACK_RPM_NQIFTOP_PACKAGE_NAME    "nqiftop")
 set(CPACK_RPM_NQIFTOP_PACKAGE_SUMMARY "ncurses network monitor (qiftop, headless)")
+set(CPACK_RPM_NQIFTOP_PACKAGE_REQUIRES "qiftop-libs = ${CPACK_PACKAGE_VERSION}")
 set(CPACK_RPM_NQIFTOP_PACKAGE_RECOMMENDS "qiftop-agent")
 
 # check_qiftop rpm: auto-req resolves libqiftop.so.0 + Qt6.
 set(CPACK_RPM_CHECK-QIFTOP_PACKAGE_NAME    "qiftop-monitoring-plugin")
 set(CPACK_RPM_CHECK-QIFTOP_PACKAGE_SUMMARY "Nagios/Icinga/Zabbix monitoring plugin for qiftop")
+set(CPACK_RPM_CHECK-QIFTOP_PACKAGE_REQUIRES "qiftop-libs = ${CPACK_PACKAGE_VERSION}")
 set(CPACK_RPM_CHECK-QIFTOP_PACKAGE_RECOMMENDS "qiftop-agent")
 # Preserve user edits to the config file across upgrades (Fedora %config(noreplace)).
 set(CPACK_RPM_QIFTOP-AGENT_USER_FILELIST "%config(noreplace) /etc/qiftop/agent.conf")

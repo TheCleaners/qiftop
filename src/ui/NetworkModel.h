@@ -49,7 +49,8 @@ public:
     [[nodiscard]] QVariantList exportRow(int row) const override;
 
 public slots:
-    void updateStats(QList<InterfaceStats> stats);
+    void updateStats(QList<InterfaceStats> stats,
+                     qint64 sampleMs = qiftop::backend::kUnstamped);
 
 private:
     using Row = qiftop::aggregate::InterfaceAggregator::Row;

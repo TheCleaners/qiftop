@@ -41,6 +41,20 @@ class TestBirthCache : public QObject {
     Q_OBJECT
 
 private slots:
+    // A published container port: the flow is host:8080, the socket that
+    // accepted it is the container's.
+    void natFlowMatchesTheRealSocket()
+    {
+        BirthCache cache;
+        cache.insert(birthKeyOf(mkFlow(L4Proto::Tcp, "172.17.0.2", 80, "1.2.3.4", 5555)),
+                     BirthRecord{.pid = 7}, 1000);
+        Connection flow = mkFlow(L4Proto::Tcp, "192.168.1.5", 8080, "1.2.3.4", 5555);
+        QVERIFY(!cache.find(flow, 1000));
+        flow.natLocal  = {QHostAddress(QStringLiteral("172.17.0.2")), 80};
+        flow.natRemote = flow.remote;
+        QVERIFY(cache.find(flow, 1000));
+    }
+
     void insertAndFindByFlowKey()
     {
         BirthCache cache;

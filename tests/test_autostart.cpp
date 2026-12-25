@@ -57,6 +57,17 @@ private slots:
         QVERIFY(body.contains("Hidden=false"));
     }
 
+    void exec_path_is_quoted_when_needed()
+    {
+        using qiftop::autostart::quoteExecArg;
+        QCOMPARE(quoteExecArg(QStringLiteral("/usr/bin/qiftop")),
+                 QStringLiteral("/usr/bin/qiftop"));
+        QCOMPARE(quoteExecArg(QStringLiteral("/home/a b/100%/qiftop")),
+                 QStringLiteral("\"/home/a b/100%%/qiftop\""));
+        // Escaped once for the shell-like quoting, once for the string value.
+        QCOMPARE(quoteExecArg(QStringLiteral("/a $x")), QStringLiteral(R"("/a \\$x")"));
+    }
+
     void disable_removes_the_entry()
     {
         QVERIFY(qiftop::autostart::setEnabled(true));

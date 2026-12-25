@@ -23,7 +23,7 @@ cmake -S . -B build -G Ninja \
 echo "configure OK"
 
 echo "===== build ====="
-cmake --build build --target qiftop qiftop-agent -j"$(nproc)" >/tmp/build.log 2>&1 \
+cmake --build build -j"$(nproc)" >/tmp/build.log 2>&1 \
     || { tail -30 /tmp/build.log; exit 1; }
 echo "build OK"
 

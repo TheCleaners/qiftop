@@ -13,6 +13,8 @@
 #include "config/Settings.h"
 #include "backend/ProcessDetails.h"
 
+class QTimer;
+
 // Tree-of-groups model wrapping the flat Connections source (ultimately
 // ConnectionModel via the filter proxy). Modes:
 //
@@ -136,8 +138,23 @@ private:
     struct Group {
         QString key;
         QString label;         // user-visible group title
-        QList<int> srcRows;    // sorted ascending
+        QList<int> srcRows;    // in display order
+        // Child indexes carry this, not the group's row: it stays valid when
+        // other groups come and go.
+        quintptr id = 0;
+        // Sums over srcRows, see totalsOf().
+        struct Totals {
+            double  rxRate = 0, txRate = 0;
+            quint64 rxBytes = 0, txBytes = 0;
+        };
+        mutable Totals  totals;
+        mutable quint64 totalsGen = 0;
     };
+
+    [[nodiscard]] const Group::Totals &totalsOf(const Group &g) const;
+    [[nodiscard]] int groupRowOf(quintptr id) const { return m_groupRows.value(id, -1); }
+    // Refreshes the id -> row lookup; after every change of m_groups' rows.
+    void reindexGroups();
 
     void rebuild();
     [[nodiscard]] QString groupKeyFor(int srcRow) const;
@@ -209,6 +226,12 @@ private:
     QAbstractItemModel *m_src = nullptr;
     ViewMode m_mode = ViewMode::Flat;
     QList<Group> m_groups;     // empty when mode==Flat
+    QHash<quintptr, int> m_groupRows;
+    quintptr m_nextGroupId = 1;
+    // Bumped whenever source data may have changed; outdates cached totals.
+    quint64  m_dataGen = 1;
+    // Values change every poll and smoothing step: re-sort at a bounded rate.
+    QTimer  *m_resortTimer = nullptr;
     bool m_showGroupDetails = true;
     const QHash<qint32, qiftop::backend::ProcessDetails> *m_details = nullptr;
     // Reverse index: source row → (group index, child row in group).
@@ -225,6 +248,12 @@ private:
     // lambdas must NOT also re-emit (double layoutAboutToBeChanged /
     // layoutChanged pairs corrupt the view's state save/restore).
     bool m_inFlatSort = false;
+    // Flat mode: move our persistent indexes (the view's selection, current
+    // row and scroll anchor) along when the source re-orders its rows.
+    void beginFlatLayoutChange(LayoutChangeHint hint);
+    void endFlatLayoutChange(LayoutChangeHint hint);
+    QModelIndexList              m_flatOwn;
+    QList<QPersistentModelIndex> m_flatSource;
     // Snapshot of the pre-removal source-row span captured in
     // onSourceRowsAboutToBeRemoved so onSourceRowsRemoved can map
     // them back to (group, childRow) after the source has shifted.

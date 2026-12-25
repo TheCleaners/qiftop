@@ -9,6 +9,7 @@
 
 #include "backend/Connection.h"
 #include "BsdSocketResolver.h"
+#include "PacketParser.h"
 
 struct pcap;
 typedef struct pcap pcap_t;
@@ -22,7 +23,8 @@ namespace qiftop::backend::bsd {
 struct CaptureHandle {
     pcap_t         *pcap     = nullptr;
     QSocketNotifier *notifier = nullptr; // readable-fd notifier (owned)
-    int             datalink = 0;        // DLT_* link-layer type
+    int             fd       = -1;
+    LinkType        link     = LinkType::Raw;
     QString         iface;
     quint32         ifIndex  = 0;
 };
@@ -36,6 +38,7 @@ struct FlowAcc {
     quint64  rxBytes = 0, txBytes = 0, rxPackets = 0, txPackets = 0;
     QString  iface;
     quint32  ifIndex = 0;
+    CaptureChoice rxCapture, txCapture;
     qint64   lastSeenMs = 0;
     // Direction observed from the TCP handshake (the SYN sender is the
     // initiator). More reliable than the ephemeral-port heuristic, which
@@ -75,7 +78,7 @@ public slots:
     void setPollIntervalMs(int ms);
 
 signals:
-    void connectionsUpdated(QList<Connection> connections);
+    void connectionsUpdated(QList<Connection> connections, qint64 sampleMs);
     void accountingUnavailable(QString detail);
 
 private slots:
@@ -89,13 +92,17 @@ private:
     void refreshOwners();
 
     void refreshLocalState();
-    void openCaptures();
-    void closeCaptures();
+    // Follow interfaces as they come up, go away or are replaced.
+    void syncCaptures();
+    void closeCapture(CaptureHandle &h);
     void handlePacket(const CaptureHandle &h, const quint8 *data, quint32 caplen,
                       quint32 wireLen);
 
     QList<CaptureHandle> m_handles;
-    QHash<QString, FlowAcc> m_flows;     // keyed by normalized flow key
+    PacketParser         m_parser;
+    QHash<FlowKey, FlowAcc> m_flows;     // keyed by normalized flow key
+    QHash<QHostAddress, quint32> m_addrIfIndex; // our addresses -> interface
+    QElapsedTimer        m_sinceSync;
     QSet<QHostAddress>   m_localAddrs;
     QSet<QHostAddress>   m_loopbackAddrs;
     quint16              m_ephLow  = 49152;
@@ -104,7 +111,7 @@ private:
     bool                 m_warned  = false;
     bool                 m_flowCapWarned = false;
     BsdSocketResolver    m_resolver;
-    QSet<QString>        m_newFlows;       // awaiting an early owner lookup
+    QSet<FlowKey>        m_newFlows;       // awaiting an early owner lookup
     QTimer              *m_newFlowTimer = nullptr;
     QElapsedTimer        m_sinceRefresh;
     qint64               m_refreshCostUs = 0;

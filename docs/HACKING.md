@@ -341,7 +341,7 @@ docker run --rm -v "$PWD:/src" -w /src fedora:44 bash -euxc '
     -DCMAKE_BUILD_TYPE=Release \
     -DQIFTOP_BUILD_TESTS=OFF \
     -DQIFTOP_AUTO_PACKAGE=OFF
-  cmake --build build-rpm --target qiftop qiftop-agent nqiftop --parallel
+  cmake --build build-rpm --parallel   # all targets: every component is packaged
   cd build-rpm && cpack -G RPM -V
 '
 ```
@@ -912,7 +912,7 @@ sudo usermod -a -G netdev "$USER"   # then log out + back in
 Run the agent with `--verbose`. Look for the IdleManager log line:
 
 ```
-qiftop.verbose: IdleManager: polling interval -> paused
+IdleManager: no clients, polling paused
 ```
 
 That's expected after `idle.timeout_secs` with no method calls. Next call

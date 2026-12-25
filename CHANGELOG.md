@@ -7,6 +7,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
+- **Plain-word filters**: `firefox`, `10.0.0.` or `443` searches addresses,
+  names, ports, interface, process and container.
+- **Connection details** in the GUI (Enter, double-click or context menu).
 - **eBPF socket-birth attribution.** The
   birth+conntrack attribution hybrid that the measure-first investigation
   greenlit (`bench/integration/bpf-eval/`): capturing a flow's owning PID at
@@ -84,7 +87,42 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   toggle. Gauge scale math moved into the shared libqiftop
   `aggregate/BandwidthScale.h` so every frontend computes it identically.
 
+### Changed
+- **`src`, `dst`, `sport` and `dport` filters follow the displayed direction**:
+  the source is whoever opened the connection. For incoming connections they
+  used to be the other way round.
+- **`nqiftop` rejects invalid options** (exit status 2), and options given on
+  the command line are no longer saved.
+- **The package repositories carry stable releases only.**
+- The agent's systemd unit is more tightly sandboxed.
+
 ### Fixed
+- **Rates.** Computed from when the counters were read, not from when a message
+  arrived, so a delayed message no longer shows as a spike. The first reading
+  after a start or a pause shows no rate instead of a wrong one.
+- **Totals no longer count traffic twice.** The status bar, tray and `nqiftop`
+  header add up network cards only; container, VM and VPN traffic used to be
+  counted again on its virtual interfaces.
+- **Published container ports** are attributed to the container's process.
+- **A stopped or hung agent is noticed.** The GUI and `nqiftop` say so and
+  recover by themselves, instead of showing the last numbers forever.
+- **BSD capture.** Packets seen on several interfaces (VLANs, bridges) count
+  once; fragments no longer appear as connections with random ports; IPv4
+  connections of IPv6 sockets show their process; interfaces that appear later
+  are picked up.
+- **`nqiftop`.** Works in narrow terminals, with wide and unprintable
+  characters, and with more terminals' function keys; the cursor stays on its
+  row while the list re-sorts; the terminal is restored after a crash; long
+  help and detail panels scroll.
+- **GUI.** Colours and details stay readable on light themes; group totals line
+  up with their flows; long interface details no longer wrap. Grouped view keeps selection and expansion when groups come and go;
+  the filter bar no longer disappears into the toolbar's overflow menu;
+  `--help` and `--version` work without a display; with `--tray` but no tray
+  the window appears minimized.
+- **Tools.** `check_qiftop` and the examples keep the agent awake, wait for a
+  real rate, and reject invalid options; the Prometheus exporter reports
+  `qiftop_up 0` instead of repeating old rates, and refuses a bad `--bind`.
+- **Upgrading the RPM restarts the agent**, as the Debian package already did.
 - **IPv6 flows on SELinux systems (Fedora).** SELinux denied the agent unit's
   `nft` helper because of the unit's own `NoNewPrivileges`, so the rule that
   enables IPv6 connection tracking was silently never installed. Those two

@@ -29,6 +29,8 @@
 #include <QClipboard>
 #include <QCloseEvent>
 #include <QFileDialog>
+#include <QDialog>
+#include <QDialogButtonBox>
 #include <QFrame>
 #include <QHBoxLayout>
 #include <QHeaderView>
@@ -39,6 +41,7 @@
 #include <QMenuBar>
 #include <QMessageBox>
 #include <QProcess>
+#include <QPointer>
 #include <QPushButton>
 #include <QSettings>
 #include <QSortFilterProxyModel>
@@ -61,6 +64,7 @@
 
 #include <functional>
 #include <memory>
+#include <utility>
 
 MainWindow::MainWindow(Settings          *settings,
                        NetworkMonitor    *netMonitor,
@@ -120,9 +124,13 @@ MainWindow::MainWindow(Settings          *settings,
         auto attempt = std::make_shared<int>(0);
         connect(retry, &QTimer::timeout, this, [this, retry, tryShowTray, attempt] {
             if (tryShowTray() || ++(*attempt) >= 30) {
-                if (*attempt >= 30)
+                if (*attempt >= 30) {
                     qCWarning(lcVerbose) << "tray: gave up after 30 retries "
                                             "(no StatusNotifier host on session bus?)";
+                    // Started with --tray, but there is no tray to be found in.
+                    if (!isVisible() && !m_proxyMode)
+                        showMinimized();
+                }
                 retry->stop();
                 retry->deleteLater();
             }
@@ -155,6 +163,11 @@ MainWindow::MainWindow(Settings          *settings,
             this,          &MainWindow::onConnectionsPermissionDenied);
     connect(m_connMonitor, &ConnectionMonitor::accountingUnavailable,
             this,          &MainWindow::onConnectionsAccountingUnavailable);
+    connect(m_connMonitor, &ConnectionMonitor::accountingRestored, this, [this] {
+        if (m_bannerKind == BannerKind::Accounting) showBanner(BannerKind::None, {});
+    });
+    connect(m_netMonitor, &NetworkMonitor::availableChanged,
+            this,         &MainWindow::onBackendAvailableChanged);
     // On-demand process details (exe/cmdline/cwd) arriving from the
     // agent's GetProcessDetails RPC — cache by pid and refresh the
     // grouped-view tooltips so the next hover shows the enriched data.
@@ -169,6 +182,7 @@ MainWindow::MainWindow(Settings          *settings,
                     m_procDetails.clear();
                 m_procDetails.insert(d.pid, d);
                 if (m_connGroupProxy) m_connGroupProxy->refreshGroupTooltips();
+                emit processDetailsCached(d.pid);
             });
 }
 
@@ -177,7 +191,7 @@ MainWindow::~MainWindow() = default;
 void MainWindow::setupUi()
 {
     setWindowTitle(tr("qiftop — Network Monitor"));
-    resize(900, 560);
+    resize(1180, 680);
 
     // --- Interfaces tab ---
     m_netModel = new NetworkModel(this);
@@ -194,6 +208,8 @@ void MainWindow::setupUi()
     m_netView->verticalHeader()->setVisible(false);
     m_netView->setShowGrid(false);
     m_netView->horizontalHeader()->setStretchLastSection(false);
+    m_netView->horizontalHeader()->setDefaultAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+    m_netView->horizontalHeader()->setHighlightSections(false);
     m_netView->horizontalHeader()->setSectionResizeMode(
         static_cast<int>(NetworkModel::Column::Name), QHeaderView::Stretch);
     auto *ifaceDelegate = new InterfaceNameDelegate(m_netView, m_netView);
@@ -288,6 +304,15 @@ void MainWindow::setupUi()
     m_connView->header()->setStretchLastSection(false);
     m_connView->header()->setSectionResizeMode(
         static_cast<int>(ConnectionModel::Column::Flow), QHeaderView::Stretch);
+    // Starting widths; the user's own are restored in readUiState().
+    for (const auto &[col, width] : {std::pair{ConnectionModel::Column::Iface, 120},
+                                     {ConnectionModel::Column::RxRate, 90},
+                                     {ConnectionModel::Column::TxRate, 90},
+                                     {ConnectionModel::Column::RxTotal, 85},
+                                     {ConnectionModel::Column::TxTotal, 85},
+                                     {ConnectionModel::Column::Process, 170},
+                                     {ConnectionModel::Column::Container, 140}})
+        m_connView->header()->resizeSection(static_cast<int>(col), width);
     // When the Flow column width changes (window resize, user drag), the
     // wrapped-content row heights must be recomputed — QTreeView caches
     // per-row heights and won't re-measure on its own. Debounce via a
@@ -342,6 +367,21 @@ void MainWindow::setupUi()
     m_connView->setContextMenuPolicy(Qt::CustomContextMenu);
     connect(m_connView, &QWidget::customContextMenuRequested,
             this,        &MainWindow::showConnectionContextMenu);
+    // Enter / double-click on a flow.
+    connect(m_connView, &QAbstractItemView::activated, this,
+            [this](const QModelIndex &idx) { showConnectionDetails(connSourceRow(idx)); });
+    // Groups appear one by one as traffic does: open like the ones that were
+    // there when the view was switched. Not a user action, so no details are
+    // fetched for them (`expanded` stays silent).
+    connect(m_connGroupProxy, &QAbstractItemModel::rowsInserted, this,
+            [this](const QModelIndex &parent, int first, int last) {
+                if (parent.isValid()
+                    || m_connGroupProxy->viewMode() == Settings::ConnectionViewMode::Flat)
+                    return;
+                const QSignalBlocker block(m_connView);
+                for (int row = first; row <= last; ++row)
+                    m_connView->expand(m_connGroupProxy->index(row, 0));
+            });
 
     // Right-click on the connections table header → per-column visibility
     // toggles. Same model as the interfaces header (above).
@@ -423,12 +463,12 @@ void MainWindow::setupUi()
     m_connBannerLbl = new QLabel(m_connBanner);
     m_connBannerLbl->setObjectName(QStringLiteral("connBannerLabel"));
     m_connBannerLbl->setWordWrap(true);
-    auto *relaunchBtn = new QPushButton(
+    m_connBannerRelaunchBtn = new QPushButton(
         QIcon::fromTheme(QStringLiteral("system-lock-screen")),
         tr("Relaunch as administrator"), m_connBanner);
-    connect(relaunchBtn, &QPushButton::clicked, this, &MainWindow::relaunchAsAdmin);
+    connect(m_connBannerRelaunchBtn, &QPushButton::clicked, this, &MainWindow::relaunchAsAdmin);
     bannerLayout->addWidget(m_connBannerLbl, /*stretch*/ 1);
-    bannerLayout->addWidget(relaunchBtn);
+    bannerLayout->addWidget(m_connBannerRelaunchBtn);
     m_connBanner->setVisible(false);
 
     connLayout->addWidget(m_connBanner);
@@ -441,7 +481,9 @@ void MainWindow::setupUi()
     m_statusInterfaces  = new QLabel(tr("0 interfaces"));
     m_statusConnections = new QLabel(tr("0 connections"));
     m_statusConnections->setObjectName(QStringLiteral("statusConnections"));
-    m_statusThroughput  = new QLabel(QStringLiteral("↓ 0 B   ↑ 0 B"));
+    m_statusThroughput  = new QLabel(QStringLiteral("↓ 0 B/s   ↑ 0 B/s"));
+    m_statusThroughput->setObjectName(QStringLiteral("statusThroughput"));
+    m_statusThroughput->setToolTip(tr("Current traffic through this machine's network cards"));
     m_statusBackend     = new QLabel(tr("backend: unknown"));
     m_statusBackend->setObjectName(QStringLiteral("statusBackend"));
     m_statusBackend->setToolTip(tr("Active data source. Hover the value once "
@@ -535,7 +577,7 @@ void MainWindow::setupMenuAndToolbar()
     m_settingsAction = editMenu->addAction(
         QIcon::fromTheme(QStringLiteral("preferences-system")),
         tr("&Preferences…"), this, &MainWindow::openSettingsDialog);
-    m_settingsAction->setShortcut(QKeySequence::Preferences);
+    m_settingsAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+,")));
     m_settingsAction->setShortcutContext(Qt::ApplicationShortcut);
     m_settingsAction->setToolTip(tr("Preferences"));
 
@@ -678,28 +720,12 @@ void MainWindow::setupMenuAndToolbar()
     m_attrEagernessToolbarAct = toolbar->addWidget(eagerBox);
     m_attrEagernessToolbarAct->setVisible(false); // until caps say otherwise
 
-    // Visual breathing room between the iface dropdown and the filter
-    // line edit. QToolBar::addSeparator() draws a vertical divider which
-    // also pads either side by the style's default spacing.
-    m_connFilterSepAct = toolbar->addSeparator();
-
-    // Expanding spacer: pushes the Filter group to the right edge of
-    // the toolbar. When the window is too narrow to accommodate
-    // everything, Qt collapses this spacer first (it has 0 minimum
-    // width) so the filter falls back to sitting next to the iface
-    // dropdown rather than being clipped.
-    auto *spacer = new QWidget(toolbar);
-    spacer->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
-    m_connFilterSpacerAct = toolbar->addWidget(spacer);
-
-    // Free-form filter expression bar. Sits next to the iface filter and
-    // is only meaningful on the Connections tab — visibility tracks the
-    // current tab via updateConnIfaceFilterVisibility(). The trailing
-    // "?" action pops a persistent syntax cheat-sheet popup.
-    auto *filterBox       = new QWidget(toolbar);
-    filterBox->setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Preferred);
+    // Free-form filter expression bar, above the table it filters (in the
+    // toolbar it ended up in the overflow menu on normal window sizes). The
+    // trailing "?" action pops a persistent syntax cheat-sheet popup.
+    auto *filterBox       = new QWidget(m_connTab);
     auto *filterLayout    = new QHBoxLayout(filterBox);
-    filterLayout->setContentsMargins(4, 0, 0, 0);
+    filterLayout->setContentsMargins(6, 4, 6, 4);
     filterLayout->setSpacing(6);
     auto *filterLabel     = new QLabel(tr("Filter:"), filterBox);
     filterLabel->setForegroundRole(QPalette::WindowText);
@@ -707,9 +733,7 @@ void MainWindow::setupMenuAndToolbar()
     m_connFilterEdit->setObjectName(QStringLiteral("connFilterEdit"));
     m_connFilterEdit->setClearButtonEnabled(true);
     m_connFilterEdit->setPlaceholderText(
-        tr("e.g.  proto:tcp and dport=443"));
-    m_connFilterEdit->setMinimumWidth(240);
-    m_connFilterEdit->setMaximumWidth(440);
+        tr("e.g.  firefox   or   proto:tcp and dport=443"));
     m_connFilterEdit->setToolTip(tr("Filter expression — click ? for syntax"));
     QAction *helpAct = m_connFilterEdit->addAction(
         QIcon::fromTheme(QStringLiteral("help-contextual"),
@@ -721,7 +745,7 @@ void MainWindow::setupMenuAndToolbar()
     filterLayout->addWidget(m_connFilterEdit);
     connect(m_connFilterEdit, &QLineEdit::textChanged, this,
             &MainWindow::onConnFilterTextChanged);
-    m_connFilterToolbarAct = toolbar->addWidget(filterBox);
+    static_cast<QVBoxLayout *>(m_connTab->layout())->insertWidget(0, filterBox);
 
     // View menu: menu-bar + toolbar visibility toggles, pause mirror,
     // and the per-tab iface-filter submenu. The toolbar's built-in
@@ -895,13 +919,15 @@ void MainWindow::applySettingsToUi()
         const auto mode = m_settings->connectionViewMode();
         m_connGroupProxy->setShowGroupDetails(m_settings->showGroupHeaderDetails());
         m_connGroupProxy->setSortWithinGroups(m_settings->sortWithinGroups());
+        const bool modeChanged = m_connGroupProxy->viewMode() != mode;
         m_connGroupProxy->setViewMode(mode);
         const bool flat = (mode == Settings::ConnectionViewMode::Flat);
         m_connView->setRootIsDecorated(!flat);
         m_connView->setItemsExpandable(!flat);
         m_connView->setIndentation(flat ? 0 : 14);
         m_connView->setExpandsOnDoubleClick(!flat);
-        if (!flat) m_connView->expandAll();
+        // Only then: any other setting must not reopen what the user closed.
+        if (!flat && modeChanged) m_connView->expandAll();
         // Keep the view-mode dropdown in the toolbar in sync if a
         // change came in via the Settings dialog rather than the
         // dropdown itself.
@@ -973,12 +999,15 @@ void MainWindow::applySettingsToUi()
     // Push the persisted filter expression into the line edit (if it
     // doesn't already match) so external Settings changes show up live.
     if (m_connFilterEdit) {
+        // Compared with what was saved last, not with the text: that may be
+        // half typed.
         const QString persisted = m_settings->connectionFilterExpr();
-        if (m_connFilterEdit->text() != persisted) {
-            QSignalBlocker block(m_connFilterEdit);
+        if (m_savedFilterExpr != persisted) {
+            m_savedFilterExpr = persisted;
+            const QSignalBlocker block(m_connFilterEdit);
             m_connFilterEdit->setText(persisted);
+            applyConnFilterExpr();
         }
-        applyConnFilterExpr();
     }
 }
 
@@ -995,12 +1024,6 @@ void MainWindow::updateConnIfaceFilterVisibility()
         m_connIfaceFilterToolbarAct->setVisible(onConn);
     if (m_connViewModeToolbarAct)
         m_connViewModeToolbarAct->setVisible(onConn);
-    if (m_connFilterSepAct)
-        m_connFilterSepAct->setVisible(onConn);
-    if (m_connFilterSpacerAct)
-        m_connFilterSpacerAct->setVisible(onConn);
-    if (m_connFilterToolbarAct)
-        m_connFilterToolbarAct->setVisible(onConn);
     if (m_connIfaceFilterMenuAct)
         m_connIfaceFilterMenuAct->setEnabled(onConn);
     if (m_connViewModeMenuAct)
@@ -1044,14 +1067,20 @@ void MainWindow::applyConnFilterExpr()
         pal.setColor(QPalette::Text, errText);
         m_connFilterEdit->setPalette(pal);
         m_connFilterEdit->setToolTip(tr("Filter error: %1").arg(err));
+        m_filterErrorShown = true;
+        statusBar()->showMessage(tr("Filter not applied: %1").arg(err));
     } else {
         m_connFilterEdit->setPalette(QPalette{});
+        if (std::exchange(m_filterErrorShown, false))
+            statusBar()->clearMessage();
         m_connFilterEdit->setToolTip(tr("Filter expression — click ? for syntax"));
     }
     // Persist only valid expressions (or empty) — don't litter QSettings
     // with garbage that the user is mid-typing into.
-    if (err.isEmpty() && m_settings)
+    if (err.isEmpty() && m_settings) {
+        m_savedFilterExpr = text;
         m_settings->setConnectionFilterExpr(text);
+    }
 }
 
 void MainWindow::showFilterHelp()
@@ -1128,7 +1157,7 @@ void MainWindow::showAboutDialog()
 
     const QString body = tr(
         "<h3>qiftop %1</h3>"
-        "<p>An iftop-style network monitor for Qt 6 on Linux.</p>"
+        "<p>An iftop-style network monitor for Qt 6.</p>"
         "<p>%2<br>"
         "Qt runtime: %3</p>"
         "%4"
@@ -1168,15 +1197,17 @@ void MainWindow::showShortcutsDialog()
         "<tr><td><b>Esc</b></td>"
         "<td>Clear the filter expression (when filter bar has focus)</td></tr>"
         "<tr><th align=left colspan=2>Selection</th></tr>"
+        "<tr><td><b>Enter</b> / double-click</td>"
+        "<td>Details of a connection</td></tr>"
         "<tr><td><b>Ctrl+C</b></td>"
         "<td>Copy selected rows to clipboard "
         "(connections as flow lines, interfaces as TSV)</td></tr>"
         "<tr><th align=left colspan=2>Context menu (right-click a row)</th></tr>"
         "<tr><td>Connections</td>"
-        "<td>Copy source / destination / line · "
-        "Show / Hide flows to/from peer · Resolve hostname</td></tr>"
+        "<td>Details · Copy source / destination / line · "
+        "Show / hide flows to/from peer · Filter by process / container</td></tr>"
         "<tr><td>Interfaces</td>"
-        "<td>Copy interface name · Reset counters</td></tr>"
+        "<td>Add to / remove from the tray summary</td></tr>"
         "<tr><th align=left colspan=2>Filter mini-language</th></tr>"
         "<tr><td colspan=2>The filter bar accepts a small expression "
         "language — click the <b>?</b> button next to it for the full "
@@ -1205,7 +1236,7 @@ void MainWindow::applyConnIfaceFilterToProxy()
         else if (set.size() == 1)
             m_connIfaceFilterBtn->setText(*set.cbegin());
         else
-            m_connIfaceFilterBtn->setText(tr("%n interface(s)", nullptr, set.size()));
+            m_connIfaceFilterBtn->setText(tr("%1 interfaces").arg(set.size()));
     }
 
     // Iface filter is one of the things rendered into the title bar; keep
@@ -1230,6 +1261,12 @@ void MainWindow::rebuildConnIfaceFilterMenu(const QList<InterfaceStats> &stats)
 
     const QStringList   visibleList = m_settings->connectionVisibleIfaces();
     const QSet<QString> visible(visibleList.begin(), visibleList.end());
+
+    // Same entries as last time, or the user is in it: leave it alone.
+    const QPair signature{names, visibleList};
+    if (signature == m_ifaceMenuSignature || m_connIfaceFilterMenu->isVisible())
+        return;
+    m_ifaceMenuSignature = signature;
 
     m_connIfaceFilterMenu->clear();
 
@@ -1268,13 +1305,13 @@ void MainWindow::onSettingsChanged()
     applySettingsToUi();
 }
 
-void MainWindow::onStatsUpdated(const QList<InterfaceStats> &stats)
+void MainWindow::onStatsUpdated(const QList<InterfaceStats> &stats, qint64 sampleMs)
 {
     if (!m_paused)
-        m_netModel->updateStats(stats);
-    updateStatusBar(stats);
+        m_netModel->updateStats(stats, sampleMs);
     if (m_tray)
-        m_tray->onStatsUpdated(stats);
+        m_tray->onStatsUpdated(stats, sampleMs);
+    updateStatusBar(stats);
     rebuildConnIfaceFilterMenu(stats);
 
     // Feed the connections model the latest set of our own addresses so it
@@ -1291,12 +1328,12 @@ void MainWindow::onStatsUpdated(const QList<InterfaceStats> &stats)
     m_connModel->setLocalAddresses(std::move(locals));
 }
 
-void MainWindow::onConnectionsUpdated(const QList<Connection> &conns)
+void MainWindow::onConnectionsUpdated(const QList<Connection> &conns, qint64 sampleMs)
 {
     if (!m_paused)
-        m_connModel->updateConnections(conns);
-    m_statusConnections->setText(tr("%n connection(s)", nullptr,
-                                    static_cast<int>(conns.size())));
+        m_connModel->updateConnections(conns, sampleMs);
+    m_statusConnections->setText(conns.size() == 1 ? tr("1 connection")
+                                                   : tr("%1 connections").arg(conns.size()));
 }
 
 void MainWindow::onConnectionsAttributionRefined(const QList<Connection> &patch)
@@ -1666,23 +1703,9 @@ void MainWindow::copyTableSelectionToClipboard(QAbstractItemView *view)
         QApplication::clipboard()->setText(lines.join(QLatin1Char('\n')));
 }
 
-void MainWindow::filterByConnectionRow(const QPoint &pos, bool exclude)
+void MainWindow::filterByPeer(const QString &peer, bool exclude)
 {
-    if (!m_connView || !m_connFilterEdit || !m_connModel || !m_connProxy) return;
-    const QModelIndex viewIdx = m_connView->indexAt(pos);
-    if (!viewIdx.isValid()) return;
-    // viewIdx may be a group row (no source flow); skip it.
-    if (m_connGroupProxy && m_connGroupProxy->isGroupIndex(viewIdx)) return;
-    const QModelIndex filterIdx = m_connGroupProxy
-                                      ? m_connGroupProxy->mapToSource(viewIdx)
-                                      : viewIdx;
-    if (!filterIdx.isValid()) return;
-    const QModelIndex srcIdx = m_connProxy->mapToSource(filterIdx);
-    if (!srcIdx.isValid()) return;
-
-    const QString peer = m_connModel->peerAddressText(srcIdx.row());
-    if (peer.isEmpty()) return;
-
+    if (!m_connFilterEdit) return;
     // Quote the address so IPv6 colons can't be mis-tokenised by the
     // filter parser. `host` matches both endpoints' addresses and (when
     // resolution is enabled) hostnames; for excluding it's the same field
@@ -1700,24 +1723,46 @@ void MainWindow::quitFromTray()
     qApp->quit();
 }
 
-void MainWindow::onConnectionsPermissionDenied(const QString &detail)
+void MainWindow::showBanner(BannerKind kind, const QString &text)
 {
     if (!m_connBanner) return;
-    m_connBannerLbl->setText(tr("Cannot enumerate connections — %1. "
-                                "Per-flow data requires CAP_NET_ADMIN.")
-                                 .arg(detail));
-    m_connBanner->setVisible(true);
+    m_bannerKind = kind;
+    m_connBannerLbl->setText(text);
+    // The agent already has the privileges; another copy of the GUI as root
+    // would not change what it reports.
+    m_connBannerRelaunchBtn->setVisible(!m_usingAgent);
+    m_connBanner->setVisible(kind != BannerKind::None);
+}
+
+void MainWindow::onConnectionsPermissionDenied(const QString &detail)
+{
+    showBanner(BannerKind::Permission,
+               tr("Cannot enumerate connections — %1. "
+                  "Per-flow data requires CAP_NET_ADMIN.").arg(detail));
 }
 
 void MainWindow::onConnectionsAccountingUnavailable(const QString &detail)
 {
-    if (!m_connBanner) return;
     // Don't clobber a more serious EPERM banner that's already showing.
-    if (m_connBanner->isVisible()) return;
-    m_connBannerLbl->setText(tr("Per-flow byte/packet counters disabled — %1. "
-                                "Flows will appear but rates and totals will read 0.")
-                                 .arg(detail));
-    m_connBanner->setVisible(true);
+    if (m_bannerKind != BannerKind::None) return;
+    showBanner(BannerKind::Accounting,
+               tr("Per-flow byte/packet counters disabled — %1. "
+                  "Flows will appear but rates and totals will read 0.").arg(detail));
+}
+
+void MainWindow::onBackendAvailableChanged(bool available)
+{
+    if (!available) {
+        // Frozen numbers would look like live ones: no interfaces, and flows
+        // turn stale and age out.
+        onStatsUpdated({});
+        onConnectionsUpdated({});
+        m_statusBackend->setText(tr("agent not responding"));
+        m_statusBackend->setStyleSheet(QStringLiteral("color: white; background: #b00020;"));
+        return;
+    }
+    setBackendInfo(m_usingAgent, m_agentVersion, m_backendCaps);
+    refreshAgentHeartbeat();
 }
 
 void MainWindow::relaunchAsAdmin()
@@ -1741,6 +1786,16 @@ void MainWindow::relaunchAsAdmin()
     }
 
     util::PrivilegeEscalator esc(this);
+    esc.setOnHelperExit([self = QPointer<MainWindow>(this),
+                         server = QPointer<util::HandoffServer>(sockPath.isEmpty() ? nullptr : handoff),
+                         banner = m_connBannerLbl->text()](int code) {
+        if (!self || self->m_proxyMode || code == 0)
+            return;
+        self->m_connBannerLbl->setText(banner);
+        self->statusBar()->showMessage(
+            tr("Not relaunched: the password prompt was cancelled or failed."), 8000);
+        if (server) server->deleteLater();
+    });
     esc.setVerbose(util::logging::isVerbose());
     connect(&esc, &util::PrivilegeEscalator::status, this, [this](const QString &s) {
         if (m_connBannerLbl)
@@ -1870,10 +1925,10 @@ void MainWindow::notifyAgentCadence(int intervalMs)
     QString css;
     QString suffix;
     if (intervalMs <= 0) {
-        css    = QStringLiteral("color: palette(highlightedText); background: #b00020;");
+        css    = QStringLiteral("color: white; background: #b00020;");
         suffix = tr(" — paused");
     } else if (intervalMs > 1500) {
-        css    = QStringLiteral("color: palette(windowText); background: #c69026;");
+        css    = QStringLiteral("color: black; background: #c69026;");
         suffix = tr(" — slowed (%1 ms)").arg(intervalMs);
     } else {
         css    = QString(); // back to default appearance
@@ -2069,6 +2124,10 @@ void MainWindow::showConnectionContextMenu(const QPoint &pos)
             const QString lineText = m_connModel->copyTextForFlow(row);
             const QString peer     = m_connModel->peerAddressText(row);
 
+            const QPersistentModelIndex rowIdx(srcIdx);
+            connect(menu.addAction(tr("Details…")), &QAction::triggered, this,
+                    [this, rowIdx] { showConnectionDetails(rowIdx.isValid() ? rowIdx.row() : -1); });
+            menu.addSeparator();
             auto *copySrc  = menu.addAction(tr("Copy source: %1").arg(srcText));
             auto *copyDst  = menu.addAction(tr("Copy destination: %1").arg(dstText));
             menu.addSeparator();
@@ -2083,17 +2142,13 @@ void MainWindow::showConnectionContextMenu(const QPoint &pos)
 
             if (!peer.isEmpty()) {
                 menu.addSeparator();
-                // The captured `pos` is in viewport coordinates relative to
-                // m_connView and is the same point we'll re-resolve to a row
-                // when the user clicks the action; this stays correct even
-                // if the proxy resorts before the action fires.
-                const QPoint capturePos = pos;
+                // The peer is taken now: rows move while the menu is open.
                 auto *only    = menu.addAction(tr("Show only flows to/from %1").arg(peer));
                 auto *exclude = menu.addAction(tr("Hide flows to/from %1").arg(peer));
                 connect(only,    &QAction::triggered, this,
-                        [this, capturePos] { filterByConnectionRow(capturePos, /*exclude=*/false); });
+                        [this, peer] { filterByPeer(peer, /*exclude=*/false); });
                 connect(exclude, &QAction::triggered, this,
-                        [this, capturePos] { filterByConnectionRow(capturePos, /*exclude=*/true);  });
+                        [this, peer] { filterByPeer(peer, /*exclude=*/true);  });
             }
 
             // ---- Attribution section ------------------------------------
@@ -2215,20 +2270,94 @@ void MainWindow::showConnectionContextMenu(const QPoint &pos)
 
 void MainWindow::updateStatusBar(const QList<InterfaceStats> &stats)
 {
-    quint64 totalRx = 0;
-    quint64 totalTx = 0;
-    int count = 0;
-    for (const auto &s : stats) {
-        if (s.isLoopback)
-            continue;
-        ++count;
-        totalRx += s.rxBytes;
-        totalTx += s.txBytes;
-    }
-    m_statusInterfaces->setText(tr("%n interface(s)", nullptr, count));
+    const auto count = std::ranges::count(stats, false, &InterfaceStats::isLoopback);
+    m_statusInterfaces->setText(count == 1 ? tr("1 interface") : tr("%1 interfaces").arg(count));
+    if (!m_tray) return;
+    const auto total = m_tray->rates().totals();
     m_statusThroughput->setText(QStringLiteral("↓ %1   ↑ %2")
-                                    .arg(util::formatBytes(totalRx),
-                                         util::formatBytes(totalTx)));
+                                    .arg(util::formatByteRate(total.rxRate),
+                                         util::formatByteRate(total.txRate)));
+}
+
+int MainWindow::connSourceRow(const QModelIndex &viewIdx) const
+{
+    if (!viewIdx.isValid() || m_connGroupProxy->isGroupIndex(viewIdx))
+        return -1;
+    const QModelIndex filterIdx = m_connGroupProxy->mapToSource(viewIdx);
+    const QModelIndex srcIdx =
+        filterIdx.isValid() ? m_connProxy->mapToSource(filterIdx) : QModelIndex{};
+    return srcIdx.isValid() ? srcIdx.row() : -1;
+}
+
+void MainWindow::showConnectionDetails(int row)
+{
+    if (row < 0) return;
+    const auto c = m_connModel->index(row, 0)
+                       .data(ConnectionModel::ConnectionRole).value<Connection>();
+    const QString title = m_connModel->copyTextForFlow(row);
+    const QString source =
+        m_connModel->copyTextForEndpoint(row, ConnectionModel::FlowEnd::Source);
+    const QString dest =
+        m_connModel->copyTextForEndpoint(row, ConnectionModel::FlowEnd::Destination);
+    const QString processText =
+        m_connModel->index(row, static_cast<int>(ConnectionModel::Column::Process))
+            .data(Qt::DisplayRole).toString();
+
+    auto *dlg = new QDialog(this);
+    dlg->setObjectName(QStringLiteral("connDetailsDialog"));
+    dlg->setAttribute(Qt::WA_DeleteOnClose);
+    dlg->setWindowTitle(title);
+    auto *label = new QLabel(dlg);
+    label->setTextFormat(Qt::RichText);
+    label->setWordWrap(true);
+    label->setTextInteractionFlags(Qt::TextSelectableByMouse | Qt::TextSelectableByKeyboard);
+    label->setAlignment(Qt::AlignTop | Qt::AlignLeft);
+
+    const auto render = [this, label, c, source, dest, processText] {
+        QString html = QStringLiteral("<table cellpadding=3>");
+        const auto line = [&html](const QString &name, const QString &value) {
+            if (!value.isEmpty())
+                html += QStringLiteral("<tr><td><b>%1</b></td><td>%2</td></tr>")
+                            .arg(name, value.toHtmlEscaped());
+        };
+        line(tr("Source"), source);
+        line(tr("Destination"), dest);
+        line(tr("Interface"), c.iface);
+        line(tr("Received"), util::formatBytes(c.rxBytes));
+        line(tr("Sent"), util::formatBytes(c.txBytes));
+        line(tr("Process"), c.process.pid > 0
+                 ? QStringLiteral("%1 [pid %2]").arg(c.process.comm).arg(c.process.pid)
+                 : processText);
+        const auto it = m_procDetails.constFind(c.process.pid);
+        if (c.process.pid > 0 && it != m_procDetails.constEnd()
+            && (it->comm.isEmpty() || c.process.comm.isEmpty() || it->comm == c.process.comm)) {
+            line(tr("Executable"), it->exe);
+            line(tr("Command line"), it->cmdline);
+            line(tr("Directory"), it->cwd);
+        }
+        QStringList chain;
+        for (const auto &ci : c.containerChain)
+            chain << QStringLiteral("%1: %2").arg(ci.runtime, ci.name.isEmpty() ? ci.id : ci.name);
+        if (chain.isEmpty() && !c.container.runtime.isEmpty())
+            chain << QStringLiteral("%1: %2").arg(c.container.runtime,
+                c.container.name.isEmpty() ? c.container.id : c.container.name);
+        line(tr("Container"), chain.join(QStringLiteral(" → ")));
+        label->setText(html + QStringLiteral("</table>"));
+    };
+    render();
+    if (c.process.pid > 0) {
+        connect(this, &MainWindow::processDetailsCached, dlg,
+                [render, pid = c.process.pid](qint32 p) { if (p == pid) render(); });
+        m_connMonitor->requestProcessDetails(c.process.pid);
+    }
+
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close, dlg);
+    connect(buttons, &QDialogButtonBox::rejected, dlg, &QDialog::close);
+    auto *lay = new QVBoxLayout(dlg);
+    lay->addWidget(label, 1);
+    lay->addWidget(buttons);
+    dlg->resize(560, 320);
+    dlg->show();
 }
 
 namespace {
@@ -2307,14 +2436,11 @@ void MainWindow::showConnHeaderMenu(const QPoint &pos)
     const int processCol = static_cast<int>(ConnectionModel::Column::Process);
     const int containerCol = static_cast<int>(ConnectionModel::Column::Container);
 
-    // RxMax/TxMax and attribution visibility are governed by settings in
-    // applySettingsToUi(); pin them as "default hidden" so Reset does the
-    // same thing.
+    // RxMax/TxMax visibility follows the gauge setting (applySettingsToUi());
+    // hidden is their default. Process and Container are shown by default.
     const QSet<int> alwaysHidden{
         static_cast<int>(ConnectionModel::Column::RxMax),
         static_cast<int>(ConnectionModel::Column::TxMax),
-        processCol,
-        containerCol,
     };
     QMenu menu(this);
     populateHeaderMenu(&menu, m_connView->header(), alwaysHidden,
@@ -2330,4 +2456,5 @@ void MainWindow::showConnHeaderMenu(const QPoint &pos)
             return false;
         });
     menu.exec(m_connView->header()->viewport()->mapToGlobal(pos));
+    applySettingsToUi(); // capability- and gauge-dependent columns
 }

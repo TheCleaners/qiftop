@@ -11,7 +11,6 @@ TrayManager::TrayManager(Settings *settings, QObject *parent)
     : QObject(parent)
     , m_settings(settings)
 {
-    m_elapsed.start();
 
     m_icon = new QSystemTrayIcon(this);
     m_icon->setIcon(QIcon::fromTheme(QStringLiteral("network-transmit-receive"),
@@ -33,10 +32,7 @@ TrayManager::TrayManager(Settings *settings, QObject *parent)
             [this](QSystemTrayIcon::ActivationReason r) { onActivated(int(r)); });
 
     // Refresh tooltip whenever the user changes which interfaces are summarised.
-    connect(m_settings, &Settings::changed, this, [this] {
-        if (!m_prev.isEmpty())
-            rebuildTooltip({}); // re-render from cached prev only — see note
-    });
+    connect(m_settings, &Settings::changed, this, &TrayManager::rebuildTooltip);
 }
 
 TrayManager::~TrayManager()
@@ -73,56 +69,28 @@ void TrayManager::onActivated(int reason)
     }
 }
 
-void TrayManager::onStatsUpdated(const QList<InterfaceStats> &stats)
+void TrayManager::onStatsUpdated(const QList<InterfaceStats> &stats, qint64 sampleMs)
 {
-    rebuildTooltip(stats);
+    m_rates.updateStats(stats, sampleMs);
+    rebuildTooltip();
 }
 
-void TrayManager::rebuildTooltip(const QList<InterfaceStats> &stats)
+void TrayManager::rebuildTooltip()
 {
-    const qint64 nowMs   = m_elapsed.elapsed();
-    const qint64 deltaMs = nowMs - m_lastElapsedMs;
-    const double dt      = deltaMs > 0 ? deltaMs / 1000.0 : 1.0;
-
-    // For each interface compute rate from previous sample, while excluding
-    // loopbacks from the aggregate totals (consistent with the status bar).
-    double totalRx = 0.0, totalTx = 0.0;
-    QStringList perIfLines;
+    const auto total = m_rates.totals();
+    QStringList lines{tr("Total: ↓ %1   ↑ %2")
+                          .arg(util::formatByteRate(total.rxRate),
+                               util::formatByteRate(total.txRate))};
     const QStringList selected = m_settings->trayInterfaces();
-
-    for (const InterfaceStats &s : stats) {
-        double rx = 0.0, tx = 0.0;
-        if (auto it = m_prev.constFind(s.name); it != m_prev.constEnd()) {
-            rx = static_cast<double>(s.rxBytes - it->rxBytes) / dt;
-            tx = static_cast<double>(s.txBytes - it->txBytes) / dt;
-        }
-        if (!s.isLoopback) {
-            totalRx += rx;
-            totalTx += tx;
-        }
-        if (selected.contains(s.name)) {
-            perIfLines << QStringLiteral("%1: ↓ %2 ↑ %3")
-                              .arg(s.name,
-                                   util::formatByteRate(rx),
-                                   util::formatByteRate(tx));
-        }
-    }
-
-    // Update prev cache + timestamp only when we actually got a new snapshot.
-    if (!stats.isEmpty()) {
-        m_prev.clear();
-        for (const InterfaceStats &s : stats)
-            m_prev.insert(s.name, s);
-        m_lastElapsedMs = nowMs;
-    }
-
-    QStringList lines;
-    lines << tr("Total: ↓ %1   ↑ %2")
-                 .arg(util::formatByteRate(totalRx),
-                      util::formatByteRate(totalTx));
-    if (!perIfLines.isEmpty()) {
-        lines << QString(); // blank separator
-        lines << perIfLines;
+    for (const auto &row : m_rates.rows()) {
+        if (!selected.contains(row.current.name))
+            continue;
+        if (lines.size() == 1)
+            lines << QString(); // blank separator
+        lines << QStringLiteral("%1: ↓ %2 ↑ %3")
+                     .arg(row.current.name,
+                          util::formatByteRate(row.rxRate),
+                          util::formatByteRate(row.txRate));
     }
     m_icon->setToolTip(lines.join(QLatin1Char('\n')));
 }

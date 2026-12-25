@@ -123,7 +123,7 @@ void ConnectionAttributionDelegate::paint(QPainter *painter,
             primaryText = comm.isEmpty() ? QStringLiteral("pid %1").arg(pid) : comm;
             annoText    = QStringLiteral("[%1]").arg(pid);
         } else {
-            primaryText = QStringLiteral("—");
+            primaryText = index.data(Qt::DisplayRole).toString(); // why there is none
         }
     } else {  // Container
         const QString runtime = index.data(ConnectionModel::ContainerRuntimeRole).toString();
@@ -131,7 +131,7 @@ void ConnectionAttributionDelegate::paint(QPainter *painter,
         const QString name    = index.data(ConnectionModel::ContainerNameRole).toString();
         const QStringList chain = index.data(ConnectionModel::ContainerChainRole).toStringList();
         if (runtime.isEmpty() && id.isEmpty() && name.isEmpty()) {
-            primaryText = QStringLiteral("(host)");
+            primaryText = index.data(Qt::DisplayRole).toString();
         } else {
             italicWhenUnattributed = false;
             const QString display = !name.isEmpty() ? name : id.left(12);
@@ -157,7 +157,11 @@ void ConnectionAttributionDelegate::paint(QPainter *painter,
                                                 primaryMaxWidth);
 
     painter->setFont(primaryFont);
-    painter->setPen(attributed ? primary : annotation);
+    // The model colours the reason label (forwarded, orphaned, ...) and stale rows.
+    const QVariant fg = index.data(Qt::ForegroundRole);
+    painter->setPen(!selected && fg.isValid() ? qvariant_cast<QColor>(fg)
+                    : attributed              ? primary
+                                              : annotation);
     painter->drawText(r.adjusted(0, 0, -annoWidth, 0),
                       Qt::AlignVCenter | Qt::AlignLeft, elided);
 

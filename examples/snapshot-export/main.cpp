@@ -28,6 +28,8 @@
 #include <QTextStream>
 #include <QTimer>
 
+#include <cstdio>
+
 using qiftop::aggregate::ConnectionAggregator;
 using qiftop::backend::dbus_client::DBusConnectionMonitor;
 
@@ -117,10 +119,21 @@ int main(int argc, char **argv)
     auto *agg     = new ConnectionAggregator(&app);
     QObject::connect(monitor, &ConnectionMonitor::connectionsUpdated,
                      agg,     &ConnectionAggregator::updateConnections);
+    if (format != QStringLiteral("csv") && format != QStringLiteral("json")) {
+        QTextStream(stderr) << "qiftop-snapshot-export: unknown format '" << format
+                            << "' (csv or json)\n";
+        return 2;
+    }
     monitor->setDesiredIntervalMs(1000);
     monitor->start();
 
     QTimer::singleShot(waitMs, &app, [&] {
+        if (!agg->hasRates()) {
+            QTextStream(stderr) << "qiftop-snapshot-export: no data from qiftop-agent within "
+                                << waitMs << " ms\n";
+            app.exit(1);
+            return;
+        }
         FlowSnapshot snap(agg->rows());
         const QByteArray data = (format == QStringLiteral("json"))
             ? util::exporter::toJson(snap)
@@ -128,7 +141,13 @@ int main(int argc, char **argv)
 
         int rc = 0;
         if (output.isEmpty()) {
-            QTextStream(stdout) << QString::fromUtf8(data);
+            const bool ok = std::fwrite(data.constData(), 1, size_t(data.size()), stdout)
+                                == size_t(data.size())
+                         && std::fflush(stdout) == 0;
+            if (!ok) {
+                QTextStream(stderr) << "qiftop-snapshot-export: cannot write to stdout\n";
+                rc = 1;
+            }
         } else {
             QString err;
             if (!util::exporter::save(output, data, &err)) {

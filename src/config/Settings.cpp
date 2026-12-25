@@ -77,6 +77,7 @@ Settings::Settings(QObject *parent)
 void Settings::load()
 {
     m_pollIntervalMs   = m_store.value(kPollIntervalMs,   m_pollIntervalMs).toInt();
+    m_pollIntervalMs   = qBound(100, m_pollIntervalMs, 60'000);
     m_showLoopback     = m_store.value(kShowLoopback,     m_showLoopback).toBool();
     m_showDown         = m_store.value(kShowDown,         m_showDown).toBool();
     m_ipv6Enabled      = m_store.value(kIpv6Enabled,      m_ipv6Enabled).toBool();
@@ -86,8 +87,10 @@ void Settings::load()
     m_connVisibleIfaces = m_store.value(kConnVisibleIfaces, m_connVisibleIfaces).toStringList();
     m_connStaleRetentionSecs    = m_store.value(kConnStaleRetentionSecs,
                                                 m_connStaleRetentionSecs).toInt();
+    m_connStaleRetentionSecs    = qBound(0, m_connStaleRetentionSecs, 600);
     m_connStaleRetentionSecsUdp = m_store.value(kConnStaleRetentionSecsUdp,
                                                 m_connStaleRetentionSecsUdp).toInt();
+    m_connStaleRetentionSecsUdp = qBound(0, m_connStaleRetentionSecsUdp, 600);
     m_udpAggregateByPeer        = m_store.value(kUdpAggregateByPeer,
                                                 m_udpAggregateByPeer).toBool();
     m_resolveIfaceAddrsAsLocalhost = m_store.value(kResolveIfaceAsLocalhost,
@@ -103,12 +106,14 @@ void Settings::load()
     m_interfaceGaugeEnabled        = m_store.value(kInterfaceGaugeEnabled,
                                                 m_interfaceGaugeEnabled).toBool();
     m_throughputMaxMode            = static_cast<ThroughputMaxMode>(
-        m_store.value(kThroughputMaxMode,
-                      static_cast<int>(m_throughputMaxMode)).toInt());
+        qBound(0, m_store.value(kThroughputMaxMode,
+                                static_cast<int>(m_throughputMaxMode)).toInt(), 1));
     m_throughputWindowSecs         = m_store.value(kThroughputWindowSecs,
                                                 m_throughputWindowSecs).toInt();
+    m_throughputWindowSecs         = qBound(2, m_throughputWindowSecs, 3600);
     m_rateSmoothingMs              = m_store.value(kRateSmoothingMs,
                                                 m_rateSmoothingMs).toInt();
+    m_rateSmoothingMs              = qBound(0, m_rateSmoothingMs, 60'000);
     // Migrate legacy whole-second setting if present and the new key
     // is at its default. Keeps prior user prefs visually unchanged
     // (1s previously → 1000ms now) on first run after upgrade.
@@ -360,6 +365,7 @@ void Settings::setStartOnLogin(bool v)
 {
     // No QSettings persistence: source of truth is the autostart file.
     // Only emit changed() when the on-disk state actually changes.
+    if (!m_persist) return; // would leave a root-owned file in the user's home
     const bool before = qiftop::autostart::isEnabled();
     if (before == v) return;
     if (qiftop::autostart::setEnabled(v))

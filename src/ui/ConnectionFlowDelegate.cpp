@@ -1,5 +1,6 @@
 #include "ConnectionFlowDelegate.h"
 #include "ConnectionModel.h"
+#include "Contrast.h"
 
 #include <QAbstractTextDocumentLayout>
 #include <QApplication>
@@ -55,7 +56,8 @@ FlowColors pickFlowColors(const QStyleOptionViewItem &option, bool selected,
 // Colour for a group-header chip "kind", using the configurable chip
 // palette (distinct from the flow-row peer colours). Selected rows fall
 // back to HighlightedText for contrast; invalid palette entries fall
-// back to the theme's muted colour.
+// back to the theme's muted colour. Adjusted where they would be hard to read
+// on the theme's background.
 QString chipColor(const QStyleOptionViewItem &option, bool selected,
                   const QString &kind, const ChipPalette &pal)
 {
@@ -63,7 +65,8 @@ QString chipColor(const QStyleOptionViewItem &option, bool selected,
         return option.palette.color(QPalette::HighlightedText).name(QColor::HexArgb);
     const QColor muted = option.palette.color(QPalette::PlaceholderText);
     const auto pick = [&](const QColor &c) {
-        return (c.isValid() ? c : muted).name(QColor::HexArgb);
+        return qiftop::ui::readable(c.isValid() ? c : muted,
+                                    option.palette.color(QPalette::Base)).name();
     };
     if (kind == QLatin1String("process") || kind == QLatin1String("container")
         || kind == QLatin1String("iface"))
@@ -211,7 +214,8 @@ void ConnectionFlowDelegate::paint(QPainter *painter,
     m_doc.setTextWidth(textRect.width());
 
     painter->save();
-    painter->translate(textRect.topLeft());
+    painter->translate(textRect.left(),
+                       textRect.top() + qMax(0.0, (textRect.height() - m_doc.size().height()) / 2));
     QAbstractTextDocumentLayout::PaintContext ctx;
     ctx.palette.setColor(QPalette::Text,
                          opt.palette.color(opt.state & QStyle::State_Selected

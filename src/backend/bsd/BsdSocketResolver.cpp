@@ -1,5 +1,6 @@
 #include "BsdSocketResolver.h"
 
+#include "backend/bsd/PacketParser.h"
 #include "util/Logging.h"
 
 #if defined(__NetBSD__) || defined(__FreeBSD__)
@@ -72,9 +73,7 @@ Endpoint endpointFromSockaddr(const sockaddr *sa)
         ep.port    = qFromBigEndian<quint16>(&sin->sin_port);
     } else if (sa->sa_family == AF_INET6) {
         const auto *sin6 = reinterpret_cast<const sockaddr_in6 *>(sa);
-        Q_IPV6ADDR raw;
-        memcpy(&raw, &sin6->sin6_addr, 16);
-        ep.address = QHostAddress(raw);
+        ep.address = addressFromIn6(&sin6->sin6_addr);
         ep.port    = qFromBigEndian<quint16>(&sin6->sin6_port);
     }
     return ep;

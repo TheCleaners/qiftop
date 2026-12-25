@@ -354,20 +354,32 @@ you only need the peer uid (as the handoff credential gate does). See the
 ### 7.6 Per-flow capture — libpcap/BPF (there is no conntrack)
 
 This is the iftop model and the portable BSD/macOS datapath. Worker thread
-opens one `pcap_open_live` handle per up interface (non-promiscuous, snaplen
+opens one pcap handle per up interface (non-promiscuous, snaplen
 ~128 — enough for L2+IPv6+TCP headers), non-blocking, with a `QSocketNotifier`
 on `pcap_get_selectable_fd` so capture is event-driven, not polled. Gotchas:
 
 * **Link-layer header length is per-DLT and per-OS.** Switch on
-  `pcap_datalink()`: `DLT_EN10MB` = 14 (handle one `0x8100` VLAN tag → 18),
+  `pcap_datalink()`: `DLT_EN10MB` = 14 (plus 4 per VLAN tag),
   `DLT_NULL`/`DLT_LOOP` = 4-byte address-family header, `DLT_RAW` = 0. **Do
   not hardcode `DLT_RAW`'s numeric value** — it differs across BSDs (14 on
   NetBSD, 12 elsewhere); always use the macro. We sniff the IP version nibble
   after the header rather than trusting the AF word, which sidesteps
   `DLT_NULL` host/network byte-order ambiguity.
-* **IPv6 extension headers are not chased.** We read `next header` and assume
-  L4 at +40; if it isn't TCP/UDP we simply don't read ports. Good enough for a
-  rate monitor; revisit if you need exact ports through ext-header chains.
+* **Only the first fragment has ports.** The later ones hold payload where the
+  ports would be, which used to create bogus flows. `PacketParser.h` remembers
+  the first fragment's ports (bounded) and follows IPv6 extension headers. It
+  has no BSD includes, so its tests run on Linux.
+* **One packet can be captured several times**: on a VLAN and its parent, on a
+  bridge and its members. `CaptureChoice` ties each direction of a flow to one
+  interface, preferably the one that owns our address.
+* **Interfaces come and go.** The list is compared every 3 s. When
+  `pcap_dispatch` fails, close the handle: its fd stays readable, and the
+  notifier would spin.
+* **KAME link-local addresses** from `getifaddrs` and the socket tables carry
+  the interface index in bytes 2–3; on the wire they are zero
+  (`addressFromIn6`).
+* **Dual-stack sockets** list IPv4 peers as `::ffff:a.b.c.d`, and a socket
+  bound to `::` can own IPv4 flows (`BsdFlowOwner.h`).
 * **Orientation & flow merging.** Compare src/dst against the local interface
   address set to decide tx vs rx and to merge both half-flows into one entry.
   Normalise both-local (loopback) and forwarded flows by a deterministic

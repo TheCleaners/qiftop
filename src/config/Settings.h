@@ -64,6 +64,9 @@ public:
     //   Windowed         = max of recent rates over a sliding time window
     //   CumulativeAverage = lifetime CMA of the connection's rate samples
     enum class ThroughputMaxMode : int { Windowed = 0, CumulativeAverage = 1 };
+    // False when running as root on another user's config: nothing is saved.
+    [[nodiscard]] bool canPersist() const { return m_persist; }
+
     [[nodiscard]] ThroughputMaxMode throughputMaxMode() const { return m_throughputMaxMode; }
 
     // Connections view layout. Flat = v0.1 iftop-style table. The grouped

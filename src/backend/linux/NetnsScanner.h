@@ -75,6 +75,9 @@ public:
     // touch it from the agent main thread). Clamps to the netns floor.
     void setTuning(const ResolverTuning &tuning) override;
 
+    // Stops the periodic scan while nobody is watching; resuming scans at once.
+    void setActive(bool active) override;
+
     // Demand-driven early scan (v0.4 §5). Posts a queued tick to the worker
     // thread so an unresolved container flow's netns is swept now instead of
     // at the next periodic refresh. Rate-limited internally (≈ netnsRefresh/4,
@@ -92,6 +95,7 @@ public:
 private:
     bool                              m_ready = false;
     std::atomic<bool>                 m_stop{false};
+    std::atomic<bool>                 m_active{true};
     QThread                          *m_thread = nullptr;
     NetnsScannerWorker               *m_worker = nullptr;
     // Cross-netns scan cadence (ms). Atomic because the agent main thread

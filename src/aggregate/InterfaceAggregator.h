@@ -5,6 +5,7 @@
 #include <QList>
 #include <QObject>
 
+#include "backend/SampleClock.h"
 #include "backend/NetworkMonitor.h"
 
 namespace qiftop::aggregate {
@@ -32,8 +33,20 @@ public:
     [[nodiscard]] const QList<Row> &rows() const { return m_rows; }
     [[nodiscard]] const Row        &rowAt(int i) const { return m_rows[i]; }
 
+    // Current rates of the whole host. Traffic of a container, VM or VPN passes
+    // its veth/bridge/tunnel AND the network card, so summing everything counts
+    // it several times: only network cards count, unless there are none in use
+    // (e.g. inside a container).
+    struct Totals { double rxRate = 0.0; double txRate = 0.0; };
+    [[nodiscard]] Totals totals() const;
+
+    // False until two snapshots could be compared: rates are then just 0.
+    [[nodiscard]] bool hasRates() const { return m_hasRates; }
+
 public slots:
-    void updateStats(QList<InterfaceStats> stats);
+    // `sampleMs`: when the counters were read, see backend/SampleClock.h.
+    void updateStats(QList<InterfaceStats> stats,
+                qint64 sampleMs = qiftop::backend::kUnstamped);
 
 signals:
     // Emitted around an add/remove of interfaces (row set identity changed).
@@ -48,7 +61,8 @@ private:
     QList<Row>                     m_rows; // sorted by name
     QHash<QString, InterfaceStats> m_prev;
     QElapsedTimer                  m_elapsed;
-    qint64                         m_lastElapsedMs = 0;
+    qiftop::backend::SampleClock   m_clock;
+    bool                           m_hasRates = false;
 };
 
 } // namespace qiftop::aggregate

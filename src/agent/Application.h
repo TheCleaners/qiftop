@@ -54,6 +54,13 @@ public:
     // Disclosure policy for GetProcessDetails' privileged fields. Must be set
     // before start() to take effect; defaults to Owner. Kept as a setter (not
     // a ctor arg) so existing constructions stay source-compatible.
+    // See ConnectionsService::setRefreshOverrides(). Call before start().
+    void setRefreshOverrides(int cacheMs, int netnsMs)
+    {
+        m_cacheOverrideMs = cacheMs;
+        m_netnsOverrideMs = netnsMs;
+    }
+
     void setProcessDetailsPolicy(const ProcessDetailsPolicy &policy) { m_detailsPolicy = policy; }
 
     [[nodiscard]] QString errorString() const { return m_lastError; }
@@ -72,6 +79,8 @@ private:
     ConnectionMonitor   *m_connMonitor = nullptr;
     IdleManager::Config  m_idleCfg;
     backend::AttributionEagerness m_attrMode = backend::AttributionEagerness::Balanced;
+    int                  m_cacheOverrideMs = 0;
+    int                  m_netnsOverrideMs = 0;
     ProcessDetailsPolicy m_detailsPolicy;   // default: Owner
     std::unique_ptr<backend::ProcessResolver> m_resolver;
 

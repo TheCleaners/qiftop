@@ -5,6 +5,7 @@
 #include <QDBusPendingCall>
 #include <QDBusPendingCallWatcher>
 #include <QDBusPendingReply>
+#include <QDBusVariant>
 
 #include <algorithm>
 #include <limits>
@@ -38,6 +39,7 @@ void DBusConnectionMonitor::start()
 {
     if (m_started) return;
     m_started = true;
+    m_gotSignal = false;
 
     auto conn = bus(m_useSessionBus);
     conn.connect(QString::fromLatin1(kService),
@@ -60,7 +62,13 @@ void DBusConnectionMonitor::start()
                  QString::fromLatin1(kIface),
                  QStringLiteral("AttributionChanged"),
                  this, SLOT(onAttributionChanged(QDBusMessage)));
+    conn.connect(QString::fromLatin1(kService),
+                 QString::fromLatin1(kPath),
+                 QString::fromLatin1(kIface),
+                 QStringLiteral("AccountingChanged"),
+                 this, SLOT(onAccountingChanged(bool)));
     requestInitialSnapshot();
+    requestAccountingState();
     if (m_desiredMs > 0)
         sendDesiredIntervalAsync(m_desiredMs);
     if (!m_desiredEagerness.isEmpty())
@@ -160,6 +168,11 @@ void DBusConnectionMonitor::stop()
                     QString::fromLatin1(kIface),
                     QStringLiteral("AttributionChanged"),
                     this, SLOT(onAttributionChanged(QDBusMessage)));
+    conn.disconnect(QString::fromLatin1(kService),
+                 QString::fromLatin1(kPath),
+                 QString::fromLatin1(kIface),
+                 QStringLiteral("AccountingChanged"),
+                 this, SLOT(onAccountingChanged(bool)));
 }
 
 void DBusConnectionMonitor::requestInitialSnapshot()
@@ -193,7 +206,10 @@ void DBusConnectionMonitor::requestInitialSnapshot()
                 QDBusArgument arg = args.at(0).value<QDBusArgument>();
                 qiftop::dbus::ConnectionDtoList list;
                 arg >> list;
-                emit connectionsUpdated(qiftop::dbus::fromDtos(list));
+                // Cached by the agent, possibly long ago; and once a signal has
+                // come in there is nothing left to gain from it.
+                if (!m_gotSignal)
+                    emit connectionsUpdated(qiftop::dbus::fromDtos(list), kUnknownAge);
             });
 }
 
@@ -204,15 +220,18 @@ void DBusConnectionMonitor::onConnectionsChanged(const QDBusMessage &msg)
     // emit the array; index defensively so a pre-0.3 agent doesn't crash a
     // new client (the version probe is what gates the bus name anyway).
     QDBusArgument arg;
-    if (args.size() >= 2)
+    qint64 sampleMs = kUnstamped;
+    if (args.size() >= 2) {
+        sampleMs = qint64(args.at(0).toULongLong());
         arg = args.at(1).value<QDBusArgument>();
-    else if (args.size() == 1)
+    } else if (args.size() == 1)
         arg = args.at(0).value<QDBusArgument>();
     else
         return;
     qiftop::dbus::ConnectionDtoList list;
     arg >> list;
-    emit connectionsUpdated(qiftop::dbus::fromDtos(list));
+    m_gotSignal = true;
+    emit connectionsUpdated(qiftop::dbus::fromDtos(list), sampleMs);
 }
 
 void DBusConnectionMonitor::onAttributionChanged(const QDBusMessage &msg)
@@ -232,6 +251,33 @@ void DBusConnectionMonitor::onAttributionChanged(const QDBusMessage &msg)
     arg >> list;
     if (!list.isEmpty())
         emit connectionsAttributionRefined(qiftop::dbus::fromDtos(list));
+}
+
+void DBusConnectionMonitor::requestAccountingState()
+{
+    auto call = QDBusMessage::createMethodCall(
+        QString::fromLatin1(kService), QString::fromLatin1(kPath),
+        QStringLiteral("org.freedesktop.DBus.Properties"), QStringLiteral("Get"));
+    call << QString::fromLatin1(kIface) << QStringLiteral("AccountingEnabled");
+    auto *watcher = new QDBusPendingCallWatcher(bus(m_useSessionBus).asyncCall(call), this);
+    connect(watcher, &QDBusPendingCallWatcher::finished, this,
+            [this](QDBusPendingCallWatcher *w) {
+                w->deleteLater();
+                const QDBusPendingReply<QDBusVariant> reply = *w;
+                if (!reply.isError())
+                    onAccountingChanged(reply.value().variant().toBool());
+            });
+}
+
+void DBusConnectionMonitor::onAccountingChanged(bool enabled)
+{
+    if (enabled == m_accountingOk) return;
+    m_accountingOk = enabled;
+    if (enabled)
+        emit accountingRestored();
+    else
+        emit accountingUnavailable(tr("the agent could not enable kernel flow "
+                                      "accounting (net.netfilter.nf_conntrack_acct)"));
 }
 
 void DBusConnectionMonitor::onPermissionDenied(const QString &detail)

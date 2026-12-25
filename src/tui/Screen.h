@@ -4,14 +4,17 @@
 // rest of the app is curses-agnostic (a notcurses backend could replace this
 // class). It owns the terminal lifecycle (init/shutdown) and paints a Frame.
 
-#include <QByteArray>
 #include <QList>
 #include <QString>
 #include <QStringList>
 
+#include <memory>
+
 #include "tui/TuiFormat.h"
 
 namespace qiftop::tui {
+
+class KeyDecoder;   // not included here: it pulls in the curses macros
 
 // A modal panel painted on top of the table (top's `f` fields screen /
 // aptitude's Options dialog). Reused by both the Settings panel and the Fields
@@ -23,6 +26,7 @@ struct ModalPanel {
     QString              title;
     QList<SettingRow>    items;
     int                  selected = 0;
+    int                  scroll   = 0; // first visible line (read-only panels)
     QString              footer;   // key hints for the modal
 };
 
@@ -35,8 +39,9 @@ struct KeyHint {
 struct Frame {
     QStringList   tabs;              // e.g. {"Interfaces", "Connections"}
     int           activeTab = 0;
-    QString       sourceLabel;       // "agent 0.2.1" / "in-process" / "no source"
+    QStringList   summary;           // right side of the title bar: the longest that fits
     QList<Column> columns;           // header + alignment for the active view
+    QList<int>    colWidths;         // cells per column (parallel); 0 = not shown
     int           sortCol  = 0;
     bool          sortDesc = true;
     QList<QStringList> rows;         // ALL rows (already sorted), each = cells
@@ -44,14 +49,19 @@ struct Frame {
     QList<double> rowGauge;          // per-row bandwidth fraction [0,1] (parallel)
     int           scrollOffset = 0;  // index of the first visible body row
     int           cursor = -1;       // selected body row (absolute index; -1 none)
-    QString       footer;            // plain key-help line (filter modes)
+    QString       footer;            // plain key-help line (status messages)
+    QString       inputPrompt;       // non-empty: the menu bar is an input line
+    QString       input;             // text being typed (its end stays visible)
+    QString       inputHint;         // shown after the text when there is room
+    QString       notice;            // warning on the last line; costs a body row
+    QString       emptyText;         // shown when there are no rows
     QList<KeyHint> footerHints;      // structured menu bar: keys pop vs labels
     ModalPanel    modal;             // when .visible, painted over the body
 };
 
 class Screen {
 public:
-    Screen() = default;
+    Screen();
     ~Screen();
 
     void init();                       // setlocale + initscr + raw/noecho/...
@@ -71,16 +81,19 @@ public:
     [[nodiscard]] int  cols() const;   // terminal width
     // Body height available for table rows (total minus chrome: tab line,
     // column header, footer).
-    [[nodiscard]] int  bodyHeight() const;
+    [[nodiscard]] int  bodyHeight(bool notice) const;
+    // Of the read-only panel painted last: how far it can scroll, and by how
+    // much per page.
+    [[nodiscard]] int  modalMaxScroll() const { return m_modalMaxScroll; }
+    [[nodiscard]] int  modalPage() const { return m_modalPage; }
 
     // Input is read as raw bytes from stdin by the caller (main.cpp's
-    // QSocketNotifier) and handed here via feedInput(); pollKey() then decodes
+    // QSocketNotifier) and handed here via keys().feed(); next() then decodes
     // one key at a time from the buffer. This deliberately bypasses ncurses
     // wgetch() for input — wgetch + an external event loop is fragile across
     // curses implementations (it spins on EOF and, on FreeBSD ncursesw, fails
     // to consume bytes entirely). ncurses is used for OUTPUT only.
-    void feedInput(const char *data, int len);
-    [[nodiscard]] int  pollKey();      // decode next key from buffer; ERR if none
+    [[nodiscard]] KeyDecoder &keys() { return *m_keys; }
 
     void render(const Frame &f);
 
@@ -96,13 +109,15 @@ private:
     int paintGauge(int y, int width, double fraction, Role role, long extra = 0) const;
     // Paint the modal panel (when f.modal.visible) centred over the body, with
     // the selected row highlighted and its help line below.
-    void renderModal(const ModalPanel &m) const;
+    void renderModal(const ModalPanel &m);
 
     bool  m_active   = false;
     bool  m_hasColor = false;
     bool  m_color256 = false;
     Theme m_theme    = builtinThemes().first();
-    QByteArray m_inbuf;                // raw bytes pending key decode
+    std::unique_ptr<KeyDecoder> m_keys;
+    int   m_modalMaxScroll = 0;
+    int   m_modalPage      = 1;
 };
 
 } // namespace qiftop::tui

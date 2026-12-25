@@ -193,6 +193,16 @@ inline size_t qHash(const FlowKey &k, size_t seed = 0) noexcept
 struct Connection {
     Endpoint local;
     Endpoint remote;
+
+    // Where the serving socket really is when the kernel rewrites the flow's
+    // destination (a published container port); null otherwise. Used to find
+    // the owner, never shown or sent.
+    Endpoint natLocal;
+    Endpoint natRemote;
+    [[nodiscard]] bool hasNat() const { return !natLocal.address.isNull(); }
+    [[nodiscard]] const Endpoint &socketLocal()  const { return hasNat() ? natLocal  : local; }
+    [[nodiscard]] const Endpoint &socketRemote() const { return hasNat() ? natRemote : remote; }
+
     L4Proto  proto = L4Proto::Unknown;
 
     quint64 rxBytes   = 0; // remote -> local

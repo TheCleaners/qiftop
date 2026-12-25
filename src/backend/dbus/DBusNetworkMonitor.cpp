@@ -5,7 +5,9 @@
 #include <QDBusPendingCall>
 #include <QDBusPendingCallWatcher>
 #include <QDBusPendingReply>
+#include <QDBusServiceWatcher>
 #include <algorithm>
+#include <utility>
 
 #include "dbus/Types.h"
 #include "util/Logging.h"
@@ -35,6 +37,7 @@ void DBusNetworkMonitor::start()
 {
     if (m_started) return;
     m_started = true;
+    m_gotSignal = false;
 
     auto conn = bus(m_useSessionBus);
     const bool ok = conn.connect(QString::fromLatin1(kService),
@@ -57,6 +60,12 @@ void DBusNetworkMonitor::start()
     if (!okCad) {
         qCWarning(lcVerbose) << "DBusNetworkMonitor: failed to subscribe to CadenceChanged";
     }
+    m_watcher = new QDBusServiceWatcher(QString::fromLatin1(kService), conn,
+                                        QDBusServiceWatcher::WatchForOwnerChange, this);
+    connect(m_watcher, &QDBusServiceWatcher::serviceOwnerChanged, this,
+            [this](const QString &, const QString &, const QString &newOwner) {
+                onAgentOwnerChanged(!newOwner.isEmpty());
+            });
     requestInitialSnapshot();
     if (m_desiredMs > 0)
         sendDesiredIntervalAsync(m_desiredMs);
@@ -66,6 +75,7 @@ void DBusNetworkMonitor::stop()
 {
     if (!m_started) return;
     m_started = false;
+    delete std::exchange(m_watcher, nullptr);
     auto conn = bus(m_useSessionBus);
     conn.disconnect(QString::fromLatin1(kService),
                     QString::fromLatin1(kPath),
@@ -77,6 +87,20 @@ void DBusNetworkMonitor::stop()
                     QString::fromLatin1(kIface),
                     QStringLiteral("CadenceChanged"),
                     this, SLOT(onAgentCadenceChanged(QDBusMessage)));
+}
+
+void DBusNetworkMonitor::onAgentOwnerChanged(bool present)
+{
+    if (present) {
+        // A new process: it knows nothing of our hint.
+        m_gotSignal = false;
+        requestInitialSnapshot();
+        if (m_desiredMs > 0)
+            sendDesiredIntervalAsync(m_desiredMs);
+    }
+    m_ownerGone = !present;
+    m_available = present;
+    emit availableChanged(present);
 }
 
 void DBusNetworkMonitor::requestInitialSnapshot()
@@ -107,7 +131,10 @@ void DBusNetworkMonitor::requestInitialSnapshot()
                 QDBusArgument arg = args.at(0).value<QDBusArgument>();
                 qiftop::dbus::InterfaceStatsDtoList list;
                 arg >> list;
-                emit statsUpdated(qiftop::dbus::fromDtos(list));
+                // Cached by the agent, possibly long ago; and once a signal has
+                // come in there is nothing left to gain from it.
+                if (!m_gotSignal)
+                    emit statsUpdated(qiftop::dbus::fromDtos(list), kUnknownAge);
             });
 }
 
@@ -117,15 +144,19 @@ void DBusNetworkMonitor::onStatsChanged(const QDBusMessage &msg)
     // v0.3 wire layout: (t monotonicMs, a(...) stats). Older agents only
     // emit the array; tolerate both during alpha rollover.
     QDBusArgument arg;
-    if (args.size() >= 2)
+    qint64 sampleMs = kUnstamped;
+    if (args.size() >= 2) {
+        sampleMs = qint64(args.at(0).toULongLong());
         arg = args.at(1).value<QDBusArgument>();
-    else if (args.size() == 1)
+    } else if (args.size() == 1)
         arg = args.at(0).value<QDBusArgument>();
     else
         return;
     qiftop::dbus::InterfaceStatsDtoList list;
     arg >> list;
-    emit statsUpdated(qiftop::dbus::fromDtos(list));
+    m_gotSignal = true;
+    setAvailable(true);
+    emit statsUpdated(qiftop::dbus::fromDtos(list), sampleMs);
 }
 
 void DBusNetworkMonitor::onAgentCadenceChanged(const QDBusMessage &msg)
@@ -155,10 +186,26 @@ void DBusNetworkMonitor::sendDesiredIntervalAsync(int ms)
                                                QString::fromLatin1(kIface),
                                                QStringLiteral("SetDesiredIntervalMs"));
     call << QVariant::fromValue<quint32>(static_cast<quint32>(ms));
-    // Fire-and-forget; we don't care about the reply (the agent has no
-    // return value here). Using asyncCall + noReplyExpected would also
-    // work but Qt's API is simpler this way.
-    conn.asyncCall(call);
+    // Frontends repeat the hint every few seconds, which makes its reply a
+    // sign of life: an agent that hangs keeps its bus name.
+    constexpr int kReplyTimeoutMs = 5000;
+    auto *watcher = new QDBusPendingCallWatcher(conn.asyncCall(call, kReplyTimeoutMs), this);
+    connect(watcher, &QDBusPendingCallWatcher::finished, this,
+            [this](QDBusPendingCallWatcher *w) {
+                w->deleteLater();
+                const QDBusError::ErrorType err = w->error().type();
+                setAvailable(err != QDBusError::NoReply && err != QDBusError::Timeout
+                             && err != QDBusError::TimedOut);
+            });
+}
+
+void DBusNetworkMonitor::setAvailable(bool available)
+{
+    // Without a bus name, only the name's return counts.
+    if (m_ownerGone || m_available == available)
+        return;
+    m_available = available;
+    emit availableChanged(available);
 }
 
 } // namespace qiftop::backend::dbus_client

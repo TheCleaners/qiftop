@@ -87,6 +87,13 @@ QStringList sessionEnv()
     return out;
 }
 
+// Helpers drop or replace the environment, so what the child needs (display,
+// handoff socket, ...) goes through `env`, for every helper alike.
+QStringList withSessionEnv(const QString &program, const QStringList &args)
+{
+    return QStringList{QStringLiteral("env")} << sessionEnv() << program << args;
+}
+
 // Build a QProcessEnvironment containing only the allowlisted variables.
 // Used to scrub the env of helpers (kdesu, gksudo, lxqt-sudo, beesu,
 // x-terminal-emulator+sudo) that inherit the parent's QProcess env by
@@ -111,7 +118,8 @@ QProcessEnvironment scrubbedHelperEnv()
 // dismisses the old instance (or for our IPC handoff to trigger quit).
 bool launchAttached(const QString &program,
                     const QStringList &args,
-                    bool verbose)
+                    bool verbose,
+                    const std::function<void(int)> &onExit)
 {
     auto *p = new QProcess(QCoreApplication::instance());
     p->setProcessChannelMode(QProcess::ForwardedChannels);
@@ -130,9 +138,11 @@ bool launchAttached(const QString &program,
         p->deleteLater();
         return false;
     }
-    QObject::connect(p, &QProcess::finished, p, [p, verbose](int code, QProcess::ExitStatus st) {
+    QObject::connect(p, &QProcess::finished, p, [p, verbose, onExit](int code, QProcess::ExitStatus st) {
         if (verbose)
             qCInfo(lcVerbose) << "helper exited code=" << code << "status=" << int(st);
+        if (onExit)
+            onExit(st == QProcess::NormalExit ? code : -1);
         p->deleteLater();
     });
     return true;
@@ -260,8 +270,8 @@ bool PrivilegeEscalator::runPkexec(const QString &program, const QStringList &ar
     // to the user's session we re-inject the variables via `env` *after*
     // pkexec, which runs them as root via the standard PATH lookup.
     QStringList cmd;
-    cmd << QStringLiteral("env") << sessionEnv() << program << args;
-    return launchAttached(path, cmd, m_verbose);
+    cmd << withSessionEnv(program, args);
+    return launchAttached(path, cmd, m_verbose, m_onHelperExit);
 }
 
 bool PrivilegeEscalator::runKdesu(const QString &program, const QStringList &args)
@@ -274,10 +284,10 @@ bool PrivilegeEscalator::runKdesu(const QString &program, const QStringList &arg
     QStringList cmd;
     cmd << QStringLiteral("-c");
     // kdesu's -c expects a single shell-quoted command string.
-    QStringList parts; parts << program << args;
+    QStringList parts = withSessionEnv(program, args);
     for (QString &p : parts) p = QStringLiteral("'%1'").arg(p.replace(QLatin1Char('\''), QLatin1String("'\\''")));
     cmd << parts.join(QLatin1Char(' '));
-    return launchAttached(path, cmd, m_verbose);
+    return launchAttached(path, cmd, m_verbose, m_onHelperExit);
 }
 
 bool PrivilegeEscalator::runGksu(const QString &id, const QString &program, const QStringList &args)
@@ -286,8 +296,8 @@ bool PrivilegeEscalator::runGksu(const QString &id, const QString &program, cons
     if (path.isEmpty()) return false;
 
     QStringList cmd;
-    cmd << program << args;
-    return launchAttached(path, cmd, m_verbose);
+    cmd << withSessionEnv(program, args);
+    return launchAttached(path, cmd, m_verbose, m_onHelperExit);
 }
 
 bool PrivilegeEscalator::runTermSudo(const QString &program, const QStringList &args)
@@ -303,8 +313,8 @@ bool PrivilegeEscalator::runTermSudo(const QString &program, const QStringList &
     if (sudo.isEmpty()) return false;
 
     QStringList cmd;
-    cmd << QStringLiteral("-e") << sudo << program << args;
-    return launchAttached(term, cmd, m_verbose);
+    cmd << QStringLiteral("-e") << sudo << withSessionEnv(program, args);
+    return launchAttached(term, cmd, m_verbose, m_onHelperExit);
 }
 
 } // namespace util

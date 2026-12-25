@@ -14,7 +14,11 @@
 #include <QTextStream>
 #include <QTimer>
 
+#include <QDBusConnection>
+#include <QDBusMessage>
+
 #include <algorithm>
+#include <cmath>
 #include <functional>
 #include <optional>
 
@@ -31,6 +35,8 @@ enum ExitCode {
     Critical = 2,
     Unknown  = 3,
 };
+
+constexpr int kMaxTimeoutSec = 3600;
 
 enum class MetricPart { Rx, Tx, Total };
 
@@ -92,7 +98,7 @@ std::optional<double> parseByteRate(const QString &input)
 
     bool ok = false;
     const double n = s.toDouble(&ok);
-    if (!ok || n < 0.0)
+    if (!ok || !std::isfinite(n) || n < 0.0)
         return std::nullopt;
     return n * multiplier;
 }
@@ -156,8 +162,12 @@ void printNagiosLine(int code, const QString &message, MetricPart part,
     default:       state = QStringLiteral("UNKNOWN"); break;
     }
 
+    // '|' starts the performance data and a newline ends the status line.
+    QString text = message;
+    text.replace(QLatin1Char('|'), QChar(0x00A6)).replace(QLatin1Char('\n'), QLatin1Char(' '));
+
     QTextStream out(stdout);
-    out << QStringLiteral("QIFTOP %1 - %2").arg(state, message);
+    out << QStringLiteral("QIFTOP %1 - %2").arg(state, text);
     if (includePerfdata) {
         out << QStringLiteral(" | %1=%2B/s;%3;%4;0")
                    .arg(perfLabel(part),
@@ -234,8 +244,8 @@ std::optional<Options> parseOptions(const QStringList &args, QString *error)
             bool ok = false;
             const int v = argValue(args, i, error).toInt(&ok);
             if (!error->isEmpty()) return std::nullopt;
-            if (!ok || v <= 0) {
-                *error = QStringLiteral("invalid timeout");
+            if (!ok || v <= 0 || v > kMaxTimeoutSec) {
+                *error = QStringLiteral("invalid timeout (1-%1 seconds)").arg(kMaxTimeoutSec);
                 return std::nullopt;
             }
             opts.timeoutSec = v;
@@ -269,12 +279,60 @@ std::optional<Options> parseOptions(const QStringList &args, QString *error)
     return opts;
 }
 
+void printHelp()
+{
+    QTextStream(stdout) <<
+        "Usage: check_qiftop --warning RATE --critical RATE [options]\n"
+        "\n"
+        "Monitoring plugin (Nagios-compatible) for traffic rates from qiftop-agent.\n"
+        "\n"
+        "  --warning RATE     warn at this rate, e.g. 50M or 40MiB/s\n"
+        "  --critical RATE    critical at this rate\n"
+        "  --iface NAME       check one interface (default: all flows)\n"
+        "  --filter EXPR      check the flows matching a qiftop filter\n"
+        "  --metric NAME      rate_total (default), rate_in or rate_out\n"
+        "  --interval-ms MS   sampling interval (default 1000)\n"
+        "  --timeout SECS     give up after this long (default 5)\n"
+        "  --session          use the session bus\n"
+        "  -h, --help         show this help\n"
+        "  -V, --version      show the version\n";
+}
+
+// Wakes the agent, and finds out right away when there is none or we may not
+// talk to it. Returns the error, or an empty string.
+QString pingAgent(const Options &opts, const char *path, const char *iface)
+{
+    const auto bus = opts.sessionBus ? QDBusConnection::sessionBus()
+                                     : QDBusConnection::systemBus();
+    if (!bus.isConnected())
+        return QStringLiteral("cannot connect to D-Bus: %1").arg(bus.lastError().message());
+    auto call = QDBusMessage::createMethodCall(
+        QStringLiteral("org.qiftop.NetworkAgent1"), QString::fromLatin1(path),
+        QString::fromLatin1(iface), QStringLiteral("SetDesiredIntervalMs"));
+    call << quint32(opts.intervalMs);
+    const auto reply = bus.call(call, QDBus::Block, opts.timeoutSec * 1000);
+    if (reply.type() != QDBusMessage::ErrorMessage)
+        return {};
+    return QStringLiteral("cannot reach qiftop-agent: %1").arg(reply.errorMessage());
+}
+
 } // namespace
 
 int main(int argc, char **argv)
 {
     QCoreApplication app(argc, argv);
     qInstallMessageHandler([](QtMsgType, const QMessageLogContext &, const QString &) {});
+
+    for (const QString &arg : app.arguments().mid(1)) {
+        if (arg == QStringLiteral("--help") || arg == QStringLiteral("-h")) {
+            printHelp();
+            return Ok;
+        }
+        if (arg == QStringLiteral("--version") || arg == QStringLiteral("-V")) {
+            QTextStream(stdout) << "check_qiftop " QIFTOP_VERSION "\n";
+            return Ok;
+        }
+    }
 
     QString parseError;
     const auto options = parseOptions(app.arguments(), &parseError);
@@ -290,6 +348,12 @@ int main(int argc, char **argv)
     qRegisterMetaType<QList<Connection>>();
     qiftop::dbus::registerTypes();
 
+    const QString unreachable = opts.iface.isEmpty()
+        ? pingAgent(opts, "/org/qiftop/NetworkAgent1/Connections",
+                    "org.qiftop.NetworkAgent1.Connections")
+        : pingAgent(opts, "/org/qiftop/NetworkAgent1/Interfaces",
+                    "org.qiftop.NetworkAgent1.Interfaces");
+
     if (opts.iface.isEmpty()) {
         const auto filter = qiftop::filter::parse(opts.filter);
         if (!filter.error.isEmpty()) {
@@ -301,13 +365,18 @@ int main(int argc, char **argv)
             return Unknown;
         }
 
+        if (!unreachable.isEmpty()) {
+            printNagiosLine(Unknown, unreachable, opts.part, 0.0, opts.warning,
+                            opts.critical, false);
+            return Unknown;
+        }
+
         auto *monitor = new DBusConnectionMonitor(opts.sessionBus, &app);
         auto *agg = new ConnectionAggregator(&app);
         agg->setPollIntervalMs(opts.intervalMs);
         QObject::connect(monitor, &ConnectionMonitor::connectionsUpdated,
                          agg, &ConnectionAggregator::updateConnections);
 
-        int samples = 0;
         bool finished = false;
         const QString subject = opts.filter.isEmpty()
             ? QStringLiteral("flows")
@@ -324,8 +393,7 @@ int main(int argc, char **argv)
             finish(Unknown, QStringLiteral("permission denied: %1").arg(detail), 0.0);
         });
         QObject::connect(monitor, &ConnectionMonitor::connectionsUpdated, &app, [&] {
-            ++samples;
-            if (samples < 2 || finished)
+            if (finished || !agg->hasRates())
                 return;
 
             double rx = 0.0;
@@ -353,12 +421,17 @@ int main(int argc, char **argv)
         return app.exec();
     }
 
+    if (!unreachable.isEmpty()) {
+        printNagiosLine(Unknown, unreachable, opts.part, 0.0, opts.warning,
+                        opts.critical, false);
+        return Unknown;
+    }
+
     auto *monitor = new DBusNetworkMonitor(opts.sessionBus, &app);
     auto *agg = new InterfaceAggregator(&app);
     QObject::connect(monitor, &NetworkMonitor::statsUpdated,
                      agg, &InterfaceAggregator::updateStats);
 
-    int samples = 0;
     bool finished = false;
     const auto finish = [&](int code, const QString &message, double value) {
         if (finished) return;
@@ -367,8 +440,7 @@ int main(int argc, char **argv)
         app.exit(code);
     };
     QObject::connect(monitor, &NetworkMonitor::statsUpdated, &app, [&] {
-        ++samples;
-        if (samples < 2 || finished)
+        if (finished || !agg->hasRates())
             return;
 
         const auto &rows = agg->rows();
