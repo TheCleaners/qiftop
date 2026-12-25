@@ -21,6 +21,7 @@
 #include <QCommandLineOption>
 #include <QCommandLineParser>
 #include <QCoreApplication>
+#include <QElapsedTimer>
 #include <QTextStream>
 #include <QTimer>
 
@@ -94,7 +95,12 @@ int main(int argc, char **argv)
     QObject::connect(monitor, &ConnectionMonitor::connectionsUpdated,
                      agg,     &ConnectionAggregator::updateConnections);
     // Connected after the aggregator's own slot, so it sees the new rows.
-    QObject::connect(monitor, &ConnectionMonitor::connectionsUpdated, &app, [agg, topN] {
+    QObject::connect(monitor, &ConnectionMonitor::connectionsUpdated, &app,
+                     [agg, topN, intervalMs, last = QElapsedTimer()]() mutable {
+        // Other clients, or its configuration, may have the agent send more often.
+        if (last.isValid() && last.elapsed() < intervalMs * 9 / 10)
+            return;
+        last.start();
         QList<ConnectionAggregator::Row> rows = agg->rows();
         rows.removeIf([](const auto &r) { return r.stale; }); // closed, kept for display
         std::sort(rows.begin(), rows.end(),

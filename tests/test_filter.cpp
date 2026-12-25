@@ -406,9 +406,12 @@ private slots:
         c.direction = Direction::Outbound;
         const Context ctx{c, {}, {}, 0, 0};
         for (const char *yes : {"family:v4", "family=IPv4", "family!=ipv6", "direction:out",
-                                "direction=outbound", "direction!=in", "direction~^o"})
+                                "direction=outbound", "direction!=in", "direction~^o",
+                                "proto=6", "proto:tc", "proto!=UDPLite", "reason:res",
+                                "reason!=nosocket"})
             QVERIFY2(matches(QString::fromLatin1(yes), ctx), yes);
-        for (const char *bad : {"family:ipx", "direction=up", "rate~1", "dport~4"})
+        for (const char *bad : {"family:ipx", "direction=up", "rate~1", "dport~4",
+                                "reason=forwaded", "reason:forwaded", "proto=tpc", "proto=tc"})
             QVERIFY2(!parse(QString::fromLatin1(bad)).error.isEmpty(), bad);
     }
 
@@ -425,7 +428,7 @@ private slots:
                                 "src=2001:db8::1 and dst=::1", "not dst=::2"})
             QVERIFY2(matches(QString::fromLatin1(yes), ctx), yes);
         for (const char *yes : {"host:2001:db8::1", "src:2001:db8::", "dst:::1 and src:2001:",
-                                "not host:fe80::1"})
+                                "not host:fe80::1", "::1&&proto:tcp", "fe80::9||proto:tcp"})
             QVERIFY2(matches(QString::fromLatin1(yes), ctx), yes);
         QVERIFY(!matches(QStringLiteral("src=2001:db8::2"), ctx));
         QVERIFY(!parse(QStringLiteral("nosuch:value")).error.isEmpty());

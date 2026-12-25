@@ -152,8 +152,12 @@ bool launchAttached(const QString &program,
     // ~QProcess() kills the child and waits for it, 30 seconds if it is root's
     // and doesn't care.
     QObject::connect(QCoreApplication::instance(), &QCoreApplication::aboutToQuit, p,
-                     [p] {
-                         p->terminate(); // an open prompt; root's processes ignore us
+                     [p, program] {
+                         // Closes an open prompt. Once past it, pkexec is root's
+                         // and unaffected; the other helpers remain the user's,
+                         // and would take the new window with them.
+                         if (program.endsWith(QLatin1String("/pkexec")))
+                             p->terminate();
                          p->setParent(nullptr);
                      });
     QObject::connect(p, &QProcess::finished, p, [p, verbose, onExit](int code, QProcess::ExitStatus st) {

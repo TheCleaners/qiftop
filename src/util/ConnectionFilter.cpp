@@ -2,6 +2,7 @@
 
 #include <QHostAddress>
 
+#include <algorithm>
 #include <cmath>
 
 namespace qiftop::filter {
@@ -124,12 +125,41 @@ const QHash<QString, QString> &valueNames(Field f)
         {QStringLiteral("out"), QStringLiteral("out")}, {QStringLiteral("outbound"), QStringLiteral("out")},
         {QStringLiteral("outgoing"), QStringLiteral("out")},
         {QStringLiteral("?"),   QStringLiteral("?")},   {QStringLiteral("unknown"),  QStringLiteral("?")}};
-    return f == Field::Family ? family : f == Field::Direction ? direction : none;
+    static const auto proto = [] {
+        QHash<QString, QString> names{{QStringLiteral("?"), QStringLiteral("?")}};
+        for (const auto &i : l4proto::kAll) {
+            const QString name = protoName(i.proto);
+            names.insert(name, name);
+            names.insert(QString::number(i.iana), name);
+        }
+        return names;
+    }();
+    static const auto reason = [] {
+        QHash<QString, QString> names;
+        for (const auto r : {AttributionReason::Resolved, AttributionReason::Forwarded,
+                             AttributionReason::Orphaned, AttributionReason::NoLocalSocket}) {
+            const QString name = attributionReasonToString(r);
+            names.insert(name, name);
+        }
+        return names;
+    }();
+    switch (f) {
+    case Field::Family:    return family;
+    case Field::Direction: return direction;
+    case Field::Proto:     return proto;
+    case Field::Reason:    return reason;
+    default:               return none;
+    }
 }
 
 QString valueList(Field f)
 {
-    return f == Field::Family ? QStringLiteral("v4, v6") : QStringLiteral("in, out, unknown");
+    if (f == Field::Direction) return QStringLiteral("in, out, unknown");
+    QStringList values = valueNames(f).values();
+    values.removeDuplicates();
+    values.removeAll(QStringLiteral("?"));
+    values.sort();
+    return values.join(QStringLiteral(", "));
 }
 
 QString familyName(const Connection &c)
@@ -522,7 +552,7 @@ private:
             const QChar c = m_src[i];
             if (c == QLatin1Char(':'))
                 ++colons;
-            else if (c == QLatin1Char('%') || c.isSpace() || c == QLatin1Char(')'))
+            else if (c.isSpace() || QStringLiteral("%)&|").contains(c))
                 break;
             else if (!QStringLiteral("0123456789abcdefABCDEF.").contains(c))
                 return false;
@@ -707,12 +737,15 @@ private:
         p.op        = op;
         p.textValue = val;
         if (const auto &names = valueNames(it->f); !names.isEmpty() && op != Op::Regex) {
-            const auto known = names.constFind(val.toLower());
-            if (known == names.cend()) {
+            const QString typed = val.toLower();
+            const auto known = names.constFind(typed);
+            const bool part = op == Op::Contains
+                && std::ranges::any_of(names, [&](const QString &n) { return n.contains(typed); });
+            if (known == names.cend() && !part) {
                 fail(QStringLiteral("%1 is one of: %2").arg(fname, valueList(it->f)), valPos);
                 return {};
             }
-            p.textValue = *known;
+            if (known != names.cend()) p.textValue = *known;
         }
         if (it->isNumeric) {
             const double n = parseNumeric(val);

@@ -22,6 +22,7 @@
 #include <QCommandLineOption>
 #include <QCommandLineParser>
 #include <QCoreApplication>
+#include <QElapsedTimer>
 #include <QDateTime>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -95,9 +96,13 @@ int main(int argc, char **argv)
     QObject::connect(monitor, &ConnectionMonitor::connectionsUpdated,
                      agg,     &ConnectionAggregator::updateConnections);
 
-    const auto emitSnapshot = [agg, once, &app] {
+    const auto emitSnapshot = [agg, once, intervalMs, &app, last = QElapsedTimer()]() mutable {
         if (once && !agg->hasRates())
             return;     // rates need two samples
+        // Other clients, or its configuration, may have the agent send more often.
+        if (last.isValid() && last.elapsed() < intervalMs * 9 / 10)
+            return;
+        last.start();
         const qint64 t = QDateTime::currentMSecsSinceEpoch();
         for (const ConnectionAggregator::Row &r : agg->rows()) {
             if (r.stale)

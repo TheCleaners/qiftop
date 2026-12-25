@@ -113,8 +113,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 - Filters: `host:2001:db8::1` works like `host=2001:db8::1`. `family` and
-  `direction` also take `ipv6`, `outbound` and the like, and values that can't
-  match anything are reported.
+  `direction` also take `ipv6`, `outbound` and the like, `proto` also numbers,
+  and misspelled values of these and `reason` are reported instead of matching
+  nothing.
 - Process names containing `%1` or `%2` are shown as they are.
 - `agent.conf`: a quote in a `#` comment no longer hides the lines after it.
 - `nqiftop` says so when the terminal can't show it (`TERM=dumb`).
