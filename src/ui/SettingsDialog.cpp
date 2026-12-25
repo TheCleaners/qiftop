@@ -71,7 +71,6 @@ SettingsDialog::SettingsDialog(Settings *settings,
         auto *scroll = new QScrollArea;
         scroll->setFrameShape(QFrame::NoFrame);
         scroll->setWidgetResizable(true);
-        scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
         scroll->setWidget(page);
         m_stack->addWidget(scroll);
         m_navList->addItem(title);
@@ -524,10 +523,10 @@ SettingsDialog::SettingsDialog(Settings *settings,
         content = content.expandedTo(scroll->widget()->sizeHint());
     }
     content.rwidth() += style()->pixelMetric(QStyle::PM_ScrollBarExtent);
-    m_stack->setMinimumWidth(content.width());
-    const QSize around = sizeHint() - m_stack->sizeHint();
+    const QSize around = (sizeHint() - m_stack->sizeHint()).expandedTo({0, 0});
     const QSize room = (parent ? parent->screen() : screen())->availableSize() - QSize(40, 80);
-    resize((content + around.expandedTo({0, 0})).boundedTo(room));
+    m_stack->setMinimumWidth(std::min(content.width(), room.width() - around.width()));
+    resize((content + around).boundedTo(room));
 }
 
 void SettingsDialog::apply()

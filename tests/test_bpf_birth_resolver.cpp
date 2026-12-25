@@ -125,6 +125,30 @@ private slots:
         QCOMPARE(chain.enrichPid(4242)->comm, QStringLiteral("stub"));
     }
 
+    // exec() and dropping privileges change a process after it connected.
+    void enrichFollowsALiveProcess()
+    {
+        quint64 live = 99;
+        bool readable = true;
+        BpfBirthResolver r([&live](qint32){ return live; });
+        r.setStatusProbe([&](qint32, QString &comm, quint32 &uid) {
+            if (!readable) return false;
+            comm = QStringLiteral("sleep"); uid = 65534;
+            return true;
+        });
+        r.setLoaded(true);
+        r.onBirth(birthKeyOf(mkFlow(5000)), mkRec(4242, "bash", 99));
+
+        readable = false;                                 // exits as we look
+        QCOMPARE(r.enrichPid(4242)->comm, QStringLiteral("bash"));
+        readable = true;
+        QCOMPARE(r.enrichPid(4242)->comm, QStringLiteral("sleep"));
+        QCOMPARE(r.enrichPid(4242)->uid, quint32(65534));
+        live = 0; readable = false;                       // gone: last known
+        QCOMPARE(r.enrichPid(4242)->comm, QStringLiteral("sleep"));
+        QCOMPARE(r.enrichPid(4242)->uid, quint32(65534));
+    }
+
     void goneShortLivedPidIsServed()
     {
         // Probe returns 0 (pid gone / unreadable). This is the PRIMARY hybrid

@@ -36,6 +36,7 @@
 #include <QFrame>
 #include <QHeaderView>
 #include <QLabel>
+#include <QClipboard>
 #include <QLineEdit>
 #include <QMenu>
 #include <QScrollBar>
@@ -1969,6 +1970,8 @@ private slots:
         QVERIFY(tray->toolTip().contains(QStringLiteral("paused")));
         netMon.emitSnapshot({eth});
         QVERIFY(tray->toolTip().contains(QStringLiteral("Total")));
+        emit netMon.availableChanged(false);
+        QVERIFY(tray->toolTip().contains(QStringLiteral("not responding")));
     }
 
     // Shortcuts of actions that are only in the menus work without the menu bar.
@@ -1989,6 +1992,64 @@ private slots:
         QTest::qWait(30);
         QTest::keyClick(&w, Qt::Key_W, Qt::ControlModifier);
         QTRY_VERIFY(!w.isVisible());
+    }
+
+    // Esc in the filter help closes it and leaves the filter alone.
+    void escClosesFilterHelpOnly()
+    {
+        SettingsSandbox sandbox;
+        Settings settings;
+        settings.setConnectionFilterExpr(QStringLiteral("tcp"));
+        FakeNetworkMonitor    netMon;
+        FakeConnectionMonitor connMon;
+        FakeDnsResolver       dns;
+
+        MainWindow w(&settings, &netMon, &connMon, &dns);
+        w.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&w));
+        w.findChild<QTabWidget *>(QStringLiteral("mainTabs"))->setCurrentIndex(1);
+        auto *edit = w.findChild<QLineEdit *>(QStringLiteral("connFilterEdit"));
+        QVERIFY(edit);
+        QCOMPARE(edit->text(), QStringLiteral("tcp"));
+        edit->setFocus();
+        for (QAction *a : edit->actions()) a->trigger();
+        QTRY_VERIFY(QApplication::activePopupWidget());
+        QWidget *popup = QApplication::activePopupWidget();
+        QVERIFY(popup->height() <= w.screen()->availableSize().height());
+        QVERIFY(popup->focusWidget());
+        QTest::keyClick(popup->focusWidget(), Qt::Key_Escape);
+        QTRY_VERIFY(!popup->isVisible());
+        QCOMPARE(edit->text(), QStringLiteral("tcp"));
+    }
+
+    // Exports hold the rows the table shows.
+    void exportFollowsTheFilter()
+    {
+        SettingsSandbox sandbox;
+        Settings settings;
+        FakeNetworkMonitor    netMon;
+        FakeConnectionMonitor connMon;
+        FakeDnsResolver       dns;
+
+        MainWindow w(&settings, &netMon, &connMon, &dns);
+        QList<Connection> flows;
+        for (quint16 port : {80, 443}) {
+            Connection c;
+            c.proto  = L4Proto::Tcp;
+            c.local  = {QHostAddress(QStringLiteral("10.0.0.1")), 40000};
+            c.remote = {QHostAddress(QStringLiteral("192.0.2.7")), port};
+            flows << c;
+        }
+        connMon.emitSnapshot(flows);
+        settings.setConnectionFilterExpr(QStringLiteral("port=443"));
+        QAction *csv = nullptr;
+        for (QAction *a : w.findChildren<QAction *>())
+            if (a->objectName() == QLatin1String("copyConnsCsv")) csv = a;
+        QVERIFY(csv);
+        csv->trigger();
+        const QString text = QGuiApplication::clipboard()->text();
+        QCOMPARE(text.trimmed().count(QLatin1Char('\n')), 1); // header and one flow
+        QVERIFY(text.contains(QStringLiteral("443")));
     }
 
     // Preferences scroll instead of growing beyond the screen.

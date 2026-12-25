@@ -158,7 +158,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   of repeating the last rate, and the window comes back maximized if it was.
   "Poll interval" works without the agent too; Ctrl+W closes the window when
   there is no tray, and it, Ctrl+Q and F1 work with the menu bar hidden;
-  Preferences fits small screens; restarting as administrator shows the window
+  Windows and help fit small screens; Esc closes the filter help without
+  clearing the filter; exports hold the rows shown, as in `nqiftop`; restarting as administrator shows the window
   even if the first one was started with `--tray`.
 - **Filter names in the documentation.** The sums are `rate`, `bytes` and `pkts`;
   the documented `rate_total` etc. are accepted as well.

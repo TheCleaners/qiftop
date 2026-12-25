@@ -50,6 +50,7 @@
 #include <QPointer>
 #include <QPushButton>
 #include <QScrollArea>
+#include <QScrollBar>
 #include <QSettings>
 #include <QSortFilterProxyModel>
 #include <QStandardPaths>
@@ -202,7 +203,7 @@ MainWindow::~MainWindow() = default;
 void MainWindow::setupUi()
 {
     setWindowTitle(tr("qiftop — Network Monitor"));
-    resize(1180, 680);
+    resize(QSize(1180, 680).boundedTo(screen()->availableSize() - QSize(0, 40)));
 
     // --- Interfaces tab ---
     m_netModel = new NetworkModel(this);
@@ -546,27 +547,28 @@ void MainWindow::setupMenuAndToolbar()
                                         tr("&Connections as JSON"), this);
     m_copyConnsCsvAct     = new QAction(QIcon::fromTheme(QStringLiteral("edit-copy")),
                                         tr("Co&nnections as CSV"),  this);
+    m_copyConnsCsvAct->setObjectName(QStringLiteral("copyConnsCsv"));
     // Wire up export / copy actions via lambdas — each call site differs
     // only by (model, format, sink, basename), so a single helper keeps
     // the slot machinery footprint down.
     using EF = ExportFormat;
     using ES = ExportSink;
     connect(m_exportIfacesJsonAct, &QAction::triggered, this, [this] {
-        runExport(m_netModel,  EF::Json, ES::File,      QStringLiteral("interfaces"));  });
+        runExport(m_netModel, m_netProxy,  EF::Json, ES::File,      QStringLiteral("interfaces"));  });
     connect(m_exportIfacesCsvAct,  &QAction::triggered, this, [this] {
-        runExport(m_netModel,  EF::Csv,  ES::File,      QStringLiteral("interfaces"));  });
+        runExport(m_netModel, m_netProxy,  EF::Csv,  ES::File,      QStringLiteral("interfaces"));  });
     connect(m_exportConnsJsonAct,  &QAction::triggered, this, [this] {
-        runExport(m_connModel, EF::Json, ES::File,      QStringLiteral("connections")); });
+        runExport(m_connModel, m_connProxy, EF::Json, ES::File,      QStringLiteral("connections")); });
     connect(m_exportConnsCsvAct,   &QAction::triggered, this, [this] {
-        runExport(m_connModel, EF::Csv,  ES::File,      QStringLiteral("connections")); });
+        runExport(m_connModel, m_connProxy, EF::Csv,  ES::File,      QStringLiteral("connections")); });
     connect(m_copyIfacesJsonAct,   &QAction::triggered, this, [this] {
-        runExport(m_netModel,  EF::Json, ES::Clipboard, QStringLiteral("interfaces"));  });
+        runExport(m_netModel, m_netProxy,  EF::Json, ES::Clipboard, QStringLiteral("interfaces"));  });
     connect(m_copyIfacesCsvAct,    &QAction::triggered, this, [this] {
-        runExport(m_netModel,  EF::Csv,  ES::Clipboard, QStringLiteral("interfaces"));  });
+        runExport(m_netModel, m_netProxy,  EF::Csv,  ES::Clipboard, QStringLiteral("interfaces"));  });
     connect(m_copyConnsJsonAct,    &QAction::triggered, this, [this] {
-        runExport(m_connModel, EF::Json, ES::Clipboard, QStringLiteral("connections")); });
+        runExport(m_connModel, m_connProxy, EF::Json, ES::Clipboard, QStringLiteral("connections")); });
     connect(m_copyConnsCsvAct,     &QAction::triggered, this, [this] {
-        runExport(m_connModel, EF::Csv,  ES::Clipboard, QStringLiteral("connections")); });
+        runExport(m_connModel, m_connProxy, EF::Csv,  ES::Clipboard, QStringLiteral("connections")); });
 
     // --- Menus ---
     auto *fileMenu = menuBar()->addMenu(tr("&File"));
@@ -594,7 +596,6 @@ void MainWindow::setupMenuAndToolbar()
         QIcon::fromTheme(QStringLiteral("window-close")),
         tr("&Close"));
     m_closeAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+W")));
-    m_closeAction->setShortcutContext(Qt::ApplicationShortcut);
     connect(m_closeAction, &QAction::triggered, this, &QWidget::close);
 
     m_quitAction = fileMenu->addAction(QIcon::fromTheme(QStringLiteral("application-exit")),
@@ -1045,7 +1046,7 @@ void MainWindow::applySettingsToUi()
         const QString persisted = m_settings->connectionFilterExpr();
         if (m_savedFilterExpr != persisted) {
             m_savedFilterExpr = persisted;
-            const QSignalBlocker block(m_connFilterEdit);
+            // No signal blocker: the clear button appears on textChanged.
             m_connFilterEdit->setText(persisted);
             applyConnFilterExpr();
         }
@@ -1124,6 +1125,37 @@ void MainWindow::applyConnFilterExpr()
     }
 }
 
+namespace {
+
+// Rich text of the given width that scrolls when there isn't room for it.
+QScrollArea *textArea(const QString &html, int width, QWidget *parent)
+{
+    class Area final : public QScrollArea {
+    public:
+        using QScrollArea::QScrollArea;
+        [[nodiscard]] QSize sizeHint() const override
+        {
+            const int w = widget()->maximumWidth();
+            return {w + verticalScrollBar()->sizeHint().width(),
+                    widget()->heightForWidth(w) + 2 * frameWidth()};
+        }
+    };
+    auto *label = new QLabel(html);
+    label->setTextFormat(Qt::RichText);
+    label->setTextInteractionFlags(Qt::TextBrowserInteraction);
+    label->setWordWrap(true);
+    label->setMaximumWidth(width);
+    label->setAlignment(Qt::AlignTop | Qt::AlignLeft);
+    auto *area = new Area(parent);
+    area->setFrameShape(QFrame::NoFrame);
+    area->setWidgetResizable(true);
+    area->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    area->setWidget(label);
+    return area;
+}
+
+} // namespace
+
 void MainWindow::showFilterHelp()
 {
     // Build a real popup (Qt::Popup window flag) once and reuse. Unlike
@@ -1137,23 +1169,24 @@ void MainWindow::showFilterHelp()
         frame->setAttribute(Qt::WA_DeleteOnClose, false);
         auto *lay = new QVBoxLayout(frame);
         lay->setContentsMargins(10, 8, 10, 8);
-        auto *label = new QLabel(qiftop::filter::helpHtml(), frame);
-        label->setTextFormat(Qt::RichText);
-        label->setTextInteractionFlags(Qt::TextBrowserInteraction);
-        label->setWordWrap(true);
-        label->setMaximumWidth(560);
-        lay->addWidget(label);
+        auto *text = textArea(qiftop::filter::helpHtml(), 560, frame);
+        lay->addWidget(text);
+        // Without the focus, Esc would go to the filter bar and clear it.
+        text->setFocus();
+        auto *esc = new QShortcut(QKeySequence(Qt::Key_Escape), frame);
+        connect(esc, &QShortcut::activated, frame, &QWidget::hide);
         m_filterHelpPopup = frame;
     }
-    m_filterHelpPopup->adjustSize();
-    // Anchor under the line edit's right edge so it doesn't cover what
-    // the user is typing.
-    if (m_connFilterEdit) {
-        const QPoint anchor = m_connFilterEdit->mapToGlobal(
-            QPoint(m_connFilterEdit->width() - m_filterHelpPopup->width(),
-                   m_connFilterEdit->height() + 4));
-        m_filterHelpPopup->move(anchor);
-    }
+    // Under the line edit's right edge, so that it doesn't cover what the user
+    // is typing, but on the screen.
+    const QRect room = screen()->availableGeometry();
+    m_filterHelpPopup->resize(m_filterHelpPopup->sizeHint().boundedTo(room.size()));
+    QPoint pos = m_connFilterEdit->mapToGlobal(
+        QPoint(m_connFilterEdit->width() - m_filterHelpPopup->width(),
+               m_connFilterEdit->height() + 4));
+    pos.setX(std::max(room.left(), std::min(pos.x(), room.right() + 1 - m_filterHelpPopup->width())));
+    pos.setY(std::max(room.top(), std::min(pos.y(), room.bottom() + 1 - m_filterHelpPopup->height())));
+    m_filterHelpPopup->move(pos);
     m_filterHelpPopup->show();
     m_filterHelpPopup->raise();
 }
@@ -1258,11 +1291,16 @@ void MainWindow::showShortcutsDialog()
         "<tt>or</tt> / <tt>not</tt>).</td></tr>"
         "</table>");
 
-    QMessageBox box(QMessageBox::NoIcon, tr("Keyboard Shortcuts"), body,
-                    QMessageBox::Close, this);
-    box.setTextFormat(Qt::RichText);
-    box.setTextInteractionFlags(Qt::TextBrowserInteraction);
-    box.exec();
+    QDialog dlg(this);
+    dlg.setObjectName(QStringLiteral("shortcutsDialog"));
+    dlg.setWindowTitle(tr("Keyboard Shortcuts"));
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close, &dlg);
+    connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    auto *lay = new QVBoxLayout(&dlg);
+    lay->addWidget(textArea(body, 600, &dlg), 1);
+    lay->addWidget(buttons);
+    dlg.resize(dlg.sizeHint().boundedTo(screen()->availableSize() - QSize(40, 80)));
+    dlg.exec();
 }
 
 void MainWindow::applyConnIfaceFilterToProxy()
@@ -1401,12 +1439,34 @@ void MainWindow::openSettingsDialog()
     dlg.exec();
 }
 
-void MainWindow::runExport(Exportable *src, ExportFormat fmt,
+namespace {
+
+// The rows a table shows, in its order, whatever its filters hide.
+class DisplayedRows final : public Exportable {
+public:
+    DisplayedRows(const Exportable *src, const QAbstractProxyModel *proxy) : m_src(src)
+    {
+        for (int row = 0; row < proxy->rowCount(); ++row)
+            m_rows << proxy->mapToSource(proxy->index(row, 0)).row();
+    }
+    [[nodiscard]] QStringList  exportHeaders() const override { return m_src->exportHeaders(); }
+    [[nodiscard]] int          exportRowCount() const override { return int(m_rows.size()); }
+    [[nodiscard]] QVariantList exportRow(int row) const override
+    { return m_src->exportRow(m_rows.at(row)); }
+
+private:
+    const Exportable *m_src;
+    QList<int>        m_rows;
+};
+
+} // namespace
+
+void MainWindow::runExport(Exportable *src, const QAbstractProxyModel *proxy, ExportFormat fmt,
                            ExportSink sink, const QString &baseName)
 {
     const QByteArray data = (fmt == ExportFormat::Json)
-        ? util::exporter::toJson(*src)
-        : util::exporter::toCsv(*src);
+        ? util::exporter::toJson(DisplayedRows(src, proxy))
+        : util::exporter::toCsv(DisplayedRows(src, proxy));
 
     if (sink == ExportSink::Clipboard) {
         QGuiApplication::clipboard()->setText(QString::fromUtf8(data));
@@ -1819,6 +1879,7 @@ void MainWindow::onBackendAvailableChanged(bool available)
         // turn stale and age out.
         onStatsUpdated({});
         onConnectionsUpdated({});
+        m_tray->setNotice(tr("agent not responding"));
         m_statusBackend->setText(tr("agent not responding"));
         m_statusBackend->setStyleSheet(QStringLiteral("color: white; background: #b00020;"));
         return;
@@ -1980,7 +2041,7 @@ void MainWindow::setBackendInfo(bool usingAgent,
 
 void MainWindow::notifyAgentCadence(int intervalMs)
 {
-    m_tray->setLive(intervalMs > 0);
+    if (intervalMs <= 0) m_tray->setNotice(tr("paused while its window is hidden"));
     if (!m_statusBackend) return;
     // Tint the backend label so the user immediately notices when the agent
     // has slowed itself down (idle-manager wind-down) or paused entirely.
@@ -2422,6 +2483,8 @@ void MainWindow::showConnectionDetails(int row)
 
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close, dlg);
     connect(buttons, &QDialogButtonBox::rejected, dlg, &QDialog::close);
+    connect(new QShortcut(QKeySequence(QStringLiteral("Ctrl+W")), dlg), &QShortcut::activated,
+            dlg, &QDialog::close);
     auto *lay = new QVBoxLayout(dlg);
     auto *scroll = new QScrollArea(dlg); // command lines can be pages long
     scroll->setWidgetResizable(true);
@@ -2456,9 +2519,10 @@ void populateHeaderMenu(QMenu *menu, QHeaderView *header,
     // way to summon the menu back.
     int visibleCount = 0;
     for (int i = 0; i < cols; ++i)
-        if (!header->isSectionHidden(i)) ++visibleCount;
+        if (!header->isSectionHidden(i) && !alwaysHidden.contains(i)) ++visibleCount;
 
     for (int i = 0; i < cols; ++i) {
+        if (alwaysHidden.contains(i)) continue; // follows a setting, not this menu
         const QString label = m->headerData(i, Qt::Horizontal, Qt::DisplayRole).toString();
         QAction *act = menu->addAction(label.isEmpty()
             ? QStringLiteral("Column %1").arg(i + 1) : label);

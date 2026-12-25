@@ -79,15 +79,14 @@ void TrayManager::onActivated(int reason)
 
 void TrayManager::onStatsUpdated(const QList<InterfaceStats> &stats, qint64 sampleMs)
 {
-    m_live = true;
+    m_notice.clear();
     m_rates.updateStats(stats, sampleMs);
     rebuildTooltip();
 }
 
-void TrayManager::setLive(bool live)
+void TrayManager::setNotice(const QString &notice)
 {
-    if (live == m_live) return;
-    m_live = live;
+    m_notice = notice;
     rebuildTooltip();
 }
 
@@ -95,9 +94,9 @@ QString TrayManager::toolTip() const { return m_icon->toolTip(); }
 
 void TrayManager::rebuildTooltip()
 {
-    if (!m_live) {
+    if (!m_notice.isEmpty()) {
         // The last rates would pass for current ones.
-        m_icon->setToolTip(tr("qiftop — paused while its window is hidden"));
+        m_icon->setToolTip(QStringLiteral("qiftop — ") + m_notice);
         return;
     }
     const auto total = m_rates.totals();

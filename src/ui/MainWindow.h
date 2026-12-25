@@ -116,8 +116,9 @@ private:
     // window is hidden to tray (PERF-L2). Safe to call repeatedly.
     void refreshAgentHeartbeat();
     void refreshSmoothingTick();
-    void runExport(class Exportable *src, ExportFormat fmt,
-                   ExportSink sink, const QString &baseName);
+    // The rows `proxy` shows of `src`.
+    void runExport(class Exportable *src, const class QAbstractProxyModel *proxy,
+                   ExportFormat fmt, ExportSink sink, const QString &baseName);
 
     void rebuildConnIfaceFilterMenu(const QList<InterfaceStats> &stats);
     void applyConnIfaceFilterToProxy();

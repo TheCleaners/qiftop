@@ -40,6 +40,7 @@ public:
                   return procsnap::pidStartTime(pid).value_or(0);
               }))
     {
+        m_resolver->setStatusProbe(procsnap::readProcStatus);
         struct stat st{};
         if (::stat("/proc/self/ns/net", &st) == 0)
             m_resolver->setHostScope(static_cast<quint32>(st.st_ino),

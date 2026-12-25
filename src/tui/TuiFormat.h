@@ -1053,7 +1053,7 @@ inline QList<SettingRow> fieldRows(const QList<Column> &cols, ColumnId sortField
                 : QStringLiteral("process-attribution-wire");
             help  = QStringLiteral("Requires the agent's %1 capability.").arg(token);
         } else {
-            value = (c.visible ? QStringLiteral("[x]") : QStringLiteral("[ ]")) + marker;
+            value = (c.visible ? QStringLiteral("x") : QStringLiteral(" ")) + marker;
             help  = QStringLiteral("Space shows/hides %1; Enter sorts; r reverses.")
                         .arg(c.title);
         }
