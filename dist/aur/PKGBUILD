@@ -28,8 +28,8 @@ optdepends=(
 backup=('etc/qiftop/agent.conf')
 install=qiftop.install
 source=("$pkgname-$pkgver.tar.gz::https://github.com/TheCleaners/qiftop/archive/refs/tags/v$pkgver.tar.gz")
-# Fill this with the release tarball checksum when publishing the AUR update.
-sha256sums=('SKIP')
+# Of the release tarball; changes with pkgver.
+sha256sums=('8d8b0a87f4878f6b1ee4a5ccd327a18b357efdcdd6298dd8779c46830adf4447')
 
 build() {
   cmake -S "$srcdir/$pkgname-$pkgver" -B "$srcdir/build" -G Ninja \

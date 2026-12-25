@@ -71,5 +71,8 @@ package() {
 	install -Dm755 "$srcdir/qiftop-agent.openrc" "$pkgdir/etc/init.d/qiftop-agent"
 }
 
-# Fill this with the release tarball checksum when publishing to Alpine/aports.
-sha512sums="SKIP"
+# Refresh with `abuild checksum` when pkgver or the service file changes.
+sha512sums="
+a8924c73310b852169bfcd471c21d45811b5db5806591e03188de0bac1f86500f0b575c22e4fd6fa477ab4912e902babd1feacee1be184fbb4b9bb54586c60c1  qiftop-0.4.0.tar.gz
+f9d38d3fd31dec1e0aac9ac8eb1e29c0d05be4b490963312fbd3321fb4da94c00a97373fb9f985dacfcf3c0dfbe66f8a961ca3a281832ad78614733a865017e5  qiftop-agent.openrc
+"
