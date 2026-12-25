@@ -188,37 +188,34 @@ QString ConnectionAggregator::protoLabel(const Connection &c) const
     return base;
 }
 
-QString ConnectionAggregator::endpointText(const Endpoint &ep) const
+namespace {
+// host:port, or just the host for protocols without ports. An ICMP echo id
+// tells concurrent pings to the same host apart.
+QString withPort(const QString &host, const Endpoint &ep, L4Proto proto)
 {
+    if (l4proto::isIcmp(proto) && ep.port != 0)
+        return QStringLiteral("%1 (id %2)").arg(host).arg(ep.port);
+    if (!l4proto::hasPorts(proto))
+        return host;
     const QString portStr = ep.port == 0 ? QStringLiteral("*")
                                           : QString::number(ep.port);
-    const QString host = displayHost(ep.address);
-    if (ep.address.protocol() == QAbstractSocket::IPv6Protocol
-        && host == ep.address.toString())
-    {
-        return QStringLiteral("[%1]:%2").arg(host, portStr);
-    }
-    return QStringLiteral("%1:%2").arg(host, portStr);
+    return ep.isIPv6() && host == ep.address.toString()
+        ? QStringLiteral("[%1]:%2").arg(host, portStr)
+        : QStringLiteral("%1:%2").arg(host, portStr);
+}
+} // namespace
+
+QString ConnectionAggregator::endpointText(const Endpoint &ep, L4Proto proto) const
+{
+    return withPort(displayHost(ep.address), ep, proto);
 }
 
-QString ConnectionAggregator::endpointCopyText(const Endpoint &ep) const
+QString ConnectionAggregator::endpointCopyText(const Endpoint &ep, L4Proto proto) const
 {
     // Like endpointText, but non-loopback iface addresses are emitted as
     // their numeric IP (never "localhost").
-    QString host;
-    if (m_resolveEnabled && m_localAddrs.contains(ep.address)) {
-        host = ep.address.toString();
-    } else {
-        host = displayHost(ep.address);
-    }
-    const QString portStr = ep.port == 0 ? QStringLiteral("*")
-                                          : QString::number(ep.port);
-    if (ep.address.protocol() == QAbstractSocket::IPv6Protocol
-        && host == ep.address.toString())
-    {
-        return QStringLiteral("[%1]:%2").arg(host, portStr);
-    }
-    return QStringLiteral("%1:%2").arg(host, portStr);
+    const bool numeric = m_resolveEnabled && m_localAddrs.contains(ep.address);
+    return withPort(numeric ? ep.address.toString() : displayHost(ep.address), ep, proto);
 }
 
 QString ConnectionAggregator::copyTextForEndpoint(int row, FlowEnd which) const
@@ -229,7 +226,7 @@ QString ConnectionAggregator::copyTextForEndpoint(int row, FlowEnd which) const
     const Endpoint &ep = (which == FlowEnd::Source)
         ? (srcIsLocal ? c.local  : c.remote)
         : (srcIsLocal ? c.remote : c.local);
-    return endpointCopyText(ep);
+    return endpointCopyText(ep, c.proto);
 }
 
 QString ConnectionAggregator::copyTextForFlow(int row) const
@@ -298,13 +295,16 @@ void ConnectionAggregator::updateConnections(QList<Connection> connections, qint
         }
     }
 
-    // --- UDP aggregation by peer ---
+    // --- aggregation by peer: UDP and incoming pings ---
     if (m_udpAggregateByPeer) {
         QHash<FlowKey, Connection> agg;
         QList<Connection>          passthrough;
         agg.reserve(connections.size());
         for (const Connection &c : std::as_const(connections)) {
-            if (c.proto != L4Proto::Udp || c.direction == Direction::Unknown) {
+            // Incoming pings too: the kernel answers them, and a peer that
+            // checks on us with one short ping after another is one row.
+            const bool pinged = l4proto::isIcmp(c.proto) && c.direction == Direction::Inbound;
+            if (!pinged && (c.proto != L4Proto::Udp || c.direction == Direction::Unknown)) {
                 passthrough.append(c);
                 continue;
             }

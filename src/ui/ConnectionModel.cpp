@@ -116,7 +116,7 @@ QVariant ConnectionModel::data(const QModelIndex &index, int role) const
         case Column::Iface:   return c.iface.isEmpty() ? QStringLiteral("—") : c.iface;
         case Column::Flow:
             return QStringLiteral("%1  %2 → %3")
-                .arg(m_agg.protoLabel(c), m_agg.endpointText(c.local), m_agg.endpointText(c.remote));
+                .arg(m_agg.protoLabel(c), m_agg.endpointText(c.local, c.proto), m_agg.endpointText(c.remote, c.proto));
         case Column::RxRate:  return util::formatByteRate(row.rxRate);
         case Column::TxRate:  return util::formatByteRate(row.txRate);
         case Column::RxTotal: return util::formatBytes(c.rxBytes);
@@ -198,9 +198,9 @@ QVariant ConnectionModel::data(const QModelIndex &index, int role) const
     case ProtoRole:
         return static_cast<int>(c.proto);
     case LocalTextRole:
-        return m_agg.endpointText(c.local);
+        return m_agg.endpointText(c.local, c.proto);
     case RemoteTextRole:
-        return m_agg.endpointText(c.remote);
+        return m_agg.endpointText(c.remote, c.proto);
     case IsStaleRole:
         return row.stale;
     case IfaceNameRole:

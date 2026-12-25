@@ -465,6 +465,30 @@ private slots:
                  DumpChunkResult::NeedMore);
         QCOMPARE(out.size(), kMaxSocketEntries);   // nothing added past the cap
     }
+
+    void pingSockets()
+    {
+        namespace sockdiag = qiftop::backend::sockdiag;
+        // Real layout (little-endian host): 127.0.0.1 id 0x04D2, 0.0.0.0 id 7.
+        const QByteArray v4 =
+            "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops\n"
+            "  210: 0100007F:04D2 00000000:0000 07 00000000:00000000 00:00000000 00000000  1000        0 5555 2 0000000000000000 0\n"
+            "   11: 00000000:0007 00000000:0000 07 00000000:00000000 00:00000000 00000000     0        0 6666 2 0000000000000000 0\n"
+            "garbage\n";
+        const QByteArray v6 = "header\n"
+            "  210: 000080FE000000000000000001000000:04D2 00000000000000000000000000000000:0000 07 "
+            "00000000:00000000 00:00000000 00000000  1000        0 7777 2 0000000000000000 0\n";
+        QHash<QByteArray, quint64> map;
+        sockdiag::parsePingTable(v4, IPPROTO_ICMP, map);
+        sockdiag::parsePingTable(v6, IPPROTO_ICMPV6, map);
+        QCOMPARE(map.size(), 3);
+#if Q_BYTE_ORDER == Q_LITTLE_ENDIAN
+        QCOMPARE(sockdiag::lookupLocalInode(map, IPPROTO_ICMP, QHostAddress(QStringLiteral("127.0.0.1")), 1234, 3), 5555u);
+        QCOMPARE(sockdiag::lookupLocalInode(map, IPPROTO_ICMPV6, QHostAddress(QStringLiteral("fe80::1")), 1234, 0), 7777u);
+#endif
+        QCOMPARE(sockdiag::lookupLocalInode(map, IPPROTO_ICMP, QHostAddress(QStringLiteral("10.0.0.1")), 7, 0), 6666u);
+        QCOMPARE(sockdiag::lookupLocalInode(map, IPPROTO_ICMP, QHostAddress(QStringLiteral("10.0.0.1")), 8, 0), 0u);
+    }
 };
 
 QTEST_GUILESS_MAIN(TestSockDiagParse)

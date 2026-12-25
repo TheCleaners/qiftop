@@ -64,6 +64,41 @@ private slots:
             QVERIFY(!d.pending());
         }
     }
+
+    void typedText()
+    {
+        KeyDecoder d;
+        const QString typed = QStringLiteral("a\u00fc\u20ac\U0001F600");
+        const QByteArray bytes = typed.toUtf8();
+        QString got;
+        for (const char b : bytes) {          // one byte per read
+            d.feed(&b, 1);
+            for (int k; (k = d.next()) != ERR;)
+                got += KeyDecoder::text(k);
+        }
+        QCOMPARE(got, typed);
+        QVERIFY(!d.pending());
+    }
+
+    void invalidUtf8IsDropped()
+    {
+        for (const char *bad : {"\xff", "\x80", "\xc3(", "\xed\xa0\x80", "\xc0\xaf"}) {
+            KeyDecoder d;
+            d.feed(bad, int(qstrlen(bad)));
+            d.feed("x", 1);
+            QString got;
+            for (int k; (k = d.next()) != ERR;)
+                got += KeyDecoder::text(k);
+            QVERIFY(got == QLatin1String("x") || got == QLatin1String("(x"));
+        }
+        KeyDecoder d;
+        d.feed("\xc3", 1);                    // cut off for good
+        QCOMPARE(d.next(), ERR);
+        QCOMPARE(d.next(true), ERR);
+        QVERIFY(!d.pending());
+        QVERIFY(KeyDecoder::text(KEY_UP).isEmpty());
+        QVERIFY(KeyDecoder::text(27).isEmpty());
+    }
 };
 
 QTEST_APPLESS_MAIN(TestTuiKeys)

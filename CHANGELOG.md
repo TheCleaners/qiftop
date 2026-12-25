@@ -10,6 +10,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Plain-word filters**: `firefox`, `10.0.0.` or `443` searches addresses,
   names, ports, interface, process and container.
 - **Connection details** in the GUI (Enter, double-click or context menu).
+- **More protocols.** SCTP, GRE, ESP, AH, IGMP, IP tunnels, OSPF, DCCP and
+  UDPLite traffic is listed instead of silently left out (agent version 0.8,
+  capability `extended-protocols`).
+- **Pings are told apart.** Concurrent pings to one host are separate rows with
+  the right rates, direction and `ping` process. Incoming pings are one row per
+  sender (unless grouping by peer is off).
+- `nqiftop`'s filter and file name prompts accept non-ASCII characters.
 - **eBPF socket-birth attribution.** The
   birth+conntrack attribution hybrid that the measure-first investigation
   greenlit (`bench/integration/bpf-eval/`): capturing a flow's owning PID at

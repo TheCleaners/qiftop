@@ -287,7 +287,7 @@ private slots:
     {
         qiftop::tests::FakeNetworkMonitor monitor;
         qiftop::agent::InterfacesService service(&monitor);
-        QCOMPARE(service.version(), QStringLiteral("0.7"));
+        QCOMPARE(service.version(), QStringLiteral("0.8"));
         const auto caps = service.capabilities();
         QVERIFY2(caps.contains(QStringLiteral("attribution-eagerness-hints")),
                  qPrintable(caps.join(QStringLiteral(", "))));

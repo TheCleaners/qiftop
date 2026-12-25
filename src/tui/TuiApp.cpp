@@ -12,6 +12,7 @@
 #include <QFileInfo>
 #include <QSettings>
 #include <QSysInfo>
+#include <QTextBoundaryFinder>
 #include <QtGlobal>
 #include <QTimer>
 
@@ -20,6 +21,7 @@
 
 // ncurses last (KEY_* constants); after Qt to avoid macro clashes.
 #include "tui/Curses.h"
+#include "tui/KeyDecoder.h"
 
 namespace qiftop::tui {
 
@@ -29,11 +31,21 @@ constexpr int kFlashMs          = 4000; // transient status visible duration
 constexpr qint64 kDetailsTimeoutMs = 3000; // then ask again
 constexpr auto kRepoUrl = "https://github.com/TheCleaners/qiftop";
 
-QString endpointText(const Endpoint &e)
+QString endpointText(const Endpoint &e, L4Proto proto)
 {
     const QString host = e.address.toString();
+    if (!l4proto::hasPorts(proto))
+        return host;
     return e.isIPv6() ? QStringLiteral("[%1]:%2").arg(host).arg(e.port)
                       : QStringLiteral("%1:%2").arg(host).arg(e.port);
+}
+
+// Backspace: remove what the user sees as one character.
+void chopCharacter(QString &s)
+{
+    QTextBoundaryFinder f(QTextBoundaryFinder::Grapheme, s);
+    f.toEnd();
+    s.truncate(std::max<qsizetype>(0, f.toPreviousBoundary()));
 }
 
 // Exportable adapter over a snapshot of connection aggregator rows. Numeric
@@ -61,7 +73,7 @@ public:
         const QString container = c.container.valid()
             ? (c.container.name.isEmpty() ? c.container.id : c.container.name)
             : QString();
-        return {l4ProtoToString(c.proto), endpointText(c.local), endpointText(c.remote),
+        return {l4ProtoToString(c.proto), endpointText(c.local, c.proto), endpointText(c.remote, c.proto),
                 c.iface, r.rxRaw, r.txRaw,
                 static_cast<qulonglong>(c.rxBytes), static_cast<qulonglong>(c.txBytes),
                 c.process.valid() ? c.process.comm : QString(),
@@ -1164,16 +1176,15 @@ void TuiApp::handleExportKey(int key)
     case KEY_BACKSPACE:
     case 127:
     case 8:
-        if (!m_exportDraft.isEmpty())
-            m_exportDraft.chop(1);
+        chopCharacter(m_exportDraft);
         m_exportExisting.clear();
         break;
     case KEY_RESIZE:
         break;
     default:
         // Allow printable characters for a path/filename (incl. '/', '.', '-').
-        if (key >= 0x20 && key < 0x7f) {
-            m_exportDraft.append(QChar(key));
+        if (const QString typed = tui::KeyDecoder::text(key); !typed.isEmpty()) {
+            m_exportDraft.append(typed);
             m_exportExisting.clear();
         } else
             return; // ignore, no repaint
@@ -1233,8 +1244,7 @@ void TuiApp::handleFilterKey(int key)
     case KEY_BACKSPACE:
     case 127:
     case 8:
-        if (!m_filterDraft.isEmpty())
-            m_filterDraft.chop(1);
+        chopCharacter(m_filterDraft);
         m_filterError.clear();
         break;
     case 21: // Ctrl-U
@@ -1244,8 +1254,8 @@ void TuiApp::handleFilterKey(int key)
     case KEY_RESIZE:
         break;
     default:
-        if (key >= 0x20 && key < 0x7f) {     // printable ASCII
-            m_filterDraft.append(QChar(key));
+        if (const QString typed = tui::KeyDecoder::text(key); !typed.isEmpty()) {
+            m_filterDraft.append(typed);
             m_filterError.clear();
         } else {
             return; // ignore, no repaint
@@ -1468,9 +1478,9 @@ void TuiApp::buildSettingItems()
         [this] { return onOff(m_dnsEnabled); },
         [this](int) { m_dnsEnabled = !m_dnsEnabled; }});
 
-    // Aggregate UDP by peer on/off.
+    // Combine UDP and incoming pings by peer on/off.
     m_settings.append({
-        QStringLiteral("Aggregate UDP by peer"),
+        QStringLiteral("Combine UDP/pings by peer"),
         QStringLiteral("Collapse a peer's UDP flows into one row instead of per-port."),
         [this] { return onOff(m_udpAggregate); },
         [this](int) { m_udpAggregate = !m_udpAggregate; }});

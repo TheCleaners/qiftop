@@ -106,12 +106,13 @@ SettingsDialog::SettingsDialog(Settings *settings,
     m_staleRetentionUdpSpin->setValue(m_settings->connectionStaleRetentionSecsUdp());
     monitorForm->addRow(tr("Keep closed UDP connections for:"), m_staleRetentionUdpSpin);
 
-    m_udpAggregateBox = new QCheckBox(tr("Aggregate UDP flows by peer"));
+    m_udpAggregateBox = new QCheckBox(tr("Combine UDP flows and incoming pings by peer"));
     m_udpAggregateBox->setToolTip(tr(
         "When enabled, multiple UDP flows sharing the same peer (e.g. "
         "successive DNS queries to 8.8.8.8:53) are coalesced into a "
-        "single row whose ephemeral port shows as \"*\". Keeps the table "
-        "readable on systems that spawn many short-lived UDP exchanges."));
+        "single row whose ephemeral port shows as \"*\". Pings from the "
+        "same peer share a row too. Keeps the table readable on systems "
+        "with many short-lived exchanges."));
     m_udpAggregateBox->setChecked(m_settings->udpAggregateByPeer());
     monitorForm->addRow(m_udpAggregateBox);
 

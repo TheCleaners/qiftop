@@ -96,7 +96,7 @@ public:
     [[nodiscard]] double  txReference(const Row &r) const;
     [[nodiscard]] bool    isForwardedFlow(const Connection &c) const;
     [[nodiscard]] QString displayHost(const QHostAddress &addr) const;
-    [[nodiscard]] QString endpointText(const Endpoint &ep) const;
+    [[nodiscard]] QString endpointText(const Endpoint &ep, L4Proto proto = L4Proto::Tcp) const;
     [[nodiscard]] QString protoLabel(const Connection &c) const;
     // Resolver cache lookup gated on resolution-enabled (empty otherwise).
     [[nodiscard]] QString cachedHostname(const QHostAddress &addr) const;
@@ -136,7 +136,7 @@ private slots:
     void onResolved(const QHostAddress &addr, const QString &hostname);
 
 private:
-    [[nodiscard]] QString endpointCopyText(const Endpoint &ep) const;
+    [[nodiscard]] QString endpointCopyText(const Endpoint &ep, L4Proto proto) const;
     void requestResolution(const QHostAddress &addr);
 
     // Keyed by Connection::flowKey() (same identity as key(), no string

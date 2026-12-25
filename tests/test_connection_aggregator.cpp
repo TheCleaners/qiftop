@@ -221,6 +221,39 @@ private slots:
         QCOMPARE(agg2.peerAddressText(0), QStringLiteral("10.0.0.7"));
     }
 
+    // Two pings to one host are two rows, told apart by their echo id.
+    void concurrentPings()
+    {
+        ConnectionAggregator agg;
+        auto a = makeFlow(L4Proto::Icmp, "10.0.0.1", 7, "1.1.1.1", 0, 1, 1);
+        auto b = makeFlow(L4Proto::Icmp, "10.0.0.1", 8, "1.1.1.1", 0, 1, 1);
+        agg.updateConnections({a, b});
+        QCOMPARE(agg.rowCount(), 2);
+        QCOMPARE(agg.endpointText(a.local, a.proto), QStringLiteral("10.0.0.1 (id 7)"));
+        QCOMPARE(agg.endpointText(a.remote, a.proto), QStringLiteral("1.1.1.1"));
+        QCOMPARE(agg.endpointText(a.remote, L4Proto::Gre), QStringLiteral("1.1.1.1"));
+        QCOMPARE(agg.endpointText(a.remote), QStringLiteral("1.1.1.1:*"));
+    }
+
+    // A peer that keeps starting new pings is one row whose bytes never drop
+    // when an old ping leaves the table.
+    void incomingPingsAreOneRowPerPeer()
+    {
+        ConnectionAggregator agg;
+        const auto ping = [](quint16 id, quint64 rx) {
+            auto c = makeFlow(L4Proto::Icmp, "10.0.0.1", 0, "10.0.0.9", id, rx, rx);
+            c.direction = Direction::Inbound;
+            return c;
+        };
+        agg.updateConnections({ping(1, 100), ping(2, 100)});
+        QCOMPARE(agg.rowCount(), 1);
+        QCOMPARE(agg.rowAt(0).current.rxBytes, 200u);
+        agg.updateConnections({ping(2, 100), ping(3, 100)});
+        QCOMPARE(agg.rowCount(), 1);
+        QCOMPARE(agg.rowAt(0).current.rxBytes, 300u);
+        QCOMPARE(agg.endpointText(agg.rowAt(0).current.remote, L4Proto::Icmp), QStringLiteral("10.0.0.9"));
+    }
+
     // The aggregator keys rows by Connection::flowKey() (no string
     // formatting) instead of key(). The two MUST define the same identity,
     // including the corners where QHostAddress::operator== disagrees with

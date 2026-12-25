@@ -14,6 +14,17 @@ enum class L4Proto : quint8 {
     Udp,
     Icmp,
     IcmpV6,
+    // Appended in wire version 0.8; keep the order.
+    Igmp,
+    IpIp,       // IPv4 inside IP
+    SixInFour,  // IPv6 inside IP
+    Gre,
+    Esp,
+    Ah,
+    Ospf,
+    Sctp,
+    Dccp,
+    UdpLite,
 };
 
 // IANA protocol numbers (RFC 5237). Used on the DBus wire so non-Qt
@@ -25,27 +36,55 @@ inline constexpr quint8 kUdp    = 17;
 inline constexpr quint8 kIcmpV6 = 58;
 }
 
+namespace l4proto {
+struct Info {
+    L4Proto     proto;
+    quint8      iana;
+    const char *name;
+};
+inline constexpr Info kAll[] = {
+    {L4Proto::Tcp,       iana::kTcp,    "TCP"},
+    {L4Proto::Udp,       iana::kUdp,    "UDP"},
+    {L4Proto::Icmp,      iana::kIcmp,   "ICMP"},
+    {L4Proto::IcmpV6,    iana::kIcmpV6, "ICMPv6"},
+    {L4Proto::Igmp,      2,             "IGMP"},
+    {L4Proto::IpIp,      4,             "IPIP"},
+    {L4Proto::SixInFour, 41,            "6in4"},
+    {L4Proto::Gre,       47,            "GRE"},
+    {L4Proto::Esp,       50,            "ESP"},
+    {L4Proto::Ah,        51,            "AH"},
+    {L4Proto::Ospf,      89,            "OSPF"},
+    {L4Proto::Sctp,      132,           "SCTP"},
+    {L4Proto::Dccp,      33,            "DCCP"},
+    {L4Proto::UdpLite,   136,           "UDPLite"},
+};
+
+[[nodiscard]] constexpr bool hasPorts(L4Proto p)
+{
+    return p == L4Proto::Tcp || p == L4Proto::Udp || p == L4Proto::Sctp
+        || p == L4Proto::Dccp || p == L4Proto::UdpLite;
+}
+
+// For these, Endpoint::port of the side that sent the ping holds the echo id
+// (what ping(8) sockets call their port) and the other side's is 0.
+[[nodiscard]] constexpr bool isIcmp(L4Proto p)
+{
+    return p == L4Proto::Icmp || p == L4Proto::IcmpV6;
+}
+} // namespace l4proto
+
 [[nodiscard]] inline quint8 toIanaProto(L4Proto p)
 {
-    switch (p) {
-    case L4Proto::Tcp:    return l4proto::iana::kTcp;
-    case L4Proto::Udp:    return l4proto::iana::kUdp;
-    case L4Proto::Icmp:   return l4proto::iana::kIcmp;
-    case L4Proto::IcmpV6: return l4proto::iana::kIcmpV6;
-    case L4Proto::Unknown: break;
-    }
+    for (const auto &i : l4proto::kAll)
+        if (i.proto == p) return i.iana;
     return 0;
 }
 
 [[nodiscard]] inline L4Proto fromIanaProto(quint8 n)
 {
-    switch (n) {
-    case l4proto::iana::kTcp:    return L4Proto::Tcp;
-    case l4proto::iana::kUdp:    return L4Proto::Udp;
-    case l4proto::iana::kIcmp:   return L4Proto::Icmp;
-    case l4proto::iana::kIcmpV6: return L4Proto::IcmpV6;
-    default:                     return L4Proto::Unknown;
-    }
+    for (const auto &i : l4proto::kAll)
+        if (i.iana == n) return i.proto;
+    return L4Proto::Unknown;
 }
 
 // Best-effort directionality of a flow relative to this host. Set by the
@@ -120,13 +159,8 @@ enum class AttributionReason : quint8 {
 
 [[nodiscard]] inline QString l4ProtoToString(L4Proto p)
 {
-    switch (p) {
-    case L4Proto::Tcp:     return QStringLiteral("TCP");
-    case L4Proto::Udp:     return QStringLiteral("UDP");
-    case L4Proto::Icmp:    return QStringLiteral("ICMP");
-    case L4Proto::IcmpV6:  return QStringLiteral("ICMPv6");
-    case L4Proto::Unknown: break;
-    }
+    for (const auto &i : l4proto::kAll)
+        if (i.proto == p) return QString::fromLatin1(i.name);
     return QStringLiteral("?");
 }
 

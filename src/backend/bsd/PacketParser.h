@@ -100,7 +100,8 @@ public:
         }
 
         p.proto = fromIanaProto(ipproto);
-        if (p.proto != L4Proto::Tcp && p.proto != L4Proto::Udp)
+        const bool icmp = l4proto::isIcmp(p.proto);
+        if (!icmp && !l4proto::hasPorts(p.proto))
             return p;
         if (fragmented) {
             frag.src = p.src.address;
@@ -114,9 +115,19 @@ public:
             p.dst.port = it->second;
             return p;
         }
-        if (avail < l4 + 4) return {};
-        p.src.port = be16(ip + l4);
-        p.dst.port = be16(ip + l4 + 2);
+        if (icmp) {
+            // The echo id goes to the pinging side, see l4proto::isIcmp().
+            const quint8 request = p.proto == L4Proto::Icmp ? 8 : 128;
+            const quint8 reply   = p.proto == L4Proto::Icmp ? 0 : 129;
+            if (avail >= l4 + 6) {
+                if (ip[l4] == request)    p.src.port = be16(ip + l4 + 4);
+                else if (ip[l4] == reply) p.dst.port = be16(ip + l4 + 4);
+            }
+        } else {
+            if (avail < l4 + 4) return {};
+            p.src.port = be16(ip + l4);
+            p.dst.port = be16(ip + l4 + 2);
+        }
         if (fragmented) {
             if (m_fragments.size() >= kMaxFragments)
                 m_fragments.clear();

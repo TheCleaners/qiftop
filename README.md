@@ -36,8 +36,8 @@ settings panel and live theme switching](https://github.com/TheCleaners/qiftop/r
 
 - **Per-interface counters** with sortable RX/TX byte and packet rates, link
   state, addresses, MTU and error/drop counters.
-- **Per-connection flow accounting** for TCP, UDP, ICMP/ICMPv6, with IPv4 and
-  IPv6 support, direction, TCP state, totals and live rates.
+- **Per-connection flow accounting** for TCP, UDP, ICMP/ICMPv6, SCTP and
+  tunnels, with IPv4 and IPv6 support, direction, TCP state, totals and live rates.
 - **Process & container attribution** — show the owning process and container
   when available, including nested containers across common Linux runtimes.
   Flows with no local owner are labelled as forwarded/NAT, orphaned, or

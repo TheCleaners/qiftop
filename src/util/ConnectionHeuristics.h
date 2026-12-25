@@ -70,7 +70,12 @@ namespace qiftop::heuristics {
                                               quint16 ephemeralLow,
                                               quint16 ephemeralHigh)
 {
-    if (c.proto != L4Proto::Tcp && c.proto != L4Proto::Udp)
+    if (l4proto::isIcmp(c.proto)) {      // the echo id sits on the pinging side
+        if (c.local.port != 0 && c.remote.port == 0) return Direction::Outbound;
+        if (c.remote.port != 0 && c.local.port == 0) return Direction::Inbound;
+        return Direction::Unknown;
+    }
+    if (!l4proto::hasPorts(c.proto))
         return Direction::Unknown;
     const bool lEph = c.local.port  >= ephemeralLow && c.local.port  <= ephemeralHigh;
     const bool rEph = c.remote.port >= ephemeralLow && c.remote.port <= ephemeralHigh;

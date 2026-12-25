@@ -1,8 +1,11 @@
 #pragma once
 
+#include "backend/Connection.h"
+
 #include <QByteArray>
 #include <QHash>
 #include <QHostAddress>
+#include <QList>
 #include <QtEndian>
 
 #include <cstring>
@@ -136,6 +139,14 @@ inline void insertLocalKey(QHash<QByteArray, quint64> &outMap,
     }
 }
 
+// Whether this flow's owner could be in the tables read here. Only a ping sent
+// from the local side has a socket; the kernel answers incoming ones itself.
+[[nodiscard]] inline bool hasSocketTable(const Connection &flow)
+{
+    return flow.proto == L4Proto::Tcp || flow.proto == L4Proto::Udp
+        || (l4proto::isIcmp(flow.proto) && flow.local.port != 0);
+}
+
 // Open + bind a NETLINK_SOCK_DIAG socket in the calling thread's
 // CURRENT network namespace. Returns the fd on success, -1 on failure
 // (with a single qCWarning). Caller closes via ::close. Must be opened
@@ -156,6 +167,45 @@ inline void insertLocalKey(QHash<QByteArray, quint64> &outMap,
                                     quint8                              proto,
                                     QHash<QByteArray, quint64>         &outMap,
                                     quint32                             seqHint);
+
+// Add the ping sockets (SOCK_DGRAM + IPPROTO_ICMP, what ping(8) uses) of the
+// calling thread's network namespace. sock_diag doesn't list them, /proc does.
+void readPingSockets(QHash<QByteArray, quint64> &outMap);
+
+// One /proc/net/icmp or icmp6 table; `proto` is 1 or 58. A socket's "port" is
+// the echo id it pings with.
+inline void parsePingTable(const QByteArray &text, quint8 proto,
+                           QHash<QByteArray, quint64> &outMap)
+{
+    const QList<QByteArray> lines = text.split('\n');
+    for (qsizetype i = 1; i < lines.size(); ++i) {       // 0 is the header
+        const QList<QByteArray> f = lines[i].simplified().split(' ');
+        if (f.size() < 10)
+            continue;
+        const qsizetype colon = f[1].indexOf(':');
+        if (colon != 8 && colon != 32)
+            continue;
+        // Each 32-bit word is printed as a host-order number.
+        quint32 words[4] = {};
+        bool ok = true;
+        for (qsizetype w = 0; ok && w < colon / 8; ++w)
+            words[w] = f[1].mid(w * 8, 8).toUInt(&ok, 16);
+        bool portOk = false, inodeOk = false;
+        const quint16 id    = f[1].mid(colon + 1).toUShort(&portOk, 16);
+        const quint64 inode = f[9].toULongLong(&inodeOk);
+        if (!ok || !portOk || !inodeOk || id == 0 || inode == 0)
+            continue;
+        QHostAddress addr;
+        if (colon == 8) {
+            addr = QHostAddress(qFromBigEndian(words[0]));
+        } else {
+            Q_IPV6ADDR v6;
+            std::memcpy(&v6, words, sizeof(v6));
+            addr = QHostAddress(v6);
+        }
+        insertLocalKey(outMap, makeLocalKey(proto, addr, id), inode);
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Pure buffer-level parsing of one recv()'d chunk of a sock_diag dump.

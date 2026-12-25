@@ -37,6 +37,11 @@ private slots:
         QCOMPARE(fromIanaProto(0),   L4Proto::Unknown);
         QCOMPARE(fromIanaProto(99),  L4Proto::Unknown);   // unknown -> Unknown
         QCOMPARE(fromIanaProto(255), L4Proto::Unknown);
+        for (const auto &i : l4proto::kAll) {
+            QCOMPARE(fromIanaProto(i.iana), i.proto);
+            QCOMPARE(toIanaProto(i.proto), i.iana);
+        }
+        QCOMPARE(l4ProtoToString(fromIanaProto(132)), QStringLiteral("SCTP"));
     }
 
     void toDtoUsesIanaProto()
