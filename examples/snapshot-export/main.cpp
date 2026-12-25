@@ -73,8 +73,8 @@ public:
                 c.iface, r.rxRaw, r.txRaw,
                 static_cast<qulonglong>(c.rxBytes), static_cast<qulonglong>(c.txBytes),
                 c.process.valid() ? c.process.comm : QString(),
-                c.process.valid() ? c.process.pid : 0,
-                c.process.valid() ? static_cast<qint64>(c.process.uid) : 0,
+                c.process.valid() ? QVariant(c.process.pid) : QVariant(),
+                c.process.valid() ? QVariant(static_cast<qint64>(c.process.uid)) : QVariant(),
                 c.container.runtime, container};
     }
 
@@ -134,7 +134,9 @@ int main(int argc, char **argv)
             app.exit(1);
             return;
         }
-        FlowSnapshot snap(agg->rows());
+        QList<ConnectionAggregator::Row> live = agg->rows();
+        live.removeIf([](const auto &r) { return r.stale; }); // closed since the first poll
+        FlowSnapshot snap(std::move(live));
         const QByteArray data = (format == QStringLiteral("json"))
             ? util::exporter::toJson(snap)
             : util::exporter::toCsv(snap);

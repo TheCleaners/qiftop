@@ -109,6 +109,28 @@ private slots:
         QCOMPARE(attributionReason(c, {}, loopback()),
                  AttributionReason::Resolved);
     }
+
+    void linkOnlyTrafficIsNotForwarded()
+    {
+        const QSet<QHostAddress> local{ QHostAddress("192.168.1.10") };
+        for (const char *dst : {"239.255.255.250", "224.0.0.251", "255.255.255.255", "ff02::fb",
+                                "192.168.1.255", "fe80::5"})
+            QVERIFY2(!isForwardedFlow(mk("192.168.1.77", dst), local, loopback(),
+                                      {QHostAddress("192.168.1.255")}), dst);
+        // A container asking a cloud's metadata service, through us.
+        QVERIFY(isForwardedFlow(mk("172.17.0.2", "169.254.169.254"), local, loopback()));
+    }
+
+    void broadcastAddressesFromCidrs()
+    {
+        qiftop::heuristics::LinkAddresses a;
+        for (const char *cidr : {"192.168.1.10/24", "10.0.0.1/8", "10.9.9.9/32", "10.8.0.0/31",
+                                 "fe80::1/64", "172.17.0.1", "nonsense/24"})
+            a.add(QString::fromLatin1(cidr));
+        QCOMPARE(a.local.size(), 6);
+        QCOMPARE(a.broadcast, (QSet<QHostAddress>{QHostAddress("192.168.1.255"),
+                                                  QHostAddress("10.255.255.255")}));
+    }
 };
 
 QTEST_APPLESS_MAIN(TestForwarded)

@@ -247,6 +247,9 @@ public:
     // that only work when asked can ignore this. Called on the main thread.
     virtual void setActive(bool) {}
 
+    // True if every other resolver's answer for this flow is better than ours.
+    [[nodiscard]] virtual bool isFallbackFor(const Connection &) const { return false; }
+
     // Demand-driven deep scan hook (v0.4 §5). The async deep-pass worker calls
     // this when a weakly-attributed top-talker flow has resisted the cheap
     // cache-backed retries, asking the resolver to refresh its EXPENSIVE data

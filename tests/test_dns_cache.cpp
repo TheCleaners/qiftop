@@ -2,11 +2,32 @@
 // primeCacheForTest() seam to seed entries directly without ever calling
 // QHostInfo — keeps the test hermetic and fast (no real DNS, no network).
 
+#include <QSignalSpy>
 #include <QHostAddress>
 #include <QTest>
 
 #include "dns/DnsResolver.h"
 #include "dns/QtDnsResolver.h"
+
+namespace {
+// Lookups that finish when the test says so.
+class ManualResolver : public QtDnsResolver {
+public:
+    QList<int> ids;
+    QStringList asked;
+    void finish(const QString &name) { finishLookup(ids.takeFirst(), name, name.isEmpty()); }
+protected:
+    int startLookup(const QHostAddress &a) override
+    {
+        asked << a.toString();
+        ids << m_next;
+        return m_next++;
+    }
+private:
+    int m_next = 1;
+};
+QHostAddress addr(int i) { return QHostAddress(quint32(0x0a000000 + i)); }
+} // namespace
 
 class TestDnsCache : public QObject {
     Q_OBJECT
@@ -34,11 +55,11 @@ private slots:
 
     void evictsOldestEntriesOnceOverCap()
     {
-        // kMaxEntries is 4096 internally; verify that going one over
+        // kMaxEntries is 16384 internally; verify that going one over
         // triggers a batch eviction (~3%) and that the very-oldest entries
         // are the ones dropped (insertion order, rough LRU).
         QtDnsResolver r;
-        constexpr int kCap = 4096;
+        constexpr int kCap = 16384;
         for (int i = 0; i < kCap; ++i) {
             r.primeCacheForTest(QHostAddress(quint32(0x0a000000 | i)),
                                 QStringLiteral("host%1.test").arg(i));
@@ -74,6 +95,51 @@ private slots:
             r.primeCacheForTest(a, QStringLiteral("v%1.test").arg(i));
         QCOMPARE(r.cacheSizeForTest(), 1);
         QCOMPARE(r.cachedName(a), QStringLiteral("v99.test"));
+    }
+
+    // Qt finishes everything it was given before the process may exit.
+    void fewLookupsRunAtOnce()
+    {
+        ManualResolver r;
+        for (int i = 1; i <= 100; ++i) r.resolve(addr(i));
+        r.resolve(addr(1));                                // already waiting
+        QCOMPARE(r.runningForTest(), 16);
+        QCOMPARE(r.queuedForTest(), 84);
+        r.finish(QStringLiteral("one.test"));
+        QCOMPARE(r.cachedName(addr(1)), QStringLiteral("one.test"));
+        QCOMPARE(r.runningForTest(), 16);
+        QCOMPARE(r.asked.size(), 17);
+
+        r.cancelPending();
+        QCOMPARE(r.runningForTest(), 0);
+        QCOMPARE(r.queuedForTest(), 0);
+        QVERIFY(QtDnsResolver::lookupsRunning());          // Qt still has them
+        QSignalSpy spy(&r, &DnsResolver::resolved);
+        r.finish(QStringLiteral("late.test"));
+        QCOMPARE(spy.count(), 0);
+        r.resolve(addr(2));                                // can be asked again
+        QCOMPARE(r.runningForTest(), 1);
+        while (!r.ids.isEmpty()) r.finish(QStringLiteral("x.test"));
+        QVERIFY(!QtDnsResolver::lookupsRunning());
+    }
+
+    // What is on screen keeps being asked for, so it outlives what isn't.
+    void usedNamesAreKept()
+    {
+        QtDnsResolver r;
+        for (int i = 0; i < 16384; ++i) r.primeCacheForTest(addr(i), QStringLiteral("x"));
+        r.resolve(addr(0));
+        r.primeCacheForTest(addr(20000), QStringLiteral("x"));
+        QVERIFY(!r.cachedName(addr(0)).isEmpty());
+        QVERIFY(r.cachedName(addr(1)).isEmpty());
+    }
+
+    void namesAreHarmless()
+    {
+        ManualResolver r;
+        r.resolve(addr(1));
+        r.finish(QStringLiteral("a\u202eb\x1b[2J"));
+        QCOMPARE(r.cachedName(addr(1)), QStringLiteral("a\ufffdb\ufffd[2J"));
     }
 };
 

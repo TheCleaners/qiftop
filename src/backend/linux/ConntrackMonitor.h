@@ -63,6 +63,7 @@ private:
     void init(std::unique_ptr<qiftop::backend::ProcessResolver> resolver);
 
     QThread     m_thread;
+    int         m_intervalMs = 1000;
     Worker     *m_worker = nullptr; // owned by m_thread
     QStringList m_resolverCaps;     // resolver->capabilities(), snapshotted on construct
 };

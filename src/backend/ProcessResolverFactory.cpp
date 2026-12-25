@@ -51,7 +51,7 @@ createProcessResolver(const ProcessResolverConfig &cfg)
 #ifdef QIFTOP_HAS_LINUX_ATTRIBUTION
     auto composite = std::make_unique<CompositeResolver>();
 #  ifdef QIFTOP_HAVE_BPF
-    // eBPF socket-birth goes FIRST: it captures the owning pid at connect()/
+    // eBPF socket-birth goes FIRST (except for TCP, see isFallbackFor()): it captures the owning pid at connect()/
     // accept() time, recovering short-lived processes that sock_diag misses
     // because they've already exited by the periodic dump. Skip-safe — if the
     // program can't load/attach (no BTF / trampolines / CAP_BPF) the source's

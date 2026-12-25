@@ -5,6 +5,7 @@
 // can't silently regress a backend back to "advertises nothing" (which used
 // to hide the attribution columns whenever we ran in-process).
 
+#include <QSignalSpy>
 #include <QStringList>
 #include <QtTest/QtTest>
 
@@ -250,6 +251,21 @@ private slots:
         QVERIFY(u.contains(QStringLiteral("iana-proto")));
         QVERIFY(u.contains(QStringLiteral("process-attribution-wire")));
         QVERIFY(u.contains(QStringLiteral("container-attribution-wire")));
+    }
+
+    // The agent sets poll.base_interval_ms before it starts the monitors.
+    void intervalSetBeforeStartIsUsed()
+    {
+        NetlinkMonitor fast;
+        fast.setPollIntervalMs(100);
+        QSignalSpy polls(&fast, &NetworkMonitor::statsUpdated);
+        NetlinkMonitor paused;
+        paused.setPollIntervalMs(0);
+        QSignalSpy none(&paused, &NetworkMonitor::statsUpdated);
+        fast.start();
+        paused.start();
+        QTRY_VERIFY_WITH_TIMEOUT(polls.count() >= 5, 950); // 1000 ms is the default
+        QCOMPARE(none.count(), 0);
     }
 #endif
 

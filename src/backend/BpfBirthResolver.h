@@ -68,8 +68,6 @@ public:
             en.startTime = rec.startTime;
             en.containerChain = rec.containerChain;
             m_enrichByPid.insert(rec.pid, en);
-            if (m_enrichByPid.size() > m_cache.maxEntries())
-                m_enrichByPid.clear(); // clear-on-overflow, mirrors the cache
         }
         // Periodically reap TTL-expired births. find() only TTL-FILTERS (it
         // can't mutate a const cache), so without this, unmatched births would
@@ -79,7 +77,7 @@ public:
         // last-ditch safety net rather than a routine event.
         if (++m_sincePrune >= kPruneInterval) {
             m_sincePrune = 0;
-            m_cache.prune(now);
+            pruneLocked(now);
         }
     }
 
@@ -98,6 +96,15 @@ public:
             return {};
         return {QStringLiteral("process-attribution"),
                 QStringLiteral("birth-attribution")};
+    }
+
+    // The socket table matches a TCP flow exactly and knows who holds the
+    // socket NOW. We know who opened it: for sshd and the like that is the
+    // listener, not the child serving the connection. UDP is matched there by
+    // port alone, so our exact tuple is the better answer.
+    [[nodiscard]] bool isFallbackFor(const Connection &flow) const override
+    {
+        return flow.proto == L4Proto::Tcp;
     }
 
     [[nodiscard]] qint32 resolvePid(const Connection &flow) override
@@ -131,6 +138,16 @@ public:
                 std::scoped_lock lock(m_mu);
                 m_cache.forgetPid(key);
                 return 0;
+            }
+            // Gone, but another process had the pid since: names are kept per
+            // pid, so this flow would get the later one's.
+            if (live == 0) {
+                std::scoped_lock lock(m_mu);
+                const auto it = m_enrichByPid.constFind(rec->pid);
+                if (it != m_enrichByPid.constEnd() && it->startTime != rec->startTime) {
+                    m_cache.forgetPid(key);
+                    return 0;
+                }
             }
         }
         return rec->pid;
@@ -210,7 +227,13 @@ public:
     void prune()
     {
         std::scoped_lock lock(m_mu);
-        m_cache.prune(m_clockMs());
+        pruneLocked(m_clockMs());
+    }
+
+    void setActive(bool active) override
+    {
+        std::scoped_lock lock(m_mu);
+        m_cache.setPaused(!active, m_clockMs());
     }
 
     [[nodiscard]] int cacheSize()
@@ -220,6 +243,15 @@ public:
     }
 
 private:
+    // The names go with the births they came from: at most kPruneInterval
+    // pids more than the (capped) cache holds.
+    void pruneLocked(qint64 now)
+    {
+        m_cache.prune(now);
+        const QSet<qint32> pids = m_cache.pids();
+        m_enrichByPid.removeIf([&](const auto &it) { return !pids.contains(it.key()); });
+    }
+
     // Exact 5-tuple first; then, for UDP, a birth whose source address the
     // kernel hadn't chosen yet. Caller holds m_mu. `key` is set on a hit.
     std::optional<BirthRecord> findAndTouch(const Connection &flow, BirthKey &key)

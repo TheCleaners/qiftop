@@ -4,6 +4,7 @@
 
 #include "ConnectionFilterProxy.h"
 #include "ConnectionFlowDelegate.h"
+#include "ConnectionTreeView.h"
 #include "ConnectionModel.h"
 #include "GuiTheme.h"
 #include "InterfaceFilterProxy.h"
@@ -12,8 +13,10 @@
 #include "RowGaugeDelegate.h"
 #include "SettingsDialog.h"
 #include "TrayManager.h"
+#include "backend/PlatformInfo.h"
 #include "config/Settings.h"
 #include "dns/DnsResolver.h"
+#include "util/ConnectionHeuristics.h"
 #include "util/Exportable.h"
 #include "util/Exporter.h"
 #include "util/ConnectionFilter.h"
@@ -21,6 +24,7 @@
 #include "util/HandoffServer.h"
 #include "util/Logging.h"
 #include "util/PrivilegeEscalator.h"
+#include "util/Printable.h"
 #include "util/Units.h"
 
 #include <QAction>
@@ -28,6 +32,7 @@
 #include <QApplication>
 #include <QClipboard>
 #include <QCloseEvent>
+#include <QContextMenuEvent>
 #include <QFileDialog>
 #include <QDialog>
 #include <QDialogButtonBox>
@@ -35,6 +40,7 @@
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QLabel>
+#include <QScopeGuard>
 #include <QShortcut>
 #include <QItemSelectionModel>
 #include <QMenu>
@@ -43,6 +49,7 @@
 #include <QProcess>
 #include <QPointer>
 #include <QPushButton>
+#include <QScrollArea>
 #include <QSettings>
 #include <QSortFilterProxyModel>
 #include <QStandardPaths>
@@ -180,7 +187,10 @@ MainWindow::MainWindow(Settings          *settings,
                 if (m_procDetails.size() >= kProcDetailsCacheMax
                     && !m_procDetails.contains(d.pid))
                     m_procDetails.clear();
-                m_procDetails.insert(d.pid, d);
+                auto shown = d;
+                for (QString *s : {&shown.comm, &shown.exe, &shown.cmdline, &shown.cwd})
+                    *s = util::printable(std::move(*s));
+                m_procDetails.insert(d.pid, shown);
                 if (m_connGroupProxy) m_connGroupProxy->refreshGroupTooltips();
                 emit processDetailsCached(d.pid);
             });
@@ -226,6 +236,31 @@ void MainWindow::setupUi()
     });
     m_netView->sortByColumn(static_cast<int>(NetworkModel::Column::Name),
                             Qt::AscendingOrder);
+    // The model resets whenever an interface comes or goes, which on a
+    // container host is all the time. Keep the selection.
+    connect(m_netModel, &QAbstractItemModel::modelAboutToBeReset, this, [this] {
+        m_selectedIfaces.clear();
+        for (const QModelIndex &idx : m_netView->selectionModel()->selectedRows())
+            m_selectedIfaces << idx.data().toString();
+        const QModelIndex cur = m_netView->currentIndex();
+        m_currentIface = {cur.siblingAtColumn(0).data().toString(), cur.column()};
+    });
+    connect(m_netProxy, &QAbstractItemModel::modelReset, this, [this] {
+        auto *sel = m_netView->selectionModel();
+        // Setting the current row would scroll to it.
+        const bool autoScroll = m_netView->hasAutoScroll();
+        m_netView->setAutoScroll(false);
+        const auto restore = qScopeGuard([&] { m_netView->setAutoScroll(autoScroll); });
+        for (int row = 0; row < m_netProxy->rowCount(); ++row) {
+            const QModelIndex idx  = m_netProxy->index(row, 0);
+            const QString     name = idx.data().toString();
+            if (name == m_currentIface.first)
+                sel->setCurrentIndex(idx.siblingAtColumn(std::max(0, m_currentIface.second)),
+                                     QItemSelectionModel::NoUpdate);
+            if (m_selectedIfaces.contains(name))
+                sel->select(idx, QItemSelectionModel::Select | QItemSelectionModel::Rows);
+        }
+    });
 
     // Right-click on the interfaces table header → checkable per-column
     // visibility toggles. Visual order + width persistence already lives
@@ -251,7 +286,7 @@ void MainWindow::setupUi()
     m_connGroupProxy = new ConnectionGroupProxy(this);
     m_connGroupProxy->setSourceModel(m_connProxy);
 
-    m_connView = new QTreeView;
+    m_connView = new ConnectionTreeView;
     m_connView->setObjectName(QStringLiteral("connView"));
     m_connView->setModel(m_connGroupProxy);
     m_connGroupProxy->setProcessDetailsCache(&m_procDetails);
@@ -417,6 +452,8 @@ void MainWindow::setupUi()
     // handler. installEventFilter is set later, after m_connView is
     // fully constructed.
     m_connView->viewport()->installEventFilter(this);
+    m_connView->installEventFilter(this);
+    m_netView->installEventFilter(this);
     // Toggle visibility whenever the proxy gains/loses rows. Using the
     // proxy (not the source model) is intentional: a filter that hides
     // every row should also show the empty-state, with copy adjusted
@@ -1316,22 +1353,20 @@ void MainWindow::onStatsUpdated(const QList<InterfaceStats> &stats, qint64 sampl
 
     // Feed the connections model the latest set of our own addresses so it
     // can collapse them to "localhost" when DNS resolution is on.
-    QSet<QHostAddress> locals;
-    for (const auto &s : stats) {
-        for (const QString &cidr : s.addresses) {
-            const QString ipPart = cidr.left(cidr.indexOf(QLatin1Char('/')));
-            const QHostAddress a(ipPart);
-            if (!a.isNull())
-                locals.insert(a);
-        }
-    }
-    m_connModel->setLocalAddresses(std::move(locals));
+    qiftop::heuristics::LinkAddresses ours;
+    for (const auto &s : stats)
+        for (const QString &cidr : s.addresses)
+            ours.add(cidr);
+    m_connModel->setBroadcastAddresses(std::move(ours.broadcast));
+    m_connModel->setLocalAddresses(std::move(ours.local));
 }
 
 void MainWindow::onConnectionsUpdated(const QList<Connection> &conns, qint64 sampleMs)
 {
     if (!m_paused)
         m_connModel->updateConnections(conns, sampleMs);
+    if (!conns.isEmpty() && m_bannerKind == BannerKind::Permission)
+        showBanner(BannerKind::None, {});
     m_statusConnections->setText(conns.size() == 1 ? tr("1 connection")
                                                    : tr("%1 connections").arg(conns.size()));
 }
@@ -1453,6 +1488,9 @@ void MainWindow::readUiState()
 
 void MainWindow::writeUiState()
 {
+    // As root in someone else's home it would leave files they can't change.
+    if (qiftop::platform::settingsWriteWouldEscalate())
+        return;
     QSettings s;
     s.setValue(kUiGeometry,    saveGeometry());
     s.setValue(kUiWindowState, saveState());
@@ -1476,6 +1514,10 @@ void MainWindow::closeEvent(QCloseEvent *event)
     if (!m_explicitQuit && m_settings->closeToTray()
         && m_tray && m_tray->isAvailable())
     {
+        // The tray may have appeared after we stopped waiting for it, and a
+        // later crash or kill must not lose the layout.
+        m_tray->setVisible(true);
+        writeUiState();
         hide();
         event->ignore();
         return;
@@ -1601,6 +1643,22 @@ bool MainWindow::eventFilter(QObject *watched, QEvent *event)
     {
         if (m_connEmptyOverlay->isVisible())
             m_connEmptyOverlay->resize(m_connView->viewport()->size());
+    }
+    // The Menu key: the menu is for the current row, wherever Qt thinks the
+    // cursor is.
+    auto *view = qobject_cast<QAbstractItemView *>(watched);
+    if (view && event->type() == QEvent::ContextMenu
+        && static_cast<QContextMenuEvent *>(event)->reason() == QContextMenuEvent::Keyboard) {
+        const QModelIndex cur = view->currentIndex();
+        QPoint pos(0, view->viewport()->height()); // below all rows
+        if (cur.isValid()) {
+            view->scrollTo(cur);
+            const QRect cell = view->visualRect(cur);
+            pos = {std::clamp(cell.left() + 8, 0, std::max(0, view->viewport()->width() - 1)),
+                   cell.center().y()};
+        }
+        emit view->customContextMenuRequested(pos);
+        return true;
     }
     return QMainWindow::eventFilter(watched, event);
 }
@@ -2181,6 +2239,9 @@ void MainWindow::showConnectionContextMenu(const QPoint &pos)
                 s.replace(QLatin1Char('"'),  QStringLiteral("\\\""));
                 return QStringLiteral("\"%1\"").arg(s);
             };
+            const auto menuText = [](QString s) {   // "&" marks a shortcut
+                return s.replace(QLatin1Char('&'), QStringLiteral("&&"));
+            };
             const auto setFilter = [this](const QString &clause) {
                 if (!m_connFilterEdit) return;
                 m_connFilterEdit->setText(clause);
@@ -2198,7 +2259,7 @@ void MainWindow::showConnectionContextMenu(const QPoint &pos)
                 // are recycled and short-lived. Fall back to exact pid
                 // when we don't have a comm (rare but possible).
                 auto *byProc = menu.addAction(
-                    tr("Filter by process: %1").arg(commLabel));
+                    tr("Filter by process: %1").arg(menuText(commLabel)));
                 if (!comm.isEmpty()) {
                     const QString q = quoteForFilter(comm);
                     connect(byProc, &QAction::triggered, this,
@@ -2230,7 +2291,7 @@ void MainWindow::showConnectionContextMenu(const QPoint &pos)
                 // fall back to id; final fallback is runtime-only which
                 // matches every flow in that runtime.
                 auto *byCont = menu.addAction(
-                    tr("Filter by container: %1").arg(containerLabel));
+                    tr("Filter by container: %1").arg(menuText(containerLabel)));
                 QString matchToken = !cName.isEmpty() ? cName
                                     : !cId.isEmpty()   ? cId
                                     : cRuntime;
@@ -2354,7 +2415,11 @@ void MainWindow::showConnectionDetails(int row)
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close, dlg);
     connect(buttons, &QDialogButtonBox::rejected, dlg, &QDialog::close);
     auto *lay = new QVBoxLayout(dlg);
-    lay->addWidget(label, 1);
+    auto *scroll = new QScrollArea(dlg); // command lines can be pages long
+    scroll->setWidgetResizable(true);
+    scroll->setFrameShape(QFrame::NoFrame);
+    scroll->setWidget(label);
+    lay->addWidget(scroll, 1);
     lay->addWidget(buttons);
     dlg->resize(560, 320);
     dlg->show();

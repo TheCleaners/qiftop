@@ -324,16 +324,16 @@ int main(int argc, char **argv)
         sock->disconnectFromHost();     // after everything has been written
     };
 
-    int clients = 0;
+    // When full, the longest-connected one makes room. A scrape is over in
+    // milliseconds, so that is somebody who connected and says nothing.
+    QList<QTcpSocket *> clients;
     QObject::connect(server, &QTcpServer::newConnection, &app, [&, server, respond] {
         while (QTcpSocket *sock = server->nextPendingConnection()) {
-            if (clients >= kMaxClients) {
-                sock->abort();
-                sock->deleteLater();
-                continue;
-            }
-            ++clients;
-            QObject::connect(sock, &QObject::destroyed, &app, [&clients] { --clients; });
+            if (clients.size() >= kMaxClients)
+                clients.takeFirst()->abort();
+            clients.append(sock);
+            QObject::connect(sock, &QTcpSocket::disconnected, &app,
+                             [&clients, sock] { clients.removeOne(sock); });
             QObject::connect(sock, &QTcpSocket::disconnected, sock, &QObject::deleteLater);
             QTimer::singleShot(kClientTimeoutMs, sock, [sock] {
                 sock->abort();

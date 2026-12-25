@@ -67,6 +67,76 @@ int openSockDiagSocket()
     return fd;
 }
 
+namespace {
+
+// Sends one dump request and parses the answer into outMap.
+bool runDump(int nlFd, const void *request, size_t length, quint8 proto,
+             QHash<QByteArray, quint64> &outMap);
+
+// TCP states a listed flow can't be matched in: TIME_WAIT and NEW_SYN_RECV
+// have no socket inode, and listeners are never matched by port alone.
+constexpr quint32 kTcpStates = ~((1u << 3) | (1u << 6) | (1u << 10) | (1u << 12));
+
+QByteArray readProcFile(const char *path, qsizetype maxBytes)
+{
+    QByteArray text;
+    const int fd = ::open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return text;
+    std::array<char, 8192> buf{};
+    while (text.size() < maxBytes) {
+        const ssize_t n = ::read(fd, buf.data(), buf.size());
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0)
+            break;
+        text.append(buf.data(), n);
+    }
+    ::close(fd);
+    return text;
+}
+
+// Each TCP dump walks the kernel's whole hash table, which all namespaces
+// share, whatever it is asked for. The old request type covers both address
+// families in one go; the current one needs a dump for each.
+void dumpTcpSockets(int nlFd, QHash<QByteArray, quint64> &outMap)
+{
+    static QAtomicInt unsupported = 0;
+    if (unsupported.loadRelaxed() == 0) {
+        struct {
+            nlmsghdr      nlh;
+            inet_diag_req req;
+        } msg{};
+        msg.nlh.nlmsg_len    = sizeof(msg);
+        msg.nlh.nlmsg_type   = TCPDIAG_GETSOCK;
+        msg.nlh.nlmsg_flags  = NLM_F_REQUEST | NLM_F_DUMP;
+        msg.nlh.nlmsg_seq    = 1;
+        msg.req.idiag_states = kTcpStates;
+        if (runDump(nlFd, &msg, sizeof(msg), IPPROTO_TCP, outMap))
+            return;
+        unsupported.storeRelaxed(1);
+    }
+    (void)dumpSocketsViaFd(nlFd, AF_INET,  IPPROTO_TCP, outMap, 1);
+    (void)dumpSocketsViaFd(nlFd, AF_INET6, IPPROTO_TCP, outMap, 2);
+}
+
+} // namespace
+
+void dumpAllSockets(int nlFd, QHash<QByteArray, quint64> &outMap)
+{
+    const SocketsInUse used = parseSockstat(
+        readProcFile("/proc/thread-self/net/sockstat", 4096),
+        readProcFile("/proc/thread-self/net/sockstat6", 4096));
+    // UDP first: a table full of TCP connections must not push it out.
+    if (used.udp) {
+        (void)dumpSocketsViaFd(nlFd, AF_INET,  IPPROTO_UDP, outMap, 3);
+        (void)dumpSocketsViaFd(nlFd, AF_INET6, IPPROTO_UDP, outMap, 4);
+    }
+    readPingSockets(outMap);
+    if (used.tcp)
+        dumpTcpSockets(nlFd, outMap);
+}
+
 bool dumpSocketsViaFd(int nlFd, quint8 family, quint8 proto,
                       QHash<QByteArray, quint64> &outMap, quint32 seqHint)
 {
@@ -80,13 +150,21 @@ bool dumpSocketsViaFd(int nlFd, quint8 family, quint8 proto,
     msg.nlh.nlmsg_seq   = seqHint;
     msg.req.sdiag_family   = family;
     msg.req.sdiag_protocol = proto;
-    // TCP: every state; UDP: only one "state" but the kernel requires
-    // the mask to be non-zero. ~0 is the ss(8) idiom.
-    msg.req.idiag_states   = ~0u;
+    // UDP has only one "state" but the kernel requires the mask to be
+    // non-zero. ~0 is the ss(8) idiom.
+    msg.req.idiag_states   = proto == IPPROTO_TCP ? kTcpStates : ~0u;
     msg.req.idiag_ext      = 0;
     msg.req.id             = {};
 
-    if (::send(nlFd, &msg, sizeof(msg), 0) < 0) {
+    return runDump(nlFd, &msg, sizeof(msg), proto, outMap);
+}
+
+namespace {
+
+bool runDump(int nlFd, const void *request, size_t length, quint8 proto,
+             QHash<QByteArray, quint64> &outMap)
+{
+    if (::send(nlFd, request, length, 0) < 0) {
         if (warnOnce(g_warnedSend)) {
             qCWarning(lcVerbose) << "sockdiag::dumpSocketsViaFd: send:"
                                  << std::strerror(errno)
@@ -147,6 +225,8 @@ bool dumpSocketsViaFd(int nlFd, quint8 family, quint8 proto,
     }
 }
 
+} // namespace
+
 void readPingSockets(QHash<QByteArray, quint64> &outMap)
 {
     // thread-self, not /proc/net: that one follows the main thread, and
@@ -157,21 +237,8 @@ void readPingSockets(QHash<QByteArray, quint64> &outMap)
     };
     constexpr qsizetype kMaxBytes = qsizetype{4} * 1024 * 1024;
     for (const auto &t : kTables) {
-        const int fd = ::open(t.path, O_RDONLY | O_CLOEXEC);
-        if (fd < 0)
-            continue;                       // no IPv6, or no ping sockets at all
-        QByteArray text;
-        std::array<char, 8192> buf{};
-        while (text.size() < kMaxBytes) {
-            const ssize_t n = ::read(fd, buf.data(), buf.size());
-            if (n < 0 && errno == EINTR)
-                continue;
-            if (n <= 0)
-                break;
-            text.append(buf.data(), n);
-        }
-        ::close(fd);
-        parsePingTable(text, t.proto, outMap);
+        // Empty: no IPv6, or no ping sockets at all.
+        parsePingTable(readProcFile(t.path, kMaxBytes), t.proto, outMap);
     }
 }
 

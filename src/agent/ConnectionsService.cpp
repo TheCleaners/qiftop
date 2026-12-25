@@ -33,6 +33,7 @@ namespace {
 struct HostContext {
     QSet<QHostAddress> localAddrs;
     QSet<QHostAddress> loopbackAddrs;
+    QSet<QHostAddress> broadcastAddrs;
     quint16            ephemeralLow  = 32768;
     quint16            ephemeralHigh = 60999;
 };
@@ -40,8 +41,10 @@ struct HostContext {
 HostContext gatherHostContext()
 {
     HostContext ctx;
-    ctx.localAddrs    = qiftop::platform::localAddresses();
-    ctx.loopbackAddrs = qiftop::platform::loopbackAddresses();
+    auto addrs = qiftop::platform::hostAddresses();
+    ctx.localAddrs    = std::move(addrs.local);
+    ctx.loopbackAddrs = std::move(addrs.loopback);
+    ctx.broadcastAddrs = std::move(addrs.broadcast);
     const auto [lo, hi] = qiftop::platform::ephemeralPortRange();
     ctx.ephemeralLow  = lo;
     ctx.ephemeralHigh = hi;
@@ -331,7 +334,7 @@ void ConnectionsService::onConnectionsUpdated(const QList<Connection> &conns, qi
     // local process by design" (routed/NAT) from a genuine attribution miss.
     for (auto &c : kept)
         c.reason = heuristics::attributionReason(
-            c, ctx.localAddrs, ctx.loopbackAddrs);
+            c, ctx.localAddrs, ctx.loopbackAddrs, ctx.broadcastAddrs);
 
     m_last = dbus::toDtos(kept);
     emit ConnectionsChanged(static_cast<qulonglong>(sampleMs), m_last);

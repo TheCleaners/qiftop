@@ -5,6 +5,7 @@
 #include <QDBusPendingCall>
 #include <QDBusPendingCallWatcher>
 #include <QDBusPendingReply>
+#include <QDBusServiceWatcher>
 #include <QDBusVariant>
 
 #include <algorithm>
@@ -67,6 +68,15 @@ void DBusConnectionMonitor::start()
                  QString::fromLatin1(kIface),
                  QStringLiteral("AccountingChanged"),
                  this, SLOT(onAccountingChanged(bool)));
+    // A new agent only reports changes, and its state may differ from the old
+    // one's. (GetConnections also makes it repeat PermissionDenied.)
+    auto *watcher = new QDBusServiceWatcher(QString::fromLatin1(kService), conn,
+                                            QDBusServiceWatcher::WatchForRegistration, this);
+    connect(watcher, &QDBusServiceWatcher::serviceRegistered, this, [this] {
+        m_gotSignal = false;
+        requestInitialSnapshot();
+        requestAccountingState();
+    });
     requestInitialSnapshot();
     requestAccountingState();
     if (m_desiredMs > 0)

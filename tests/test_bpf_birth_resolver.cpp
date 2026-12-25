@@ -160,36 +160,38 @@ private slots:
         QCOMPARE(r.resolvePid(mkFlow(5000)), qint32(0));     // expired
     }
 
-    void compositeBirthFirstThenSockDiagFallback()
+    void compositeAsksSocketTableFirstForTcp()
     {
         // The production chain shape: BpfBirthResolver first, a sock_diag-like
-        // stub second. Birth wins for the flow it saw; the stub attributes the
-        // one birth missed.
+        // stub second. For TCP the socket table knows who holds the connection
+        // now; the birth answers when it is no longer there.
         auto birth = std::make_unique<BpfBirthResolver>([](qint32){ return quint64(99); });
         birth->setLoaded(true);
         birth->onBirth(birthKeyOf(mkFlow(5000)), mkRec(4242, "shortlived", 99));
         auto *birthRaw = birth.get();
 
         auto stub = std::make_unique<StubResolver>();
-        stub->pidByLocalPort.insert(6000, 777); // only the non-birth flow
-        auto *stubRaw = stub.get();
+        stub->pidByLocalPort.insert(6000, 777);
 
         CompositeResolver chain;
         chain.add(std::move(birth));
         chain.add(std::move(stub));
 
-        // Flow 5000: birth attributes it; the stub is never consulted.
-        QCOMPARE(chain.resolvePid(mkFlow(5000)), qint32(4242));
-        QCOMPARE(stubRaw->resolvePidCalls, 0);
+        QCOMPARE(chain.resolvePid(mkFlow(5000)), qint32(4242)); // socket gone
+        QCOMPARE(chain.resolvePid(mkFlow(6000)), qint32(777));  // no birth
 
-        // Flow 6000: birth misses → falls through to the stub.
+        // Accepted by a listener (4242), handed to a child (777).
+        birthRaw->onBirth(birthKeyOf(mkFlow(6000)), mkRec(4242, "sshd", 99));
         QCOMPARE(chain.resolvePid(mkFlow(6000)), qint32(777));
-        QCOMPARE(stubRaw->resolvePidCalls, 1);
+
+        // UDP: the birth has the exact peer, the socket table only a port.
+        const auto udp = mkFlow(6000, "9.9.9.9", 53, L4Proto::Udp);
+        birthRaw->onBirth(birthKeyOf(udp), mkRec(4242, "dig", 99));
+        QCOMPARE(chain.resolvePid(udp), qint32(4242));
 
         // Capabilities are the union, including birth-attribution.
         QVERIFY(chain.capabilities().contains(QStringLiteral("birth-attribution")));
         QVERIFY(chain.capabilities().contains(QStringLiteral("process-attribution")));
-        Q_UNUSED(birthRaw);
     }
 
     // A flow that stays listed keeps its attribution past the TTL.
@@ -278,6 +280,38 @@ private slots:
         // A TCP flow on the same tuple must NOT match the UDP birth.
         const auto tcp = mkFlow(40000, "203.0.113.7", 53, L4Proto::Tcp);
         QCOMPARE(r.resolvePid(tcp), qint32(0));
+    }
+
+    // Names are kept per pid. When the pid went to a second short-lived
+    // process, a flow of the first must not get the second one's name.
+    void goneThenReusedPidNamesNobody()
+    {
+        BpfBirthResolver r([](qint32) { return quint64(0); });
+        r.setLoaded(true);
+        r.onBirth(birthKeyOf(mkFlow(5000)), mkRec(4242, "first", 99));
+        r.onBirth(birthKeyOf(mkFlow(5001)), mkRec(4242, "second", 100));
+        QCOMPARE(r.resolvePid(mkFlow(5000)), qint32(0));
+        QCOMPARE(r.resolvePid(mkFlow(5001)), qint32(4242));
+        QCOMPARE(r.enrichPid(4242)->comm, QStringLiteral("second"));
+    }
+
+    // Nothing asks for the listed flows' births while the agent is paused, so
+    // they mustn't expire. One that no flow ever matched still does.
+    void birthsSurviveAPause()
+    {
+        qint64 now = 1000;
+        BpfBirthResolver r([](qint32) { return quint64(0); }, [&now] { return now; });
+        r.setLoaded(true);
+        r.onBirth(birthKeyOf(mkFlow(5000)), mkRec(4242, "curl", 99));
+        r.onBirth(birthKeyOf(mkFlow(5001)), mkRec(4243, "wget", 99));
+        QCOMPARE(r.resolvePid(mkFlow(5000)), qint32(4242));
+        r.setActive(false);
+        now += 10 * BirthCache::kDefaultTtlMs;
+        r.setActive(true);
+        QCOMPARE(r.resolvePid(mkFlow(5001)), qint32(0));
+        QCOMPARE(r.resolvePid(mkFlow(5000)), qint32(4242));
+        now += BirthCache::kDefaultTtlMs + 1;
+        QCOMPARE(r.resolvePid(mkFlow(5000)), qint32(0));
     }
 };
 

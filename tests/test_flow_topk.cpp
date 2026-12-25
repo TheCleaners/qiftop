@@ -118,6 +118,20 @@ private slots:
         }
         QCOMPARE(bytesDesc(heap), (QList<quint64>{13, 11, 9, 8}));
     }
+
+    // The caller skips building a flow that wouldn't be kept anyway.
+    void wouldAdmitAgreesWithAdmit()
+    {
+        using qiftop::backend::linux::wouldAdmit;
+        QList<Connection> heap;
+        for (const quint64 b : {5, 100, 5, 1, 50, 50, 7, 80, 3, 60}) {
+            const bool expected = wouldAdmit(heap, b, 3);
+            const auto before = bytesDesc(heap);
+            admitFlowTopK(heap, mk(b, 0), 3);
+            QCOMPARE(bytesDesc(heap) != before, expected);
+        }
+        QVERIFY(wouldAdmit(heap, 0, 0));                   // unbounded
+    }
 };
 
 QTEST_APPLESS_MAIN(TestFlowTopK)

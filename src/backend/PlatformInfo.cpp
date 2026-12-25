@@ -10,6 +10,7 @@
 
 #if defined(Q_OS_UNIX)
 #  include <ifaddrs.h>
+#  include <net/if.h>
 #  include <netinet/in.h>
 #  include <sys/socket.h>
 #  include <sys/stat.h>
@@ -29,7 +30,7 @@ namespace {
 constexpr quint16 kIanaEphemeralLow  = 49152;
 constexpr quint16 kIanaEphemeralHigh = 65535;
 
-void gatherIfaddrs(QSet<QHostAddress> &local, QSet<QHostAddress> &loopback)
+void gatherIfaddrs(HostAddresses &out)
 {
 #if defined(Q_OS_UNIX)
     struct ifaddrs *head = nullptr;
@@ -41,31 +42,40 @@ void gatherIfaddrs(QSet<QHostAddress> &local, QSet<QHostAddress> &loopback)
         QHostAddress addr;
         addr.setAddress(p->ifa_addr);
         if (addr.isNull()) continue;
-        if (addr.isLoopback()) loopback.insert(addr);
-        else                   local.insert(addr);
+        if (addr.isLoopback()) out.loopback.insert(addr);
+        else                   out.local.insert(addr);
+        if (fam == AF_INET && (p->ifa_flags & IFF_BROADCAST) && p->ifa_broadaddr) {
+            QHostAddress broadcast;
+            broadcast.setAddress(p->ifa_broadaddr);
+            // Some interfaces carry 0.0.0.0, or their own address on a /32.
+            if (!broadcast.isNull() && broadcast.toIPv4Address() != 0 && broadcast != addr)
+                out.broadcast.insert(broadcast);
+        }
     }
     freeifaddrs(head);
 #else
-    Q_UNUSED(local);
-    Q_UNUSED(loopback);
+    Q_UNUSED(out);
     // TODO(port): on Windows use GetAdaptersAddresses() from iphlpapi.
 #endif
 }
 
 } // namespace
 
+HostAddresses hostAddresses()
+{
+    HostAddresses a;
+    gatherIfaddrs(a);
+    return a;
+}
+
 QSet<QHostAddress> localAddresses()
 {
-    QSet<QHostAddress> local, loopback;
-    gatherIfaddrs(local, loopback);
-    return local;
+    return hostAddresses().local;
 }
 
 QSet<QHostAddress> loopbackAddresses()
 {
-    QSet<QHostAddress> local, loopback;
-    gatherIfaddrs(local, loopback);
-    return loopback;
+    return hostAddresses().loopback;
 }
 
 std::pair<quint16, quint16> ephemeralPortRange()

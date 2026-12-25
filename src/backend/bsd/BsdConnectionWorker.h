@@ -27,6 +27,7 @@ struct CaptureHandle {
     LinkType        link     = LinkType::Raw;
     QString         iface;
     quint32         ifIndex  = 0;
+    quint32         dropped  = 0;       // packets we were too slow for, so far
 };
 
 // Userspace per-flow accumulator. Counters are cumulative since first sight;
@@ -72,6 +73,8 @@ public:
     explicit BsdConnectionWorker(QObject *parent = nullptr);
     ~BsdConnectionWorker() override;
 
+    void setInitialIntervalMs(int ms) { m_intervalMs = ms; } // before start()
+
 public slots:
     void start();
     void stop();
@@ -95,8 +98,9 @@ private:
     // Follow interfaces as they come up, go away or are replaced.
     void syncCaptures();
     void closeCapture(CaptureHandle &h);
+    void checkDrops();
     void handlePacket(const CaptureHandle &h, const quint8 *data, quint32 caplen,
-                      quint32 wireLen);
+                      quint32 wireLen, qint64 nowMs);
 
     QList<CaptureHandle> m_handles;
     PacketParser         m_parser;
@@ -108,6 +112,8 @@ private:
     quint16              m_ephLow  = 49152;
     quint16              m_ephHigh = 65535;
     QTimer              *m_timer   = nullptr;
+    int                  m_intervalMs = 1000;
+    QElapsedTimer        m_sinceDropWarning;
     bool                 m_warned  = false;
     bool                 m_flowCapWarned = false;
     BsdSocketResolver    m_resolver;

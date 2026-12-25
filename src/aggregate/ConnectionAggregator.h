@@ -7,7 +7,7 @@
 #include <QObject>
 #include <QSet>
 
-#include <deque>
+#include <unordered_map>
 
 #include "backend/SampleClock.h"
 #include "backend/Connection.h"
@@ -57,8 +57,10 @@ public:
         int     txAnimDurMs   = 0;
         qint64  lastSeenMs = 0;
         bool    stale      = false;
-        std::deque<RateSample> rxSamples;
-        std::deque<RateSample> txSamples;
+        // Window maximum: only samples no later one has reached, so the rates
+        // fall from front (the maximum) to back.
+        QList<RateSample> rxSamples;
+        QList<RateSample> txSamples;
         double  rxSum   = 0.0;
         double  txSum   = 0.0;
         quint64 samples = 0;
@@ -76,6 +78,8 @@ public:
     void setDnsResolver(DnsResolver *resolver);
     void setHostnameResolutionEnabled(bool enabled);
     void setLocalAddresses(QSet<QHostAddress> addrs);
+    // Of the attached networks: traffic to them isn't forwarded.
+    void setBroadcastAddresses(QSet<QHostAddress> addrs) { m_broadcastAddrs = std::move(addrs); }
     void setStaleRetentionMs(int ms)    { m_staleRetentionMs    = ms < 0 ? 0 : ms; }
     void setStaleRetentionMsUdp(int ms) { m_staleRetentionMsUdp = ms < 0 ? 0 : ms; }
     void setUdpAggregateByPeer(bool v);   // out of line: touches m_udpAgg
@@ -149,18 +153,36 @@ private:
     qiftop::backend::SampleClock m_clock;
     bool                       m_hasRates = false;
 
-    struct UdpAggMember {
-        quint64 rxBytes = 0, txBytes = 0;
-        quint64 rxPackets = 0, txPackets = 0;
-        qint64  lastSeenMs = 0;
+    struct Counters {
+        quint64 rxBytes = 0, txBytes = 0, rxPackets = 0, txPackets = 0;
     };
+    // A combined row: everything its members have added so far.
     struct UdpAggState {
-        quint64 rxBase = 0, txBase = 0;
-        quint64 rxPktBase = 0, txPktBase = 0;
-        QHash<FlowKey, UdpAggMember> members;
-        qint64 lastSeenMs = 0;
+        Counters   total;
+        qint64     lastSeenMs = 0;
+        quint64    tick = 0;       // snapshot `snapshot` belongs to
+        Connection snapshot;       // the row's, taken from its lead member
+        quint16    snapshotPort = 0; // that member's own port
+        quint16    leadPort = 0;     // the same in the previous snapshot
+        bool       leadOwned = false;
     };
-    QHash<FlowKey, UdpAggState> m_udpAgg;
+    struct UdpAggMember {
+        Counters     now, before;  // `before`: in the previous snapshot
+        quint64      tick = 0;
+        qint64       lastSeenMs = 0;
+        UdpAggState *row = nullptr;
+    };
+    struct FlowKeyHash {
+        size_t operator()(const FlowKey &k) const noexcept { return qHash(k); }
+    };
+    QList<Connection> combineByPeer(const QList<Connection> &connections, qint64 nowMs);
+
+    // Members are one flat table, not one per row: a server's row usually has
+    // a single member, and there can be thousands of rows.
+    std::unordered_map<FlowKey, UdpAggState, FlowKeyHash> m_udpAgg; // stable addresses
+    QHash<FlowKey, UdpAggMember> m_udpMembers;
+    quint64    m_tick = 0;
+    qsizetype  m_nextNameCheck = 0;
 
     DnsResolver *m_resolver       = nullptr;
     bool         m_resolveEnabled = false;
@@ -176,6 +198,7 @@ private:
     quint16      m_ephemeralHigh = 60999;
     QSet<QHostAddress> m_loopbackAddrs;
     QSet<QHostAddress> m_localAddrs;
+    QSet<QHostAddress> m_broadcastAddrs;
 };
 
 } // namespace qiftop::aggregate

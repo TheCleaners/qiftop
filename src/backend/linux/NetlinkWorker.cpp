@@ -12,7 +12,6 @@
 
 #include <utility>
 
-static constexpr int kPollIntervalMs = 1000;
 
 namespace {
 
@@ -93,7 +92,8 @@ void NetlinkWorker::start()
 
     m_timer = new QTimer(this);
     connect(m_timer, &QTimer::timeout, this, &NetlinkWorker::poll);
-    m_timer->start(kPollIntervalMs);
+    if (m_intervalMs <= 0) return;
+    m_timer->start(m_intervalMs);
 
     poll(); // emit an immediate first snapshot
 }

@@ -256,6 +256,7 @@ private:
     // keeps arriving in the background (a key-driven redraw would otherwise
     // re-read the mutated live rows and move the cursor row out from under us).
     QList<aggregate::InterfaceAggregator::Row>  m_frozenIfaceRows;
+    aggregate::InterfaceAggregator::Totals      m_frozenTotals;
     QList<aggregate::ConnectionAggregator::Row> m_frozenConnRows;
 
     // Transient one-line status (e.g. "Exported 42 flows to ..."), shown in

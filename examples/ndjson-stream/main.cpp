@@ -96,5 +96,12 @@ int main(int argc, char **argv)
                      [monitor] { monitor->setDesiredIntervalMs(intervalMs); });
     heartbeat->start(4000);
 
+    if (once) {
+        QTimer::singleShot(10'000, &app, [&app] {
+            std::fputs("qiftop-ndjson: no data from qiftop-agent within 10 s\n", stderr);
+            app.exit(1);
+        });
+    }
+
     return app.exec();
 }

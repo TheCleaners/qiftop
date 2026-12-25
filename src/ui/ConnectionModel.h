@@ -2,6 +2,7 @@
 
 #include <QAbstractTableModel>
 #include <QHostAddress>
+#include <QScopedValueRollback>
 #include <QSet>
 
 #include "aggregate/ConnectionAggregator.h"
@@ -77,6 +78,7 @@ public:
 
     // Set of "this host"'s addresses (any interface, any family).
     void setLocalAddresses(QSet<QHostAddress> addrs) { m_agg.setLocalAddresses(std::move(addrs)); }
+    void setBroadcastAddresses(QSet<QHostAddress> addrs) { m_agg.setBroadcastAddresses(std::move(addrs)); }
 
     // Retention windows for closed flows (UDP gets its own knob).
     void setStaleRetentionMs(int ms)    { m_agg.setStaleRetentionMs(ms); }
@@ -131,13 +133,10 @@ public:
 
 public slots:
     void updateConnections(QList<Connection> connections,
-                           qint64 sampleMs = qiftop::backend::kUnstamped)
-    {
-        m_agg.updateConnections(std::move(connections), sampleMs);
-    }
+                           qint64 sampleMs = qiftop::backend::kUnstamped);
     // Apply a deep-pass attribution patch (no rate disturbance). See
     // ConnectionAggregator::applyAttributionPatch.
-    void applyAttributionPatch(const QList<Connection> &patch) { m_agg.applyAttributionPatch(patch); }
+    void applyAttributionPatch(const QList<Connection> &patch);
     // Sub-poll rate tween. Rows it moves are reported with rateRoles() only
     // (never ConnectionRole), so ConnectionGroupProxy doesn't re-derive every
     // row's group key 4-10x a second in grouped modes.
@@ -149,6 +148,9 @@ public:
     // roles include its filterRole (DisplayRole), and the filter language
     // can match on rates (rate_in / rate_out / rate).
     [[nodiscard]] static QList<int> rateRoles();
+    // What a poll can change: everything but the flow's own text, so
+    // ConnectionTreeView needn't measure the rows again.
+    [[nodiscard]] static QList<int> updateRoles();
 
 private:
     using Row = qiftop::aggregate::ConnectionAggregator::Row;
@@ -161,4 +163,5 @@ private:
     bool m_gaugeEnabled                = false;
     bool m_showContainerChainInTooltip = true;
     bool m_advancingSmoothing          = false; // inside advanceSmoothing()
+    bool m_polling                     = false; // inside updateConnections()
 };

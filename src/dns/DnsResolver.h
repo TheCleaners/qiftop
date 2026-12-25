@@ -27,6 +27,9 @@ public slots:
     // Drop all cached results. Useful when toggling the feature off/on.
     virtual void clearCache() = 0;
 
+    // Forget lookups that haven't finished; their results are not wanted.
+    virtual void cancelPending() {}
+
 signals:
     // Emitted once per successful or failed lookup. On failure, hostname
     // equals addr.toString() so callers can cache the negative result.

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QAtomicInt>
 #include <QRegularExpression>
 #include <QString>
 #include <QStringList>
@@ -301,11 +302,14 @@ classifyPathChain(const QString &path, CgroupHint hint = CgroupHint::Auto)
     // leaf is the most operationally meaningful part of the chain;
     // running out of room at the root end is acceptable.
     if (chain.size() > kMaxContainerChainDepth) {
-        qWarning("qiftop: cgroup path classified %lld segments (max %d) — "
-                 "truncating to innermost %d. Path: %s",
-                 static_cast<long long>(chain.size()),
-                 kMaxContainerChainDepth, kMaxContainerChainDepth,
-                 qUtf8Printable(path));
+        // Once: any user can nest cgroups like this, for many processes.
+        static QAtomicInt warned = 0;
+        if (warned.testAndSetRelaxed(0, 1))
+            qWarning("qiftop: cgroup path classified %lld segments (max %d) — "
+                     "truncating to innermost %d. Path: %s (warning once)",
+                     static_cast<long long>(chain.size()),
+                     kMaxContainerChainDepth, kMaxContainerChainDepth,
+                     qUtf8Printable(path));
         chain = chain.mid(chain.size() - kMaxContainerChainDepth);
     }
 

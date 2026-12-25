@@ -16,15 +16,26 @@ namespace qiftop::backend::bsd {
 
 namespace {
 
-constexpr int kPollIntervalMs = 1000;
-
 // Map a BSD IFT_* media type (struct if_data::ifi_type) to qiftop's
 // coarse interface-type string. Mirrors the categories the Linux
 // backend emits so the frontends render the same labels cross-platform.
-QString classifyType(unsigned char ifiType, bool isLoopback)
+QString classifyType(const QString &name, unsigned char ifiType, bool isLoopback)
 {
     if (isLoopback)
         return QStringLiteral("loopback");
+
+    // These call themselves Ethernet too, but carry the traffic of jails, VMs
+    // and overlays, which passes a real card as well.
+    static constexpr struct { const char *prefix, *type; } kVirtual[] = {
+        {"epair", "veth"}, {"pair", "veth"}, {"vether", "veth"}, {"vport", "veth"},
+        {"tap", "tap"}, {"vmnet", "tap"}, {"vxlan", "vxlan"},
+    };
+    for (const auto &v : kVirtual) {
+        const QLatin1String prefix(v.prefix);
+        if (name.startsWith(prefix) && name.size() > prefix.size()
+            && name.at(prefix.size()).isDigit())
+            return QString::fromLatin1(v.type);
+    }
 
     switch (ifiType) {
     case IFT_ETHER:    return QStringLiteral("ethernet");
@@ -120,7 +131,8 @@ void BsdNetworkWorker::start()
 {
     m_timer = new QTimer(this);
     connect(m_timer, &QTimer::timeout, this, &BsdNetworkWorker::poll);
-    m_timer->start(kPollIntervalMs);
+    if (m_intervalMs <= 0) return;
+    m_timer->start(m_intervalMs);
     poll(); // immediate first snapshot
 }
 
@@ -182,7 +194,7 @@ void BsdNetworkWorker::poll()
 
         InterfaceStats s;
         s.name       = name;
-        s.type       = classifyType(data->ifi_type, isLoopback);
+        s.type       = classifyType(s.name, data->ifi_type, isLoopback);
         s.mtu        = static_cast<quint32>(data->ifi_mtu);
         s.addresses  = addrsByName.value(name);
         s.rxBytes    = data->ifi_ibytes;

@@ -153,6 +153,9 @@ Lessons:
   (or the current raw `readdir`/`readlink` walk).
 * If a PID dies between starttime read and fd walk, just drop it;
   don't propagate the error.
+* The walk is the most expensive thing the agent does, so it only happens for
+  sockets of listed flows whose owner isn't known yet (`SockDiagResolver`), and
+  it is bounded per process, per user and in total (`ProcFdWalk.h`).
 * **Snapshot the starttime at enrollment**, store it next to the pid,
   re-read at lookup time. If they differ, the kernel reused the pid
   for a fresh process and your cache is lying — return `nullopt`,
@@ -160,7 +163,8 @@ Lessons:
 
 ### Socket-key matching: 4-tuple first, local 2-tuple fallback
 
-The socket dump records each socket under two lookup keys:
+The socket dump records a TCP socket under the first of these keys, any other
+under both:
 
 1. the full key: `(proto, local-address, local-port,
    remote-address, remote-port)`;
@@ -169,18 +173,18 @@ The socket dump records each socket under two lookup keys:
 `SockDiagResolver::resolvePid()` then tries, in order:
 
 1. exact full 4-tuple — connected UDP and established TCP;
-2. exact local 2-tuple — unconnected UDP sockets and TCP listeners
-   bound to one address;
-3. wildcard local 2-tuple — sockets bound to `0.0.0.0:<port>` or
-   `::<port>`.
+2. exact local 2-tuple — unconnected UDP sockets bound to one address;
+3. wildcard local 2-tuple — UDP sockets bound to `0.0.0.0:<port>` or
+   `::<port>`, for flows to or from an address of the socket's own
+   namespace (or multicast and broadcast it receives).
 
 This matters because common server sockets do **not** carry the remote
 peer in sock_diag. An unconnected UDP socket (the usual `recvfrom()`
-service shape) and a TCP listener both report `idiag_dst` as
-`0.0.0.0:0` / `:::0`, while conntrack rows contain the real peer. A
-4-tuple-only join therefore missed those flows entirely. Indexing the
+service shape) reports `idiag_dst` as `0.0.0.0:0` / `:::0`, while conntrack
+rows contain the real peer. A 4-tuple-only join therefore missed those flows
+entirely. (An accepted TCP connection has its own socket with the peer in it.) Indexing the
 local-only key and falling back through exact-local then wildcard-local
-is what made UDP services and listener-side TCP attribution work; on a
+is what made UDP services attribute; on a
 busy host this raised overall flow attribution from roughly 17% to 77%.
 
 The full key is still tried first so connected sockets keep their

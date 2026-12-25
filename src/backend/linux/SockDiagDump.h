@@ -6,6 +6,7 @@
 #include <QHash>
 #include <QHostAddress>
 #include <QList>
+#include <QSet>
 #include <QtEndian>
 
 #include <cstring>
@@ -15,6 +16,7 @@
 #include <linux/inet_diag.h>
 #include <linux/netlink.h>
 #include <linux/sock_diag.h>
+#include <netinet/in.h>
 
 namespace qiftop::backend::sockdiag {
 
@@ -154,6 +156,31 @@ inline void insertLocalKey(QHash<QByteArray, quint64> &outMap,
 // they were created in for life.
 [[nodiscard]] int openSockDiagSocket();
 
+// Everything flows can be matched to in the calling thread's network namespace:
+// UDP, TCP and ping sockets. `nlFd` must have been opened in it.
+void dumpAllSockets(int nlFd, QHash<QByteArray, quint64> &outMap);
+
+// Sockets in use according to /proc/net/sockstat{,6}; true when unsure.
+struct SocketsInUse { bool tcp = true, udp = true; };
+[[nodiscard]] inline SocketsInUse parseSockstat(const QByteArray &v4, const QByteArray &v6)
+{
+    // Lines look like "TCP: inuse 12 orphan 0 ...". -1: not listed.
+    const auto inUse = [](const QByteArray &text, const char *name) {
+        for (const QByteArray &line : text.split('\n')) {
+            const QList<QByteArray> f = line.simplified().split(' ');
+            bool ok = false;
+            if (f.size() >= 3 && f[0] == name && f[1] == "inuse")
+                if (const int n = f[2].toInt(&ok); ok) return n;
+        }
+        return -1;
+    };
+    // Without IPv6 there is no v6 file.
+    const auto any = [&](const char *n4, const char *n6) {
+        return inUse(v4, n4) != 0 || (!v6.isEmpty() && inUse(v6, n6) != 0);
+    };
+    return {any("TCP:", "TCP6:"), any("UDP:", "UDP6:")};
+}
+
 // Issue one sock_diag dump on an already-opened netlink fd for the
 // given (family, proto) pair, populating `outMap[4-tuple-key] = inode`.
 // `seqHint` is used as nlmsg_seq for the dump request — any nonzero
@@ -269,7 +296,8 @@ inline DumpChunkResult parseDumpChunk(const char *buf, qsizetype n,
             }
             return DumpChunkResult::Done;   // ACK
         }
-        if (nh->nlmsg_type != SOCK_DIAG_BY_FAMILY) continue;
+        if (nh->nlmsg_type != SOCK_DIAG_BY_FAMILY
+            && nh->nlmsg_type != TCPDIAG_GETSOCK) continue; // see dumpTcpSockets()
         if (nh->nlmsg_len < NLMSG_LENGTH(sizeof(inet_diag_msg))) continue;
         const auto *m = static_cast<const inet_diag_msg*>(
             NLMSG_DATA(const_cast<nlmsghdr*>(nh)));
@@ -279,9 +307,32 @@ inline DumpChunkResult parseDumpChunk(const char *buf, qsizetype n,
         const quint16 lport = qFromBigEndian(m->id.idiag_sport);
         const quint16 rport = qFromBigEndian(m->id.idiag_dport);
         const quint64 inode = m->idiag_inode;
-        const auto flowKey = makeFlowKey(proto, local, lport, remote, rport);
-        if (outMap.size() >= kMaxSocketEntries && !outMap.contains(flowKey)) continue;   // M9 cap
-        outMap.insert(flowKey, inode);
+        // Dual-stack (AF_INET6) sockets serving IPv4 peers appear in the v6
+        // dump with v4-mapped (::ffff:a.b.c.d) or v6-wildcard (::) addresses,
+        // but conntrack/pcap report those same flows as PURE IPv4. Without an
+        // IPv4-normalised key the v4 flow can never join the v6 socket, so
+        // EVERY dual-stack daemon's v4 traffic (kdeconnect, sshd, most JVM and
+        // many server processes) reports pid=0. Genuine IPv6 addresses
+        // (global, ::1) return toIPv4Address ok=false. This mirrors how the
+        // kernel/ss(8) attribute v4 flows to v6-mapped sockets.
+        bool lok = false, rok = false;
+        QHostAddress l4, r4;
+        if (m->idiag_family == AF_INET6) {
+            l4 = QHostAddress(local.toIPv4Address(&lok));
+            r4 = QHostAddress(remote.toIPv4Address(&rok));
+        }
+        const auto insertFlow = [&](const QHostAddress &l, const QHostAddress &r) {
+            const auto k = makeFlowKey(proto, l, lport, r, rport);
+            if (outMap.size() < kMaxSocketEntries || outMap.contains(k)) // M9 cap
+                outMap.insert(k, inode);
+        };
+        // TCP is only ever matched by the full tuple, one entry per socket:
+        // more would fill the table with keys nobody asks for.
+        if (proto == IPPROTO_TCP) {
+            lok && rok ? insertFlow(l4, r4) : insertFlow(local, remote);
+            continue;
+        }
+        insertFlow(local, remote);
         // Also index by local-only key so unconnected UDP sockets / listeners
         // (whose remote is 0.0.0.0:0) can be matched to a live flow by its
         // local end. Multiple distinct inodes for the same local endpoint are
@@ -291,35 +342,43 @@ inline DumpChunkResult parseDumpChunk(const char *buf, qsizetype n,
         if (m->id.idiag_if != 0)
             insertLocalKey(outMap, makeLocalDevKey(proto, local, lport, m->id.idiag_if), inode);
 
-        // Dual-stack (AF_INET6) sockets serving IPv4 peers appear in this v6
-        // dump with v4-mapped (::ffff:a.b.c.d) or v6-wildcard (::) addresses,
-        // but conntrack/pcap report those same flows as PURE IPv4. Without an
-        // IPv4-normalised key the v4 flow can never join the v6 socket, so
-        // EVERY dual-stack daemon's v4 traffic (kdeconnect, sshd, most JVM and
-        // many server processes) reports pid=0. Re-index such sockets under
-        // IPv4 keys too. Genuine IPv6 addresses (global, ::1) return
-        // toIPv4Address ok=false and are left untouched. This mirrors how the
-        // kernel/ss(8) attribute v4 flows to v6-mapped sockets.
-        if (m->idiag_family == AF_INET6) {
-            bool lok = false, rok = false;
-            const QHostAddress l4(local.toIPv4Address(&lok));
-            const QHostAddress r4(remote.toIPv4Address(&rok));
-            if (lok) {
-                if (rok) {
-                    const auto k4 = makeFlowKey(proto, l4, lport, r4, rport);
-                    // Insert when there's room, or the key already exists (an
-                    // update never grows the map past the cap).
-                    if (outMap.size() < kMaxSocketEntries || outMap.contains(k4))
-                        outMap.insert(k4, inode);
-                }
-                insertLocalKey(outMap, makeLocalKey(proto, l4, lport), inode);
-                if (m->id.idiag_if != 0)
-                    insertLocalKey(outMap,
-                                   makeLocalDevKey(proto, l4, lport, m->id.idiag_if), inode);
-            }
+        // The same under IPv4 keys.
+        if (lok) {
+            if (rok) insertFlow(l4, r4);
+            insertLocalKey(outMap, makeLocalKey(proto, l4, lport), inode);
+            if (m->id.idiag_if != 0)
+                insertLocalKey(outMap, makeLocalDevKey(proto, l4, lport, m->id.idiag_if), inode);
         }
     }
     return DumpChunkResult::NeedMore;
+}
+
+// For a wildcard local key (0.0.0.0 / ::, any port): the keys the same socket
+// has on each of `addresses`. Empty for any other key. Maps of several
+// namespaces are merged, and there "any address" must not come to mean
+// "anyone's address".
+[[nodiscard]] inline bool isWildcardLocalKey(const QByteArray &key)
+{
+    if (key.isEmpty() || key.at(0) != '\x01') return false;
+    const qsizetype addrLen = key.size() - 4;   // tag, proto, addr, port
+    for (qsizetype i = 0; i < addrLen; ++i)
+        if (key.at(2 + i) != 0) return false;
+    return true;
+}
+
+[[nodiscard]] inline QList<QByteArray> onAddresses(const QByteArray &wildcardKey,
+                                                   const QSet<QHostAddress> &addresses,
+                                                   qsizetype maxKeys = kMaxSocketEntries)
+{
+    QList<QByteArray> out;
+    const bool v6 = wildcardKey.size() > 8;
+    const auto port = qFromBigEndian<quint16>(wildcardKey.constData() + wildcardKey.size() - 2);
+    for (const QHostAddress &a : addresses) {
+        if (out.size() >= maxKeys) break;
+        if ((a.protocol() == QAbstractSocket::IPv6Protocol) == v6)
+            out.append(makeLocalKey(quint8(wildcardKey.at(1)), a, port));
+    }
+    return out;
 }
 
 // Resolve the socket inode for a UDP flow by its LOCAL end, for when the full

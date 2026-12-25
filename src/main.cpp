@@ -1,3 +1,6 @@
+#include <cstdio>
+#include <cstdlib>
+
 #include <QApplication>
 #include <QCommandLineParser>
 #include <QDBusConnection>
@@ -174,6 +177,20 @@ int main(int argc, char *argv[])
     QCommandLineParser &parser = cmd.parser;
     parser.process(app);
 
+    // Declared before everything but the application, so it goes second to last.
+    // Host name lookups can't be stopped, and Qt waits for them when the
+    // application is destroyed: many seconds if the DNS server is down.
+    struct ExitGuard {
+        int rc = 0;
+        ~ExitGuard()
+        {
+            if (QtDnsResolver::lookupsRunning()) {
+                std::fflush(nullptr);
+                std::_Exit(rc);
+            }
+        }
+    } exitGuard;
+
     util::logging::setVerbose(parser.isSet(cmd.verboseOpt));
 
     qRegisterMetaType<InterfaceStats>();
@@ -300,5 +317,6 @@ int main(int argc, char *argv[])
         qunsetenv("QIFTOP_HANDOFF_NONCE");
     }
 
-    return app.exec();
+    exitGuard.rc = app.exec();
+    return exitGuard.rc;
 }

@@ -142,9 +142,8 @@ private slots:
         QHash<QByteArray, quint64> out;
         QCOMPARE(parseDumpChunk(buf.constData(), buf.size(), IPPROTO_TCP, out),
                  DumpChunkResult::NeedMore);
-        // Each socket is indexed twice: by full 4-tuple and by local 2-tuple
-        // (so unconnected UDP sockets / listeners match a flow by local end).
-        QCOMPARE(out.size(), 2);
+        // One key per TCP socket: nothing looks TCP up by its local end.
+        QCOMPARE(out.size(), 1);
         const QByteArray key = makeFlowKey(
             IPPROTO_TCP,
             QHostAddress(QStringLiteral("10.0.0.5")),    8080,
@@ -152,8 +151,16 @@ private slots:
         QCOMPARE(out.value(key, 0), quint64(4242));
         const QByteArray localKey = makeLocalKey(
             IPPROTO_TCP, QHostAddress(QStringLiteral("10.0.0.5")), 8080);
-        QCOMPARE(out.value(localKey, 0), quint64(4242));
-        QVERIFY(key != localKey);
+        QVERIFY(!out.contains(localKey));
+
+        // Unconnected UDP sockets have to match by the local end, so UDP is
+        // indexed twice.
+        QHash<QByteArray, quint64> udp;
+        QCOMPARE(parseDumpChunk(buf.constData(), buf.size(), IPPROTO_UDP, udp),
+                 DumpChunkResult::NeedMore);
+        QCOMPARE(udp.size(), 2);
+        QCOMPARE(udp.value(makeLocalKey(IPPROTO_UDP, QHostAddress(QStringLiteral("10.0.0.5")),
+                                        8080)), quint64(4242));
     }
 
     void dumpChunkMarksDuplicateLocalKeyAmbiguous()
@@ -235,10 +242,14 @@ private slots:
             QHostAddress(QStringLiteral("10.0.0.5")),     43210,
             QHostAddress(QStringLiteral("203.0.113.7")),  443);
         QCOMPARE(out.value(k4, 0), quint64(7777));
-        // ...and the IPv4 local key (for the UDP/unconnected fallback).
+        QCOMPARE(out.size(), 1);
+        // ...and for UDP the IPv4 local key (for the unconnected fallback).
+        QHash<QByteArray, quint64> udp;
+        QCOMPARE(parseDumpChunk(buf.constData(), buf.size(), IPPROTO_UDP, udp),
+                 DumpChunkResult::NeedMore);
         const QByteArray l4 = makeLocalKey(
-            IPPROTO_TCP, QHostAddress(QStringLiteral("10.0.0.5")), 43210);
-        QCOMPARE(out.value(l4, 0), quint64(7777));
+            IPPROTO_UDP, QHostAddress(QStringLiteral("10.0.0.5")), 43210);
+        QCOMPARE(udp.value(l4, 0), quint64(7777));
     }
 
     // Genuine (non-mapped) IPv6 sockets must NOT acquire spurious IPv4
@@ -265,8 +276,8 @@ private slots:
         QHash<QByteArray, quint64> out;
         QCOMPARE(parseDumpChunk(buf.constData(), buf.size(), IPPROTO_TCP, out),
                  DumpChunkResult::NeedMore);
-        // Exactly the v6 4-tuple + v6 local key — no v4 normalisation.
-        QCOMPARE(out.size(), 2);
+        // Exactly the v6 4-tuple — no v4 normalisation.
+        QCOMPARE(out.size(), 1);
         const QByteArray v6key = makeFlowKey(
             IPPROTO_TCP,
             QHostAddress(QStringLiteral("2001:db8::1")), 50000,
@@ -488,6 +499,58 @@ private slots:
 #endif
         QCOMPARE(sockdiag::lookupLocalInode(map, IPPROTO_ICMP, QHostAddress(QStringLiteral("10.0.0.1")), 7, 0), 6666u);
         QCOMPARE(sockdiag::lookupLocalInode(map, IPPROTO_ICMP, QHostAddress(QStringLiteral("10.0.0.1")), 8, 0), 0u);
+    }
+
+    // What the one-walk TCP dump (TCPDIAG_GETSOCK) answers with.
+    void legacyDumpReplies()
+    {
+        using namespace qiftop::backend::sockdiag;
+        inet_diag_msg m{};
+        m.idiag_family    = AF_INET;
+        m.idiag_inode     = 99;
+        m.id.idiag_src[0] = qToBigEndian(quint32(0x0A000005));
+        m.id.idiag_dst[0] = qToBigEndian(quint32(0xCB007107));
+        m.id.idiag_sport  = qToBigEndian(quint16(5000));
+        m.id.idiag_dport  = qToBigEndian(quint16(443));
+        QByteArray buf;
+        appendNlMsg(buf, TCPDIAG_GETSOCK, &m, sizeof(m));
+        QHash<QByteArray, quint64> out;
+        QCOMPARE(parseDumpChunk(buf.constData(), buf.size(), IPPROTO_TCP, out),
+                 DumpChunkResult::NeedMore);
+        QCOMPARE(out.size(), 1);
+        QCOMPARE(*out.cbegin(), quint64(99));
+    }
+
+    void sockstat()
+    {
+        using qiftop::backend::sockdiag::parseSockstat;
+        const QByteArray v4 = "sockets: used 100\nTCP: inuse 0 orphan 0 tw 0 alloc 1 mem 0\n"
+                              "UDP: inuse 3 mem 0\n";
+        const QByteArray v6 = "TCP6: inuse 0\nUDP6: inuse 0\n";
+        QVERIFY(!parseSockstat(v4, v6).tcp);
+        QVERIFY(parseSockstat(v4, v6).udp);
+        QVERIFY(!parseSockstat(v4, {}).tcp);                         // no IPv6
+        QVERIFY(parseSockstat(v4, "TCP6: inuse 1\n").tcp);
+        QVERIFY(parseSockstat({}, {}).tcp);                          // unreadable: look
+        QVERIFY(parseSockstat("garbage", "garbage").udp);
+    }
+
+    // Sockets of several namespaces end up in one table, where "any address"
+    // must not match the flows of all of them.
+    void wildcardsBecomeAddresses()
+    {
+        using namespace qiftop::backend::sockdiag;
+        const QHostAddress a4(QStringLiteral("172.17.0.2")), a6(QStringLiteral("fe80::2"));
+        const auto any4 = makeLocalKey(IPPROTO_UDP, QHostAddress(QHostAddress::AnyIPv4), 53);
+        const auto any6 = makeLocalKey(IPPROTO_UDP, QHostAddress(QHostAddress::AnyIPv6), 53);
+        QVERIFY(isWildcardLocalKey(any4));
+        QVERIFY(isWildcardLocalKey(any6));
+        QVERIFY(!isWildcardLocalKey(makeLocalKey(IPPROTO_UDP, a4, 53)));
+        QVERIFY(!isWildcardLocalKey(makeLocalDevKey(IPPROTO_UDP,
+                                                    QHostAddress(QHostAddress::AnyIPv4), 53, 2)));
+        QVERIFY(!isWildcardLocalKey({}));
+        QCOMPARE(onAddresses(any4, {a4, a6}), QList{makeLocalKey(IPPROTO_UDP, a4, 53)});
+        QCOMPARE(onAddresses(any6, {a4, a6}), QList{makeLocalKey(IPPROTO_UDP, a6, 53)});
     }
 };
 

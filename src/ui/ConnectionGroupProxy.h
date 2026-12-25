@@ -177,8 +177,8 @@ private:
                                   const QVector<int> &roles);
 
     // Surgically move a single source row to the group its CURRENT
-    // group key maps to, emitting fine-grained begin/endRemoveRows +
-    // begin/endInsertRows (creating / destroying groups as needed)
+    // group key maps to, with one rowsMoved (creating / destroying groups as
+    // needed)
     // instead of a wholesale model reset. Used when a flow's group key
     // changes mid-stream — most often in ByContainer/ByProcess modes
     // when attribution resolves a flow from "(unattributed)" to a real

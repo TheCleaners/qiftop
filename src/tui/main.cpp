@@ -42,6 +42,7 @@
 #include "dns/QtDnsResolver.h"
 #include "tui/Screen.h"
 #include "tui/TuiApp.h"
+#include "util/ConnectionHeuristics.h"
 #include "util/Logging.h"
 
 #ifdef BACKEND_LINUX
@@ -140,8 +141,13 @@ AgentProbe probeAgent(bool sessionBus)
 // Self-pipe for async-signal-safe handling: the handler only write()s the
 // signal number; a QSocketNotifier processes it on the event loop.
 int g_sigPipe[2] = {-1, -1};
+// The terminal may have stopped taking output (Ctrl-S, a dead connection), and
+// then the event loop is stuck in a write.
+constexpr unsigned kExitSeconds = 3;
 void signalHandler(int sig)
 {
+    if (sig != SIGWINCH)
+        ::alarm(kExitSeconds);
     const unsigned char b = static_cast<unsigned char>(sig);
     ::ssize_t n = ::write(g_sigPipe[1], &b, 1);
     (void)n;
@@ -155,6 +161,10 @@ void crashHandler(int sig)
 {
     if (g_haveTermios)
         ::tcsetattr(STDIN_FILENO, TCSANOW, &g_savedTermios);
+    if (sig == SIGALRM) {            // see kExitSeconds
+        ::tcflow(STDOUT_FILENO, TCOON);
+        ::fcntl(STDOUT_FILENO, F_SETFL, ::fcntl(STDOUT_FILENO, F_GETFL) | O_NONBLOCK);
+    }
     constexpr char kRestore[] = "\033[0m\033[?25h\033[?1049l\r\n";
     ::ssize_t n = ::write(STDOUT_FILENO, kRestore, sizeof(kRestore) - 1);
     (void)n;
@@ -239,6 +249,20 @@ int main(int argc, char *argv[])
     parser.addOption(viewOpt);
     parser.addOption(groupOpt);
     parser.process(app);
+
+    // Declared before everything but the application, so it goes second to last.
+    // Host name lookups can't be stopped, and Qt waits for them when the
+    // application is destroyed: many seconds if the DNS server is down.
+    struct ExitGuard {
+        int rc = 0;
+        ~ExitGuard()
+        {
+            if (QtDnsResolver::lookupsRunning()) {
+                std::fflush(nullptr);
+                std::_Exit(rc);
+            }
+        }
+    } exitGuard;
 
     util::logging::setVerbose(parser.isSet(verboseOpt));
     bool ok = false;
@@ -330,18 +354,18 @@ int main(int argc, char *argv[])
     // so direction inference + forwarded-flow detection (and therefore the
     // colour coding) work. Seed immediately from the platform, then refresh
     // from the live interface stats (CIDRs) as they change — like the GUI.
-    connAgg.setLocalAddresses(qiftop::platform::localAddresses());
+    auto hostAddrs = qiftop::platform::hostAddresses();
+    connAgg.setLocalAddresses(std::move(hostAddrs.local));
+    connAgg.setBroadcastAddresses(std::move(hostAddrs.broadcast));
     const auto refreshLocalAddrs = [&ifaceAgg, &connAgg] {
-        QSet<QHostAddress> locals;
-        for (const auto &r : ifaceAgg.rows()) {
-            for (const QString &cidr : r.current.addresses) {
-                const QHostAddress a(cidr.left(cidr.indexOf(QLatin1Char('/'))));
-                if (!a.isNull())
-                    locals.insert(a);
-            }
-        }
-        if (!locals.isEmpty())           // empty: the source is gone, not our addresses
-            connAgg.setLocalAddresses(std::move(locals));
+        qiftop::heuristics::LinkAddresses ours;
+        for (const auto &r : ifaceAgg.rows())
+            for (const QString &cidr : r.current.addresses)
+                ours.add(cidr);
+        if (ours.local.isEmpty())        // the source is gone, not our addresses
+            return;
+        connAgg.setLocalAddresses(std::move(ours.local));
+        connAgg.setBroadcastAddresses(std::move(ours.broadcast));
     };
     QObject::connect(&ifaceAgg, &InterfaceAggregator::didReset, &app, refreshLocalAddrs);
     QObject::connect(&ifaceAgg, &InterfaceAggregator::rowsChanged, &app,
@@ -516,7 +540,7 @@ int main(int argc, char *argv[])
         std::signal(SIGWINCH, signalHandler);
     }
 
-    for (const int sig : {SIGSEGV, SIGABRT, SIGBUS, SIGFPE, SIGILL})
+    for (const int sig : {SIGSEGV, SIGABRT, SIGBUS, SIGFPE, SIGILL, SIGALRM})
         std::signal(sig, crashHandler);
 
     // Keep the agent warm (its idle manager needs periodic hints). Use the
@@ -540,5 +564,7 @@ int main(int argc, char *argv[])
     netMon->start();
     connMon->start();
 
-    return app.exec();
+    exitGuard.rc = app.exec();
+    ::alarm(0);
+    return exitGuard.rc;
 }

@@ -62,7 +62,7 @@ public:
         quint32    l4 = 0;             // offset of the transport header in `ip`
         bool       fragmented = false;
         bool       first = true;       // carries the transport header
-        FragmentId frag;
+        quint32    fragId = 0;
         if (ip[0] >> 4 == 4) {
             if (avail < 20) return {};
             l4 = (ip[0] & 0x0F) * 4u;
@@ -73,7 +73,7 @@ public:
             const quint16 flags = be16(ip + 6);
             fragmented = (flags & 0x3fff) != 0; // more fragments, or an offset
             first      = (flags & 0x1fff) == 0;
-            frag.id    = be16(ip + 4);
+            fragId     = be16(ip + 4);
         } else if (ip[0] >> 4 == 6) {
             if (avail < 40) return {};
             p.src.address = addressFromIn6(ip + 8);
@@ -88,7 +88,7 @@ public:
                 if (ipproto == 44) {
                     fragmented = (be16(h + 2) & 0xfff9) != 0;
                     first      = (be16(h + 2) & 0xfff8) == 0;
-                    frag.id    = qFromBigEndian<quint32>(h + 4);
+                    fragId     = qFromBigEndian<quint32>(h + 4);
                     l4 += 8;
                 } else {
                     l4 += (h[1] + 1) * 8u;
@@ -103,13 +103,12 @@ public:
         const bool icmp = l4proto::isIcmp(p.proto);
         if (!icmp && !l4proto::hasPorts(p.proto))
             return p;
-        if (fragmented) {
-            frag.src = p.src.address;
-            frag.dst = p.dst.address;
-            frag.proto = ipproto;
-        }
+        // Built on demand: nearly all packets are whole.
+        const auto fragment = [&] {
+            return FragmentId{p.src.address, p.dst.address, fragId, ipproto};
+        };
         if (!first) {                  // the ports are in the first fragment only
-            const auto it = m_fragments.constFind(frag);
+            const auto it = m_fragments.constFind(fragment());
             if (it == m_fragments.constEnd()) return {};
             p.src.port = it->first;
             p.dst.port = it->second;
@@ -131,7 +130,7 @@ public:
         if (fragmented) {
             if (m_fragments.size() >= kMaxFragments)
                 m_fragments.clear();
-            m_fragments.insert(frag, {p.src.port, p.dst.port});
+            m_fragments.insert(fragment(), {p.src.port, p.dst.port});
         }
         if (p.proto == L4Proto::Tcp && avail >= l4 + 14)
             p.pureSyn = (ip[l4 + 13] & 0x12) == 0x02; // SYN, no ACK

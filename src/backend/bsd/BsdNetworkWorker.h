@@ -18,6 +18,8 @@ public:
     explicit BsdNetworkWorker(QObject *parent = nullptr);
     ~BsdNetworkWorker() override;
 
+    void setInitialIntervalMs(int ms) { m_intervalMs = ms; } // before start()
+
 public slots:
     void start();
     void stop();
@@ -31,6 +33,7 @@ private slots:
 
 private:
     QTimer *m_timer = nullptr;
+    int     m_intervalMs = 1000;
 };
 
 } // namespace qiftop::backend::bsd

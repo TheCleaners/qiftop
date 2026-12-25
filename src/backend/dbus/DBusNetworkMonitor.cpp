@@ -195,7 +195,9 @@ void DBusNetworkMonitor::sendDesiredIntervalAsync(int ms)
                 w->deleteLater();
                 const QDBusError::ErrorType err = w->error().type();
                 setAvailable(err != QDBusError::NoReply && err != QDBusError::Timeout
-                             && err != QDBusError::TimedOut);
+                             && err != QDBusError::TimedOut
+                             // The bus itself went away; no watcher tells us.
+                             && err != QDBusError::Disconnected);
             });
 }
 
