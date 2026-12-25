@@ -27,9 +27,14 @@ curl -s localhost:9617/metrics | grep qiftop_container
 ```
 
 Flags: `--session` (dev session bus), `--port <n>` (default 9617),
-`--bind <addr>` (default 0.0.0.0), `--interval-ms <n>` (agent cadence +
+`--bind <addr>` (an IP address or `localhost`; default 0.0.0.0, i.e. the
+process and container names are visible to the whole network), `--interval-ms <n>` (agent cadence +
 heartbeat base, default 1000). The exporter heartbeats the agent so it does
 not wind down to idle.
+
+When the agent stops delivering, `/metrics` contains only `qiftop_up 0` (so
+Prometheus marks the other series stale) and `/healthz` answers 503. Alert on
+`qiftop_up == 0` as well as on rates.
 
 Scrape config:
 

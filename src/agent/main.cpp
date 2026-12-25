@@ -101,6 +101,8 @@ int main(int argc, char *argv[])
                                            idleCfg, std::move(resolver),
                                            attrCfg.eagerness);
     application.setProcessDetailsPolicy(detailsPolicy);
+    application.setRefreshOverrides(attrCfg.cacheRefreshOverrideMs,
+                                    attrCfg.netnsRefreshOverrideMs);
     if (!application.start()) {
         qCritical().noquote() << "agent:" << application.errorString();
         return 3;

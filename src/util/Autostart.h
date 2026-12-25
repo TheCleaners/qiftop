@@ -19,6 +19,9 @@ namespace qiftop::autostart {
 // actually be launched at next login?".
 [[nodiscard]] bool isEnabled();
 
+// `path` as one argument of a desktop entry's Exec= line, quoted if needed.
+[[nodiscard]] QString quoteExecArg(QString path);
+
 // Write or remove the autostart entry to match `enabled`. When writing,
 // the Exec line includes `--tray` so the autostarted instance comes up
 // silently in the system tray instead of popping a window. Returns

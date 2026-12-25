@@ -852,6 +852,89 @@ private slots:
     // every row should resurface the overlay — that path depends on
     // which signal invalidateFilter happens to emit, and nothing else
     // pins it.
+    void halfTypedFilterSurvivesSettingsChange()
+    {
+        SettingsSandbox sandbox;
+        Settings settings;
+        FakeNetworkMonitor    netMon;
+        FakeConnectionMonitor connMon;
+        FakeDnsResolver       dns;
+        MainWindow w(&settings, &netMon, &connMon, &dns);
+        w.show();
+        w.selectConnectionsTab();
+        connMon.emitSnapshot({
+            mkFlow("eth0", "10.0.0.10", 1001, "1.1.1.1", 443, L4Proto::Tcp),
+            mkFlow("eth0", "10.0.0.10", 1002, "8.8.8.8", 53,  L4Proto::Udp),
+        });
+        auto *edit = w.findChild<QLineEdit*>(QStringLiteral("connFilterEdit"));
+        auto *view = w.findChild<QTreeView*>(QStringLiteral("connView"));
+        edit->setText(QStringLiteral("proto:tcp"));
+        QTRY_COMPARE(view->model()->rowCount(), 1);
+        edit->setText(QStringLiteral("proto:tcp and dport="));
+        QTRY_VERIFY(edit->toolTip().contains(QStringLiteral("error")));
+        QCOMPARE(view->model()->rowCount(), 1); // last valid filter still applies
+        settings.setShowUdp(!settings.showUdp());
+        QCOMPARE(edit->text(), QStringLiteral("proto:tcp and dport="));
+    }
+
+    // The agent went away: what is on screen must not pass for live data.
+    void lostAgentIsVisible()
+    {
+        SettingsSandbox sandbox;
+        Settings settings;
+        FakeNetworkMonitor    netMon;
+        FakeConnectionMonitor connMon;
+        FakeDnsResolver       dns;
+        MainWindow w(&settings, &netMon, &connMon, &dns);
+        w.setBackendInfo(true, QStringLiteral("0.7"), {});
+        w.show();
+        w.selectConnectionsTab();
+        connMon.emitSnapshot({mkFlow("eth0", "10.0.0.10", 1, "1.1.1.1", 443, L4Proto::Tcp)});
+        auto *label = w.findChild<QLabel*>(QStringLiteral("statusBackend"));
+        auto *view  = w.findChild<QTreeView*>(QStringLiteral("connView"));
+        const QString before = label->text();
+
+        emit netMon.availableChanged(false);
+        QVERIFY(label->text().contains(QStringLiteral("not responding")));
+        QVERIFY(view->model()->rowCount() == 0
+                || view->model()->index(0, 0).data(ConnectionModel::IsStaleRole).toBool());
+        emit netMon.availableChanged(true);
+        QCOMPARE(label->text(), before);
+
+        // Counters switched back on: the hint goes away by itself.
+        auto *banner = w.findChild<QFrame*>(QStringLiteral("connBanner"));
+        connMon.emitAccountingUnavailable(QStringLiteral("off"));
+        QVERIFY(banner->isVisible());
+        emit connMon.accountingRestored();
+        QVERIFY(!banner->isVisible());
+    }
+
+    void activatedFlowShowsDetails()
+    {
+        SettingsSandbox sandbox;
+        Settings settings;
+        FakeNetworkMonitor    netMon;
+        FakeConnectionMonitor connMon;
+        FakeDnsResolver       dns;
+        MainWindow w(&settings, &netMon, &connMon, &dns);
+        w.show();
+        auto c = mkFlow("eth0", "10.0.0.10", 1, "1.1.1.1", 443, L4Proto::Tcp);
+        c.process.pid  = 4242;
+        c.process.comm = QStringLiteral("<b>x");
+        connMon.emitSnapshot({c});
+        auto *view = w.findChild<QTreeView*>(QStringLiteral("connView"));
+        emit view->activated(view->model()->index(0, 0));
+        auto *dlg = w.findChild<QDialog*>(QStringLiteral("connDetailsDialog"));
+        QVERIFY(dlg);
+        QCOMPARE(connMon.lastRequestedPid, 4242);
+        qiftop::backend::ProcessDetails d;
+        d.pid = 4242; d.comm = c.process.comm; d.exe = QStringLiteral("/opt/<i>x");
+        connMon.emitProcessDetails(d);
+        const QString html = dlg->findChild<QLabel*>()->text();
+        QVERIFY(html.contains(QStringLiteral("/opt/&lt;i&gt;x")));
+        QVERIFY(html.contains(QStringLiteral("&lt;b&gt;x [pid 4242]")));
+    }
+
     void emptyStateOverlayTracksProxyRowCount()
     {
         SettingsSandbox sandbox;

@@ -75,12 +75,8 @@ int main(int argc, char **argv)
     auto *agg     = new ConnectionAggregator(&app);
     QObject::connect(monitor, &ConnectionMonitor::connectionsUpdated,
                      agg,     &ConnectionAggregator::updateConnections);
-    monitor->setDesiredIntervalMs(intervalMs);
-    monitor->start();
-
-    auto *timer = new QTimer(&app);
-    timer->setInterval(intervalMs);
-    QObject::connect(timer, &QTimer::timeout, &app, [agg, topN] {
+    // Connected after the aggregator's own slot, so it sees the new rows.
+    QObject::connect(monitor, &ConnectionMonitor::connectionsUpdated, &app, [agg, topN] {
         QList<ConnectionAggregator::Row> rows = agg->rows();
         std::sort(rows.begin(), rows.end(),
                   [](const ConnectionAggregator::Row &a, const ConnectionAggregator::Row &b) {
@@ -108,7 +104,15 @@ int main(int argc, char **argv)
         }
         out.flush();
     });
-    timer->start();
+    monitor->setDesiredIntervalMs(intervalMs);
+    monitor->start();
+
+    // The agent stops polling when nobody asks for data for a while (60 s by
+    // default) and forgets the interval after 10 s, so keep asking.
+    auto *heartbeat = new QTimer(&app);
+    QObject::connect(heartbeat, &QTimer::timeout, monitor,
+                     [monitor, intervalMs] { monitor->setDesiredIntervalMs(intervalMs); });
+    heartbeat->start(4000);
 
     return app.exec();
 }

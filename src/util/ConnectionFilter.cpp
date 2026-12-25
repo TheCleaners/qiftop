@@ -19,6 +19,8 @@ enum class Field {
     Pid, Uid, Comm, Runtime, Container, ChainHas,
     // v0.5: attribution reason (resolved/forwarded/orphaned/nosocket).
     Reason,
+    // A bare word: names, addresses (substring) and ports (exact).
+    Any,
 };
 
 enum class Op { Contains, Equals, NotEquals, Regex, Lt, Le, Gt, Ge };
@@ -142,19 +144,34 @@ double parseNumeric(QString s)
     return n * mult;
 }
 
+// Source and destination as the frontends show them: who connected to whom.
+const Endpoint &srcEnd(const Connection &c)
+{
+    return c.direction == Direction::Inbound ? c.remote : c.local;
+}
+const Endpoint &dstEnd(const Connection &c)
+{
+    return c.direction == Direction::Inbound ? c.local : c.remote;
+}
+
 // String-form extraction for matching against text predicates.
 QString extractText(Field f, const Context &ctx)
 {
     const Connection &c = ctx.c;
     switch (f) {
     case Field::Proto:     return protoName(c.proto);
-    case Field::Src:       return c.local.address.toString();
-    case Field::Dst:       return c.remote.address.toString();
+    case Field::Src:       return srcEnd(c).address.toString();
+    case Field::Dst:       return dstEnd(c).address.toString();
     case Field::Host:      return c.local.address.toString() + QLatin1Char('\n')
                                 + c.remote.address.toString() + QLatin1Char('\n')
                                 + ctx.hostnameLocal + QLatin1Char('\n')
                                 + ctx.hostnameRemote;
     case Field::Iface:     return c.iface;
+    case Field::Any:
+        return QStringList{c.local.address.toString(), c.remote.address.toString(),
+                           ctx.hostnameLocal, ctx.hostnameRemote, c.iface,
+                           protoName(c.proto), c.process.comm, c.container.runtime,
+                           c.container.id, c.container.name}.join(QLatin1Char('\n'));
     case Field::Family:    return familyName(c);
     case Field::Direction: return directionName(c.direction);
     case Field::Comm:      return c.process.comm;
@@ -193,8 +210,8 @@ double extractNumber(Field f, const Context &ctx)
 {
     const Connection &c = ctx.c;
     switch (f) {
-    case Field::Sport:    return c.local.port;
-    case Field::Dport:    return c.remote.port;
+    case Field::Sport:    return srcEnd(c).port;
+    case Field::Dport:    return dstEnd(c).port;
     case Field::Port:     return c.local.port;        // also matched against remote below
     case Field::BytesIn:  return double(c.rxBytes);
     case Field::BytesOut: return double(c.txBytes);
@@ -218,7 +235,8 @@ bool evalPredicate(const Predicate &p, const Context &ctx)
     // (any-match semantics for : / = / ~, all-match for !=). Keep this in
     // sync with extractText.
     auto isMultiLineField = [](Field f) {
-        return f == Field::Host || f == Field::Container || f == Field::ChainHas;
+        return f == Field::Host || f == Field::Container || f == Field::ChainHas
+            || f == Field::Any;
     };
 
     if (p.op == Op::Regex) {
@@ -286,6 +304,9 @@ bool evalPredicate(const Predicate &p, const Context &ctx)
 
     // String predicate.
     const QString val = p.textValue;
+    if (p.field == Field::Any && p.hasNumeric
+        && (ctx.c.local.port == p.numValue || ctx.c.remote.port == p.numValue))
+        return true;
     if (isMultiLineField(p.field)) {
         // ":"/"=" search across each haystack line (host: both endpoints
         // + both hostnames; container: runtime/id/name; chain_has: every
@@ -544,8 +565,25 @@ private:
         }
         return parsePredicate();
     }
+    static ExprPtr makeBareWord(const QString &text)
+    {
+        Predicate p;
+        p.field      = Field::Any;
+        p.op         = Op::Contains;
+        p.textValue  = text;
+        p.numValue   = text.toUShort(&p.hasNumeric);
+        return std::make_shared<Expr>(std::move(p));
+    }
+    ExprPtr bareWord()
+    {
+        const QString text = m_cur.text;
+        advance();
+        return makeBareWord(text);
+    }
     ExprPtr parsePredicate()
     {
+        if (m_cur.type == TokType::String)
+            return bareWord();
         if (m_cur.type != TokType::Ident) {
             fail(QStringLiteral("expected field name"), m_cur.pos);
             return {};
@@ -554,7 +592,11 @@ private:
         const int fpos = m_cur.pos;
         auto it = fieldTable().constFind(fname);
         if (it == fieldTable().cend()) {
-            fail(QStringLiteral("unknown field '%1'").arg(m_cur.text), fpos);
+            const Token word = m_cur;
+            advance();
+            if (m_cur.type != TokType::Op)
+                return makeBareWord(word.text);
+            fail(QStringLiteral("unknown field '%1'").arg(word.text), fpos);
             return {};
         }
         advance();
@@ -635,6 +677,9 @@ QString helpHtml()
         "<p>Combine predicates with <code>and</code> / <code>or</code> / <code>not</code>"
         " (or <code>&amp;&amp;</code> / <code>||</code> / <code>!</code>),"
         " group with parentheses.</p>"
+        "<p><b>A single word</b> such as <code>firefox</code>, <code>10.0.0.</code> or"
+        " <code>443</code> searches addresses, host names, ports, interface, process"
+        " and container.</p>"
         "<p><b>Predicate:</b> <code>field <i>op</i> value</code></p>"
         "<table cellpadding='2'>"
         "<tr><td><code>:</code></td><td>substring (text) / equals (numeric)</td></tr>"

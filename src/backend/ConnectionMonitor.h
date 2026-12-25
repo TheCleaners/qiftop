@@ -5,6 +5,7 @@
 
 #include "Connection.h"
 #include "ProcessDetails.h"
+#include "SampleClock.h"
 
 // Abstract base for per-connection traffic monitors.
 //
@@ -54,7 +55,9 @@ public:
     [[nodiscard]] virtual QStringList capabilities() const { return {}; }
 
 signals:
-    void connectionsUpdated(QList<Connection> connections);
+    // `sampleMs`: when the counters were read, see SampleClock.h.
+    void connectionsUpdated(QList<Connection> connections,
+                            qint64 sampleMs = qiftop::backend::kUnstamped);
     void permissionDenied(QString detail);
 
     // Attribution-only refinement (v0.4 §5 deep pass). Carries a small patch
@@ -77,6 +80,8 @@ signals:
     // `net.netfilter.nf_conntrack_acct` sysctl is off and we couldn't turn
     // it on). The UI surfaces this as a non-fatal hint.
     void accountingUnavailable(QString detail);
+    // Accounting works again after accountingUnavailable().
+    void accountingRestored();
 
     // Async reply to requestProcessDetails(). `details.pid == 0` means
     // the process was not reachable (exited / unknown).

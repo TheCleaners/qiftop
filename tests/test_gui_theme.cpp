@@ -5,6 +5,7 @@
 #include <QSet>
 #include <QtTest/QtTest>
 
+#include "ui/Contrast.h"
 #include "ui/GuiTheme.h"
 
 using namespace qiftop::ui;
@@ -88,6 +89,20 @@ private slots:
         const auto themes = builtinGuiThemes();
         QVERIFY(!themes.first().flowSource.isValid());
         QVERIFY(!themes.first().flowDest.isValid());
+    }
+
+    // One chip colour setting has to work on every theme.
+    void readableColoursOnEveryTheme()
+    {
+        using namespace qiftop::ui;
+        for (const auto &theme : builtinGuiThemes()) {
+            const QColor base = theme.palette.color(QPalette::Base);
+            for (const QColor &c : {QColor(0xB388FF), QColor(0x5FD0C0), QColor(0xA0A0A0),
+                                    QColor(255, 255, 0), QColor(0, 0, 0, 128)})
+                QVERIFY2(contrastRatio(readable(c, base), base) >= 4.5, qPrintable(theme.name));
+        }
+        // Already readable: left alone.
+        QCOMPARE(readable(QColor(0x0B5FA5), Qt::white), QColor(0x0B5FA5));
     }
 
     void darkAndLightDifferInBaseLuminance()

@@ -12,16 +12,22 @@
 #include <QDBusMessage>
 #include <QDBusVariant>
 #include <QHostAddress>
+#include <QScopeGuard>
+#include <QMutex>
 #include <QSet>
 #include <QSocketNotifier>
 #include <QTimer>
+#include <QtGlobal>
 
 #include <csignal>
 #include <cerrno>
+#include <cstdio>
+#include <cstdlib>
 #include <memory>
 
 #include <fcntl.h>
 #include <sys/ioctl.h>
+#include <termios.h>
 #include <unistd.h>
 
 #include "aggregate/ConnectionAggregator.h"
@@ -50,6 +56,7 @@
 
 // ncurses last (ERR, resizeterm) — after Qt to avoid macro clashes.
 #include "tui/Curses.h"
+#include "tui/KeyDecoder.h"
 
 #ifndef QIFTOP_VERSION
 #define QIFTOP_VERSION "0.0-dev"
@@ -71,6 +78,7 @@ constexpr auto kAgentIfacesIface = "org.qiftop.NetworkAgent1.Interfaces";
 // optional Process/Container columns on the agent's wire tokens.
 struct AgentProbe {
     bool        reachable = false;
+    bool        denied    = false;   // running, but the bus policy refused us
     QString     version;
     QStringList capabilities;
 };
@@ -111,8 +119,11 @@ AgentProbe probeAgent(bool sessionBus)
         QString::fromLatin1(kAgentIfacesPath),
         QString::fromLatin1(kAgentIfacesIface),
         QStringLiteral("GetInterfaces"));
-    if (bus.call(probe, QDBus::Block, 1000).type() == QDBusMessage::ErrorMessage)
+    if (const auto reply = bus.call(probe, QDBus::Block, 1000);
+        reply.type() == QDBusMessage::ErrorMessage) {
+        info.denied = reply.errorName() == QLatin1String("org.freedesktop.DBus.Error.AccessDenied");
         return info;
+    }
     info.reachable = true;
 
     const QVariant v = propGet(bus, QString::fromLatin1(kAgentIfacesPath),
@@ -136,6 +147,47 @@ void signalHandler(int sig)
     (void)n;
 }
 
+// A crash must not leave the user's shell without echo or a cursor. Only
+// async-signal-safe calls here, so no endwin().
+termios g_savedTermios{};
+bool    g_haveTermios = false;
+void crashHandler(int sig)
+{
+    if (g_haveTermios)
+        ::tcsetattr(STDIN_FILENO, TCSANOW, &g_savedTermios);
+    constexpr char kRestore[] = "\033[0m\033[?25h\033[?1049l\r\n";
+    ::ssize_t n = ::write(STDOUT_FILENO, kRestore, sizeof(kRestore) - 1);
+    (void)n;
+    std::signal(sig, SIG_DFL);
+    ::raise(sig);
+}
+
+// Messages would be drawn across the screen when stderr is the same terminal:
+// keep them until it is ours no longer. The backends log from their threads.
+QMutex      g_logMutex;
+QStringList g_heldLog;
+void holdMessage(QtMsgType type, const QMessageLogContext &ctx, const QString &msg)
+{
+    const QMutexLocker lock(&g_logMutex);
+    if (g_heldLog.size() >= 200)
+        g_heldLog.removeFirst();
+    g_heldLog << qFormatLogMessage(type, ctx, msg);
+}
+void releaseMessages()
+{
+    qInstallMessageHandler(nullptr);
+    const QMutexLocker lock(&g_logMutex);
+    for (const QString &line : std::as_const(g_heldLog))
+        std::fprintf(stderr, "%s\n", qPrintable(line));
+    g_heldLog.clear();
+}
+
+int usageError(const QString &msg)
+{
+    std::fprintf(stderr, "nqiftop: %s\n", qPrintable(msg));
+    return 2;
+}
+
 } // namespace
 
 int main(int argc, char *argv[])
@@ -157,7 +209,7 @@ int main(int argc, char *argv[])
     QCommandLineOption verboseOpt(QStringLiteral("verbose"),
         QStringLiteral("Diagnostics to stderr."));
     QCommandLineOption intervalOpt(QStringList{QStringLiteral("i"), QStringLiteral("interval")},
-        QStringLiteral("Poll interval in milliseconds (default 1000)."),
+        QStringLiteral("Poll interval in milliseconds, 100 to 10000 (default 1000)."),
         QStringLiteral("ms"), QStringLiteral("1000"));
     QCommandLineOption themeOpt(QStringLiteral("theme"),
         QStringLiteral("Colour theme: %1 (default dark; 'z' cycles live).")
@@ -182,7 +234,30 @@ int main(int argc, char *argv[])
     util::logging::setVerbose(parser.isSet(verboseOpt));
     bool ok = false;
     int pollMs = parser.value(intervalOpt).toInt(&ok);
-    if (!ok || pollMs < 100) pollMs = 1000;
+    if (!ok || pollMs < 100 || pollMs > 10000)
+        return usageError(QStringLiteral("the interval must be 100 to 10000 ms, not \"%1\"")
+                              .arg(parser.value(intervalOpt)));
+    if (!parser.positionalArguments().isEmpty())
+        return usageError(QStringLiteral("unexpected argument \"%1\"")
+                              .arg(parser.positionalArguments().first()));
+    if (parser.isSet(themeOpt)
+        && !qiftop::tui::themeNames().contains(parser.value(themeOpt), Qt::CaseInsensitive))
+        return usageError(QStringLiteral("unknown theme \"%1\" (%2)")
+                              .arg(parser.value(themeOpt),
+                                   qiftop::tui::themeNames().join(QStringLiteral(", "))));
+    const QString view = parser.value(viewOpt).trimmed().toLower();
+    if (parser.isSet(viewOpt)
+        && (view.isEmpty() || (!QStringLiteral("interfaces").startsWith(view)
+                               && !QStringLiteral("connections").startsWith(view))))
+        return usageError(QStringLiteral("unknown view \"%1\" (interfaces, connections)")
+                              .arg(parser.value(viewOpt)));
+    if (parser.isSet(groupOpt)
+        && qiftop::tui::groupByFromName(parser.value(groupOpt)) == qiftop::tui::GroupBy::Count)
+        return usageError(QStringLiteral("unknown grouping \"%1\" "
+                                         "(off, interface, process, container)")
+                              .arg(parser.value(groupOpt)));
+    if (!::isatty(STDIN_FILENO) || !::isatty(STDOUT_FILENO))
+        return usageError(QStringLiteral("needs a terminal"));
     const bool sessionBus = parser.isSet(sessionOpt);
 
     qRegisterMetaType<InterfaceStats>();
@@ -256,7 +331,8 @@ int main(int argc, char *argv[])
                     locals.insert(a);
             }
         }
-        connAgg.setLocalAddresses(std::move(locals));
+        if (!locals.isEmpty())           // empty: the source is gone, not our addresses
+            connAgg.setLocalAddresses(std::move(locals));
     };
     QObject::connect(&ifaceAgg, &InterfaceAggregator::didReset, &app, refreshLocalAddrs);
     QObject::connect(&ifaceAgg, &InterfaceAggregator::rowsChanged, &app,
@@ -264,6 +340,13 @@ int main(int argc, char *argv[])
 
     // --- ncurses + controller ---
     qiftop::tui::Screen screen;
+    g_haveTermios = ::tcgetattr(STDIN_FILENO, &g_savedTermios) == 0;
+    if (::isatty(STDERR_FILENO))
+        qInstallMessageHandler(holdMessage);
+    const auto releaseOnExit = qScopeGuard([&screen] {
+        screen.shutdown();
+        releaseMessages();
+    });
     screen.init();
     QObject::connect(&app, &QCoreApplication::aboutToQuit, [&screen] { screen.shutdown(); });
 
@@ -280,6 +363,47 @@ int main(int argc, char *argv[])
     const QStringList backendCaps =
         qiftop::backend::mergeCapabilities(netMon.get(), connMon.get());
     tui.setBackendInfo(useAgent, agent.version, backendCaps);
+
+    if (!useAgent && agent.denied)
+        tui.setSourceNotice(QStringLiteral(
+            "The agent refused access: join the \"netdev\" group and log in again."));
+    QObject::connect(netMon.get(), &NetworkMonitor::availableChanged, &tui, [&](bool available) {
+        if (!available) {
+            // Frozen numbers would look like live ones.
+            tui.setSourceNotice(QStringLiteral(
+                "The agent is not responding. Waiting for it to return\u2026"));
+            ifaceAgg.updateStats({});
+            connAgg.updateConnections({});
+            return;
+        }
+        tui.setSourceNotice({});
+        // A restarted agent may be another version with other features.
+        const AgentProbe p = probeAgent(sessionBus);
+        if (!p.reachable)
+            return;
+        if (auto *net = qobject_cast<DBusNetworkMonitor *>(netMon.get()))
+            net->setAgentCapabilities(p.capabilities);
+        tui.setBackendInfo(true, p.version,
+                           qiftop::backend::mergeCapabilities(netMon.get(), connMon.get()));
+    });
+    QObject::connect(connMon.get(), &ConnectionMonitor::permissionDenied, &tui,
+                     [&tui, useAgent](const QString &detail) {
+        tui.setPermissionNotice(useAgent
+            ? QStringLiteral("The agent may not read connections: %1").arg(detail)
+            : QStringLiteral("Connections need root, or a running qiftop-agent."));
+    });
+    QObject::connect(connMon.get(), &ConnectionMonitor::accountingUnavailable, &tui,
+                     [&tui](const QString &) {
+        tui.setAccountingNotice(QStringLiteral(
+            "The kernel is not counting bytes per connection "
+            "(sysctl net.netfilter.nf_conntrack_acct=1)."));
+    });
+    QObject::connect(connMon.get(), &ConnectionMonitor::accountingRestored, &tui,
+                     [&tui] { tui.setAccountingNotice({}); });
+    QObject::connect(connMon.get(), &ConnectionMonitor::connectionsUpdated, &tui,
+                     [&tui](const QList<Connection> &c) {
+        if (!c.isEmpty()) tui.setPermissionNotice({});
+    });
 
     // The monitors live here, so give the controller a way to push a new poll
     // interval (chosen at runtime in Settings) down to the data source. This
@@ -313,17 +437,30 @@ int main(int argc, char *argv[])
     // at 100% CPU), and on FreeBSD ncursesw it fails to consume bytes at all.
     // A direct read() is portable and gives an unambiguous EOF (n == 0): an
     // interactive TUI whose input has closed should exit (top/htop behaviour).
+    const auto drainKeys = [&screen, &tui](bool flush) {
+        int ch;
+        while ((ch = screen.keys().next(flush)) != ERR)
+            tui.handleKey(ch);
+    };
+    // A lone ESC is the Escape key, unless the rest of a sequence follows; over
+    // a slow link that can take a moment.
+    QTimer escTimer;
+    escTimer.setSingleShot(true);
+    escTimer.setInterval(50);
+    QObject::connect(&escTimer, &QTimer::timeout, &app, [&] { drainKeys(true); });
     QSocketNotifier stdinNotifier(STDIN_FILENO, QSocketNotifier::Read);
     QObject::connect(
         &stdinNotifier, &QSocketNotifier::activated, &app,
-        [&screen, &tui, &stdinNotifier] {
+        [&] {
             char buf[256];
             const ssize_t n = ::read(STDIN_FILENO, buf, sizeof(buf));
             if (n > 0) {
-                screen.feedInput(buf, static_cast<int>(n));
-                int ch;
-                while ((ch = screen.pollKey()) != ERR)
-                    tui.handleKey(ch);
+                screen.keys().feed(buf, static_cast<int>(n));
+                drainKeys(false);
+                if (screen.keys().pending())
+                    escTimer.start();
+                else
+                    escTimer.stop();
                 return;
             }
             if (n < 0 && (errno == EINTR || errno == EAGAIN))
@@ -366,8 +503,12 @@ int main(int argc, char *argv[])
         std::signal(SIGINT,   signalHandler);
         std::signal(SIGTERM,  signalHandler);
         std::signal(SIGHUP,   signalHandler);
+        std::signal(SIGQUIT,  signalHandler);
         std::signal(SIGWINCH, signalHandler);
     }
+
+    for (const int sig : {SIGSEGV, SIGABRT, SIGBUS, SIGFPE, SIGILL})
+        std::signal(sig, crashHandler);
 
     // Keep the agent warm (its idle manager needs periodic hints). Use the
     // controller's current interval so a runtime change is re-asserted.

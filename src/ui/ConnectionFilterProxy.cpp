@@ -43,8 +43,12 @@ QString ConnectionFilterProxy::setFilterExpression(const QString &expr)
         return m_exprError;
     m_exprText  = expr;
     auto res    = qiftop::filter::parse(expr.trimmed());
-    m_expr      = res.expr;
     m_exprError = res.error;
+    // While an expression is being typed it is invalid most of the time; keep
+    // the last valid one rather than flashing the unfiltered list.
+    if (!m_exprError.isEmpty())
+        return m_exprError;
+    m_expr = res.expr;
     invalidateFilter();
     return m_exprError;
 }

@@ -143,6 +143,10 @@ struct ProcessResolverConfig {
     bool containerAttribution = true;
     bool netnsScan = true;
     ResolverTuning tuning = balancedResolverTuning();
+    // The admin's explicit refresh overrides (0 = none), kept separately so a
+    // runtime eagerness change can re-apply them to the new preset.
+    int cacheRefreshOverrideMs = 0;
+    int netnsRefreshOverrideMs = 0;
 };
 
 // Per-process metadata that may be attached to a Connection.
@@ -236,6 +240,12 @@ public:
     // single relaxed int write is acceptable (a torn read of an int cadence
     // is benign — worst case one stale refresh interval). See AGENTS.md §4.
     virtual void setTuning(const ResolverTuning &) {}
+
+    // Whether anyone is currently using the results. While inactive (agent idle,
+    // or attribution hinted `off`) a resolver must stop its background work;
+    // lookups may still come in and may be answered from stale data. Resolvers
+    // that only work when asked can ignore this. Called on the main thread.
+    virtual void setActive(bool) {}
 
     // Demand-driven deep scan hook (v0.4 §5). The async deep-pass worker calls
     // this when a weakly-attributed top-talker flow has resisted the cheap

@@ -1,5 +1,6 @@
 #include "ConnectionsService.h"
 
+#include "FreshReply.h"
 #include <QDBusConnection>
 #include <QDBusConnectionInterface>
 #include <QDBusMessage>
@@ -76,19 +77,47 @@ ConnectionsService::ConnectionsService(ConnectionMonitor *monitor, QObject *pare
     : QObject(parent)
     , m_monitor(monitor)
 {
-    m_clock.start();
+    m_reply = new FreshReply([this] { return QVariant::fromValue(m_last); }, this);
     connect(m_monitor, &ConnectionMonitor::connectionsUpdated,
             this,      &ConnectionsService::onConnectionsUpdated);
     connect(m_monitor, &ConnectionMonitor::permissionDenied,
             this,      &ConnectionsService::onPermissionDenied);
     connect(m_monitor, &ConnectionMonitor::accountingUnavailable,
             this,      &ConnectionsService::onAccountingUnavailable);
+    connect(m_monitor, &ConnectionMonitor::accountingRestored,
+            this,      &ConnectionsService::onAccountingRestored);
 }
 
 dbus::ConnectionDtoList ConnectionsService::GetConnections()
 {
     if (m_idle) m_idle->noteActivity();
+    // Said once when it happened; this caller may not have been there.
+    if (!m_permissionDetail.isEmpty()) emit PermissionDenied(m_permissionDetail);
+    if (m_reply->defer(*this)) return {};
     return m_last;
+}
+
+void ConnectionsService::setIdleManager(IdleManager *idle)
+{
+    m_idle = idle;
+    if (!m_idle) return;
+    connect(m_idle, &IdleManager::cadenceChanged, this, [this](int ms) {
+        m_polling = ms > 0;
+        if (!m_polling) m_reply->setStale();
+        applyResolverActive();
+    });
+}
+
+backend::ResolverTuning
+ConnectionsService::tuningFor(backend::AttributionEagerness mode) const
+{
+    return backend::resolverTuningFor(mode, m_cacheOverrideMs, m_netnsOverrideMs);
+}
+
+void ConnectionsService::applyResolverActive()
+{
+    if (m_resolver)
+        m_resolver->setActive(m_polling && m_attributionOn);
 }
 
 void ConnectionsService::SetDesiredIntervalMs(uint intervalMs)
@@ -111,6 +140,7 @@ void ConnectionsService::setAttributionHintManager(AttributionHintManager *mgr)
 {
     m_attrHints = mgr;
     if (m_attrHints) {
+        m_deepForwarded = tuningFor(m_attrHints->effectiveMode()).deepDemandNetnsScan;
         connect(m_attrHints, &AttributionHintManager::effectiveModeChanged,
                 this,        &ConnectionsService::onEffectiveEagernessChanged);
     }
@@ -160,23 +190,21 @@ QString ConnectionsService::SetDesiredAttributionEagerness(const QString &mode)
 
 void ConnectionsService::onEffectiveEagernessChanged(backend::AttributionEagerness mode)
 {
-    // Re-tune the live resolver to the new effective cadence. We never tear
-    // down / rebuild the resolver at runtime (too heavy + racy across the
-    // worker threads): a runtime `off` hint just quiesces refresh via the
-    // off-preset cadences, whereas a config `eagerness=off` builds a
-    // NullResolver at startup. That asymmetry is intentional and documented
-    // (AGENTS.md §4): runtime-off is "stop refreshing", not "tear down".
-    if (m_resolver)
-        m_resolver->setTuning(backend::resolverTuningFor(mode));
-    // Off quiesces the deep pass too: clear pending work + suppress further
-    // refinements until a more-eager hint re-activates it. Balanced/eager
-    // re-tune the worker's budgets and re-enable enqueue.
+    // The resolver itself stays around: tearing it down at runtime would be
+    // heavy and racy across its threads. While off, nobody asks it anything
+    // and its background work is stopped. Its tuning is left alone then, since
+    // 0 in the off preset means "default", not "never".
+    const bool on = mode != backend::AttributionEagerness::Off;
+    m_attributionOn = on;
+    const auto tuning = tuningFor(mode);
+    m_deepForwarded = tuning.deepDemandNetnsScan;
+    m_deepTried.clear();
+    if (m_resolver && on)
+        m_resolver->setTuning(tuning);
+    applyResolverActive();
     if (m_deepWorker) {
-        m_deepWorker->setTuning(backend::resolverTuningFor(mode));
-        if (mode == backend::AttributionEagerness::Off)
-            m_deepWorker->setActive(false);
-        else
-            m_deepWorker->setActive(true);
+        if (on) m_deepWorker->setTuning(tuning);
+        m_deepWorker->setActive(on);
     }
     emit AttributionEagernessChanged(backend::eagernessToString(mode));
 }
@@ -244,8 +272,10 @@ bool ConnectionsService::callerMaySeeProcessFields(quint32 targetUid) const
     return false;
 }
 
-void ConnectionsService::onConnectionsUpdated(const QList<Connection> &conns)
+void ConnectionsService::onConnectionsUpdated(const QList<Connection> &conns, qint64 sampleMs)
 {
+    if (sampleMs < 0) sampleMs = backend::monotonicMs();
+    if (!conns.isEmpty()) m_permissionDetail.clear();
     // Cap the per-tick snapshot size. On a busy router the conntrack
     // table can hold 100 k+ flows; serialising that into a multi-MB DBus
     // message every tick costs both sides real CPU and memory (and m_last
@@ -292,7 +322,8 @@ void ConnectionsService::onConnectionsUpdated(const QList<Connection> &conns)
     // No-op when resolver is null or returns nothing useful. Socket PID
     // resolution is per-flow, but /proc enrichment and container/chain
     // lookups are memoised by PID in backend::attributeFlows.
-    backend::attributeFlows(kept, m_resolver, backend::AttributionOptions{m_wantContainerChain});
+    if (m_attributionOn)
+        backend::attributeFlows(kept, m_resolver, backend::AttributionOptions{m_wantContainerChain});
 
     // Explain each flow's attribution outcome (Resolved / Forwarded /
     // Orphaned / NoLocalSocket) once, server-side, reusing the same host
@@ -303,7 +334,7 @@ void ConnectionsService::onConnectionsUpdated(const QList<Connection> &conns)
             c, ctx.localAddrs, ctx.loopbackAddrs);
 
     m_last = dbus::toDtos(kept);
-    emit ConnectionsChanged(static_cast<qulonglong>(m_clock.elapsed()), m_last);
+    emit ConnectionsChanged(static_cast<qulonglong>(sampleMs), m_last);
 
     // Keep the Connection-typed mirror + key→row index so a later deep-pass
     // refinement can re-toDto() the patched flow and locate its row.
@@ -314,29 +345,44 @@ void ConnectionsService::onConnectionsUpdated(const QList<Connection> &conns)
     for (int i = 0; i < m_lastConns.size(); ++i)
         m_keyIndex.insert(backend::keyOf(m_lastConns[i]), i);
 
-    // Enqueue weakly-attributed flows for off-data-path refinement. A flow is
-    // "weak" when it has no PID yet but isn't a by-design no-owner case
-    // (forwarded/NAT). The worker retries it against the resolver as caches
-    // refresh; genuinely ownerless flows age out of its queue.
-    if (m_deepWorker) {
-        QList<backend::DeepAttributionRequest> reqs;
-        const auto nowMs = static_cast<quint64>(m_clock.elapsed());
-        for (const Connection &c : std::as_const(m_lastConns)) {
-            if (c.process.valid())
-                continue;
-            if (c.reason == AttributionReason::Forwarded)
-                continue; // no local process by design
-            reqs.append(backend::DeepAttributionRequest{
-                .key                = backend::keyOf(c),
-                .flow               = c,
-                .generation         = m_generation,
-                .monotonicMsQueued  = nowMs,
-                .wantContainerChain = m_wantContainerChain,
-            });
-        }
-        if (!reqs.isEmpty())
-            m_deepWorker->enqueue(reqs);
+    enqueueWeakFlows();
+    m_reply->setFresh();
+}
+
+// Flows without an owner yet go to the deep worker, which retries them off the
+// data path while caches refresh. Each flow gets one such round.
+void ConnectionsService::enqueueWeakFlows()
+{
+    if (!m_deepWorker || !m_attributionOn)
+        return;
+    QSet<backend::AttributionFlowKey> tried;
+    QList<backend::DeepAttributionRequest> reqs;
+    const auto nowMs = static_cast<quint64>(backend::monotonicMs());
+    for (const Connection &c : std::as_const(m_lastConns)) {
+        if (c.process.valid())
+            continue;
+        if (c.proto != L4Proto::Tcp && c.proto != L4Proto::Udp)
+            continue; // no resolver looks up anything else
+        // Not ours, so usually no local process by design. It may still belong
+        // to a container that hasn't been scanned yet, which is worth a look
+        // only when we may trigger scans.
+        if (c.reason == AttributionReason::Forwarded && !m_deepForwarded)
+            continue;
+        const auto key = backend::keyOf(c);
+        tried.insert(key);
+        if (m_deepTried.contains(key))
+            continue;
+        reqs.append(backend::DeepAttributionRequest{
+            .key                = key,
+            .flow               = c,
+            .generation         = m_generation,
+            .monotonicMsQueued  = nowMs,
+            .wantContainerChain = m_wantContainerChain,
+        });
     }
+    m_deepTried = std::move(tried);
+    if (!reqs.isEmpty())
+        m_deepWorker->enqueue(reqs);
 }
 
 void ConnectionsService::onDeepRefined(
@@ -377,12 +423,20 @@ void ConnectionsService::onDeepRefined(
     }
 
     if (!patched.isEmpty())
-        emit AttributionChanged(static_cast<qulonglong>(m_clock.elapsed()), patched);
+        emit AttributionChanged(static_cast<qulonglong>(backend::monotonicMs()), patched);
 }
 
 void ConnectionsService::onPermissionDenied(const QString &detail)
 {
+    m_permissionDetail = detail;
     emit PermissionDenied(detail);
+}
+
+void ConnectionsService::onAccountingRestored()
+{
+    if (m_accountingEnabled) return;
+    m_accountingEnabled = true;
+    emit AccountingChanged(true);
 }
 
 void ConnectionsService::onAccountingUnavailable(const QString &detail)

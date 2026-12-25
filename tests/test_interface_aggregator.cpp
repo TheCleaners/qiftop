@@ -43,6 +43,38 @@ private slots:
         QCOMPARE(agg.rowAt(1).current.name, QStringLiteral("lo"));
     }
 
+    // A container's traffic crosses its veth, the bridge and the card.
+    void totalsCountTrafficOnce()
+    {
+        const auto snapshot = [](quint64 n, bool cardUp) {
+            QList<InterfaceStats> l{mkIface("eth0", n, 0), mkIface("docker0", n, 0),
+                                    mkIface("veth1", n, 0), mkIface("lo", n, 0)};
+            for (auto &s : l) { s.isUp = true; s.operState = 6; }
+            l[0].type = QStringLiteral("ethernet"); l[0].operState = cardUp ? 6 : 2;
+            l[1].type = QStringLiteral("bridge");
+            l[2].type = QStringLiteral("veth");
+            l[3].type = QStringLiteral("loopback"); l[3].isLoopback = true;
+            return l;
+        };
+        InterfaceAggregator agg;
+        agg.updateStats(snapshot(0, true), 1000);
+        agg.updateStats(snapshot(1000, true), 2000);
+        QCOMPARE(agg.totals().rxRate, 1000.0);
+        // No card in use: whatever there is, except loopback.
+        agg.updateStats(snapshot(2000, false), 3000);
+        QCOMPARE(agg.totals().rxRate, 3000.0);
+    }
+
+    void cachedReplyIsNoBaseline()
+    {
+        InterfaceAggregator agg;
+        agg.updateStats({mkIface("eth0", 0, 0)}, qiftop::backend::kUnknownAge);
+        agg.updateStats({mkIface("eth0", 1'000'000'000, 0)}, 10'000);
+        QCOMPARE(agg.rowAt(0).rxRate, 0.0);
+        agg.updateStats({mkIface("eth0", 1'000'000'500, 0)}, 10'500);
+        QCOMPARE(agg.rowAt(0).rxRate, 1000.0);
+    }
+
     void secondSnapshotComputesPositiveRatesInPlace()
     {
         InterfaceAggregator agg;

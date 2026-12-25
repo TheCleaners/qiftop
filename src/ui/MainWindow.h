@@ -2,6 +2,7 @@
 
 #include <QMainWindow>
 
+#include "backend/SampleClock.h"
 #include "backend/ConnectionMonitor.h"
 #include "backend/NetworkMonitor.h"
 
@@ -75,9 +76,15 @@ public:
     // without scrolling the journal.
     void notifyAgentCadence(int intervalMs);
 
+signals:
+    // m_procDetails has a new entry for `pid`.
+    void processDetailsCached(qint32 pid);
+
 private slots:
-    void onStatsUpdated(const QList<InterfaceStats> &stats);
-    void onConnectionsUpdated(const QList<Connection> &conns);
+    void onStatsUpdated(const QList<InterfaceStats> &stats,
+                        qint64 sampleMs = qiftop::backend::kUnstamped);
+    void onConnectionsUpdated(const QList<Connection> &conns,
+                              qint64 sampleMs = qiftop::backend::kUnstamped);
     void onConnectionsAttributionRefined(const QList<Connection> &patch);
     void onSettingsChanged();
     void togglePaused(bool paused);
@@ -89,6 +96,7 @@ private slots:
     void quitFromTray();
     void onConnectionsPermissionDenied(const QString &detail);
     void onConnectionsAccountingUnavailable(const QString &detail);
+    void onBackendAvailableChanged(bool available);
     void relaunchAsAdmin();
     void onConnFilterTextChanged(const QString &text);
     void applyConnFilterExpr();
@@ -143,8 +151,14 @@ private:
     // selected rows, or via copyTextForFlow() for connections.
     void copyTableSelectionToClipboard(QAbstractItemView *view);
     // Sets the Connections filter expression to one isolating (or
-    // excluding) the peer at the row under `pos` in m_connView.
-    void filterByConnectionRow(const QPoint &pos, bool exclude);
+    // excluding) flows of `peer`.
+    void filterByPeer(const QString &peer, bool exclude);
+    // ConnectionModel row behind an index of m_connView; -1 for groups.
+    [[nodiscard]] int connSourceRow(const QModelIndex &viewIdx) const;
+    void showConnectionDetails(int row);
+
+    enum class BannerKind { None, Accounting, Permission };
+    void showBanner(BannerKind kind, const QString &text);
 
 protected:
     void closeEvent(QCloseEvent *event) override;
@@ -192,6 +206,8 @@ protected:
     ConnectionFlowDelegate *m_connFlowDelegate = nullptr;
     QFrame                *m_connBanner    = nullptr; // shown on EPERM
     QLabel                *m_connBannerLbl = nullptr;
+    class QPushButton     *m_connBannerRelaunchBtn = nullptr;
+    BannerKind             m_bannerKind = BannerKind::None;
     // Shared "filter connections by interface" menu. Owned by the window;
     // installed both as a popup on a toolbar QToolButton (visible only on
     // the Connections tab) and as a submenu under View → "Show
@@ -211,9 +227,10 @@ protected:
     QAction               *m_connViewModeMenuAct       = nullptr; // QAction wrapping the submenu
     class QActionGroup    *m_connViewModeGroup         = nullptr;
     class QLineEdit       *m_connFilterEdit            = nullptr;
-    QAction               *m_connFilterToolbarAct      = nullptr;
-    QAction               *m_connFilterSepAct          = nullptr;
-    QAction               *m_connFilterSpacerAct       = nullptr;
+    QString                m_savedFilterExpr;          // as in Settings
+    bool                   m_filterErrorShown = false; // in the status bar
+    // What the interface menu was last built from: names, checked names.
+    QPair<QStringList, QStringList> m_ifaceMenuSignature;
     class QFrame          *m_filterHelpPopup           = nullptr;
     QTimer                *m_connFilterDebounce        = nullptr;
     QWidget               *m_connTab                   = nullptr; // for tab-change detection

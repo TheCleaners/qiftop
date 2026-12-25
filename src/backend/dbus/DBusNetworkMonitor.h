@@ -4,6 +4,8 @@
 
 #include <QDBusMessage>
 
+class QDBusServiceWatcher;
+
 namespace qiftop::backend::dbus_client {
 
 // Client-side NetworkMonitor implementation that consumes the
@@ -42,13 +44,19 @@ private slots:
     void onAgentCadenceChanged(const QDBusMessage &msg);
 
 private:
+    void onAgentOwnerChanged(bool present);
     void requestInitialSnapshot();
     void sendDesiredIntervalAsync(int ms);
+    void setAvailable(bool available);
 
     bool m_useSessionBus = false;
     bool m_started       = false;
     int  m_desiredMs     = 0; // last hint we sent (also acts as heartbeat value)
     QStringList m_caps;       // agent's merged Capabilities list (seeded by main)
+    QDBusServiceWatcher *m_watcher = nullptr;
+    bool m_gotSignal = false;   // since start()
+    bool m_available = true;    // as last announced
+    bool m_ownerGone = false;   // nobody holds the agent's bus name
 };
 
 } // namespace qiftop::backend::dbus_client

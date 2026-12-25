@@ -1,9 +1,10 @@
 #pragma once
 
 #include <QDBusContext>
-#include <QElapsedTimer>
 #include <QHash>
+#include <QSet>
 #include <QObject>
+#include "backend/ProcessResolver.h"
 #include "Config.h"
 #include "backend/DeepAttribution.h"
 #include "dbus/Types.h"
@@ -16,6 +17,7 @@ namespace qiftop::backend { class DeepAttributionWorker; }
 namespace qiftop::agent {
 
 class IdleManager;
+class FreshReply;
 class AttributionHintManager;
 
 // Implements the org.qiftop.NetworkAgent1.Connections DBus interface on the
@@ -42,7 +44,15 @@ public:
     // "balanced" when no hint manager is wired (e.g. bare unit tests).
     [[nodiscard]] QString attributionEagerness() const;
 
-    void setIdleManager(IdleManager *idle) { m_idle = idle; }
+    void setIdleManager(IdleManager *idle);
+
+    // The admin's explicit refresh intervals (0 = none). They outrank the
+    // presets that runtime eagerness changes switch between.
+    void setRefreshOverrides(int cacheMs, int netnsMs)
+    {
+        m_cacheOverrideMs = cacheMs;
+        m_netnsOverrideMs = netnsMs;
+    }
 
     // Wire in the attribution eagerness hint manager. When set, the
     // SetDesiredAttributionEagerness method records hints here, the
@@ -121,9 +131,10 @@ signals:
                                          qiftop::dbus::ConnectionDtoList conns);
 
 private slots:
-    void onConnectionsUpdated(const QList<Connection> &conns);
+    void onConnectionsUpdated(const QList<Connection> &conns, qint64 sampleMs);
     void onPermissionDenied(const QString &detail);
     void onAccountingUnavailable(const QString &detail);
+    void onAccountingRestored();
     // Mirror the hint manager's effective-mode transition onto the wire:
     // emit AttributionEagernessChanged + re-tune the wired resolver.
     void onEffectiveEagernessChanged(qiftop::backend::AttributionEagerness mode);
@@ -137,6 +148,9 @@ private:
     // (exe/cwd/cmdline): caller is root or owns the target PID. Fails safe
     // (false) when the caller uid can't be established. In-process callers
     // (no D-Bus context) are the agent itself and always allowed.
+    [[nodiscard]] backend::ResolverTuning tuningFor(backend::AttributionEagerness mode) const;
+    void applyResolverActive();
+    void enqueueWeakFlows();
     [[nodiscard]] bool callerMaySeeProcessFields(quint32 targetUid) const;
 
     ConnectionMonitor       *m_monitor = nullptr;
@@ -152,9 +166,18 @@ private:
     // flow key to its row index in both lists.
     QList<Connection>                        m_lastConns;
     QHash<backend::AttributionFlowKey, int>  m_keyIndex;
+    // Weak flows that already had their round in the deep worker. Retrying them
+    // every snapshot would never end for flows that have no owner to find.
+    QSet<backend::AttributionFlowKey>        m_deepTried;
+    bool                     m_attributionOn = true;    // effective mode isn't `off`
+    bool                     m_polling = true;
+    bool                     m_deepForwarded = false;
+    int                      m_cacheOverrideMs = 0;
+    int                      m_netnsOverrideMs = 0;
     quint64                  m_generation = 0;   // bumped per emitted snapshot
     bool                     m_accountingEnabled = true;
-    QElapsedTimer            m_clock;       // started in ctor; drives snapshot timestamps
+    QString                  m_permissionDetail;   // set while denied
+    FreshReply *m_reply = nullptr;
 };
 
 } // namespace qiftop::agent

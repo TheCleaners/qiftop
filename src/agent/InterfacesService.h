@@ -1,7 +1,6 @@
 #pragma once
 
 #include <QDBusContext>
-#include <QElapsedTimer>
 #include <QObject>
 #include <QStringList>
 #include "dbus/Types.h"
@@ -13,6 +12,7 @@ namespace qiftop::backend { class ProcessResolver; }
 namespace qiftop::agent {
 
 class IdleManager;
+class FreshReply;
 
 // Implements the org.qiftop.NetworkAgent1.Interfaces DBus interface on the
 // system bus. Wraps the platform NetworkMonitor (currently NetlinkMonitor on
@@ -81,7 +81,7 @@ signals:
     Q_SCRIPTABLE void CadenceChanged(uint intervalMs);
 
 private slots:
-    void onStatsUpdated(const QList<InterfaceStats> &stats);
+    void onStatsUpdated(const QList<InterfaceStats> &stats, qint64 sampleMs);
     void onCadenceChanged(int ms);
 
 private:
@@ -90,7 +90,7 @@ private:
     backend::ProcessResolver    *m_resolver = nullptr;
     bool                         m_asyncRefinement = false;
     dbus::InterfaceStatsDtoList  m_last;
-    QElapsedTimer                m_clock;        // started in ctor; drives snapshot timestamps
+    FreshReply *m_reply = nullptr;
 };
 
 } // namespace qiftop::agent

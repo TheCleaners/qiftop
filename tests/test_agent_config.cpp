@@ -65,6 +65,20 @@ class TestAgentConfig : public QObject {
     Q_OBJECT
 
 private slots:
+    // A typo must not be read as 0, which means "disabled" for some keys.
+    void nonNumericValuesKeepDefaults()
+    {
+        TestDir dir;
+        const auto cfg = qiftop::agent::loadIdleConfig(writeConf(dir,
+            "[poll]\nbase_interval_ms=1s\n"
+            "[idle]\ntimeout_secs=never\nschedule=x:2000,45:y,60:0\n"));
+        const qiftop::agent::IdleManager::Config def;
+        QCOMPARE(cfg.activeIntervalMs, def.activeIntervalMs);
+        QCOMPARE(cfg.idleTimeoutMs,    def.idleTimeoutMs);
+        QCOMPARE(cfg.activeWindowMs,   def.activeWindowMs);
+        QCOMPARE(cfg.slow2IntervalMs,  def.slow2IntervalMs);
+    }
+
     void missingFileReturnsDefaults()
     {
         // No file present at the path — must NOT throw, must NOT touch

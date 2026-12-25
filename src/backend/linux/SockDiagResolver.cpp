@@ -7,6 +7,7 @@
 
 #include <QFile>
 
+#include <algorithm>
 #include <array>
 #include <optional>
 
@@ -29,6 +30,19 @@ namespace {
 constexpr int kDefaultCacheTtlMs = 1000;
 constexpr int kMinCacheTtlMs = 100;
 
+// Any local user can open (or dup) huge numbers of fds. Bound what one walk
+// visits, per process so a single hog can't use up everyone else's share.
+constexpr int    kMaxFdsPerPid  = 65536;
+constexpr qint64 kMaxFdsPerWalk = 512 * 1024;
+
+// When a refresh that took `costMs` may run again. Counted from its END: this
+// is called per flow, so a refresh slower than the TTL would otherwise be due
+// again at once, for every single flow. The multiple caps the duty cycle.
+constexpr qint64 nextRefreshAt(qint64 endMs, qint64 costMs, int ttlMs) noexcept
+{
+    return endMs + std::max<qint64>(ttlMs, 5 * costMs);
+}
+
 constexpr int safeCacheTtlMs(int raw) noexcept
 {
     if (raw <= 0) return kDefaultCacheTtlMs;
@@ -39,31 +53,12 @@ using sockdiag::makeFlowKey;
 // Local alias for the historical call site name.
 inline auto &makeKey = makeFlowKey;
 
-// Parse /proc/<pid>/status — extract Name (first token, comm) and Uid
-// (real uid, first of 4 fields). Returns false on any I/O error.
-bool readProcStatus(qint32 pid, QString &comm, quint32 &uid)
-{
-    QFile f(QStringLiteral("/proc/%1/status").arg(pid));
-    if (!f.open(QIODevice::ReadOnly)) return false;
-    // /proc/<pid>/status is typically <4 KiB.
-    const QByteArray data = f.read(4096);
-    for (const auto &line : data.split('\n')) {
-        if (line.startsWith("Name:")) {
-            comm = QString::fromUtf8(line.mid(5).trimmed());
-        } else if (line.startsWith("Uid:")) {
-            const auto parts = QByteArray(line.mid(4)).simplified().split(' ');
-            if (!parts.isEmpty()) uid = parts.first().toUInt();
-        }
-    }
-    return true;
-}
-
 } // namespace
 
 struct SockDiagResolver::Impl {
     int           nlFd = -1;
     QElapsedTimer clock;
-    qint64        lastDumpMs = -1;
+    qint64        nextDumpMs = 0;     // clock.elapsed() at which a refresh is due
     int           cacheTtlMs = kDefaultCacheTtlMs;
 
     std::mutex                  mu;
@@ -75,7 +70,7 @@ struct SockDiagResolver::Impl {
     struct PidStamp { qint32 pid; quint64 startTime; };
     QHash<quint64, PidStamp>    inodeToPid;
     QHash<qint32, quint64>      pidToStartTime;
-    qint64                      lastProcWalkMs = -1;
+    qint64                      nextProcWalkMs = 0;
     bool                        ready = false;
     bool                        warnedAboutEacces = false;
     bool                        warnedAboutCap = false;
@@ -130,13 +125,15 @@ struct SockDiagResolver::Impl {
         int readlinkOk = 0;
         int readlinkEacces = 0;
         bool capped = false;
+        qint64 fdsSeen = 0;
         while (auto *de = ::readdir(procDir)) {
             // M9: hard cap — a malicious fd flood (millions of socket
             // fds) must not stall or OOM the root agent. Stop the walk
             // at the cap; the maps are rebuilt from scratch next TTL,
             // so this is the bounded-cache discipline of AGENTS.md §8a
             // rule 8 applied to a per-tick map.
-            if (inodeToPid.size() >= sockdiag::kMaxSocketEntries) {
+            if (inodeToPid.size() >= sockdiag::kMaxSocketEntries
+                || fdsSeen >= kMaxFdsPerWalk) {
                 capped = true;
                 break;
             }
@@ -157,8 +154,14 @@ struct SockDiagResolver::Impl {
             // threads, socket-less daemons) own none, and reading their
             // /proc/<pid>/stat was pure waste on every refresh.
             std::optional<quint64> startTime;
+            int fdsOfPid = 0;
             while (auto *fde = ::readdir(fdDir)) {
                 if (fde->d_name[0] == '.') continue;
+                ++fdsSeen;
+                if (++fdsOfPid > kMaxFdsPerPid) {
+                    capped = true;
+                    break;
+                }
                 char linkPath[96];
                 std::snprintf(linkPath, sizeof(linkPath),
                               "/proc/%ld/fd/%s", pid, fde->d_name);
@@ -191,10 +194,12 @@ struct SockDiagResolver::Impl {
         }
         ::closedir(procDir);
         if (capped && !warnedAboutCap) {
-            qWarning("SockDiagResolver: /proc fd walk hit the %d-socket "
-                     "cap; flows owned by unwalked processes will report "
-                     "pid=0 this tick (warning once; suppressing repeats).",
-                     sockdiag::kMaxSocketEntries);
+            qWarning("SockDiagResolver: /proc fd walk hit a cap (%d sockets, "
+                     "%d fds per process, %lld fds in total); flows owned by "
+                     "unwalked fds will report pid=0 (warning once; "
+                     "suppressing repeats).",
+                     sockdiag::kMaxSocketEntries, kMaxFdsPerPid,
+                     static_cast<long long>(kMaxFdsPerWalk));
             warnedAboutCap = true;
         }
         if (!warnedAboutEacces && readlinkOk == 0 && readlinkEacces > 0) {
@@ -216,13 +221,16 @@ struct SockDiagResolver::Impl {
     void maybeRefresh()
     {
         const qint64 now = clock.elapsed();
-        if (lastDumpMs < 0 || now - lastDumpMs >= cacheTtlMs) {
+        if (now >= nextDumpMs) {
             refreshSocketTable();
-            lastDumpMs = now;
+            const qint64 end = clock.elapsed();
+            nextDumpMs = nextRefreshAt(end, end - now, cacheTtlMs);
         }
-        if (lastProcWalkMs < 0 || now - lastProcWalkMs >= cacheTtlMs) {
+        if (now >= nextProcWalkMs) {
+            const qint64 start = clock.elapsed();
             refreshProcWalk();
-            lastProcWalkMs = now;
+            const qint64 end = clock.elapsed();
+            nextProcWalkMs = nextRefreshAt(end, end - start, cacheTtlMs);
         }
     }
 };
@@ -241,6 +249,10 @@ void SockDiagResolver::setTuning(const ResolverTuning &tuning)
     // hint can't turn this into a /proc blender either.
     std::scoped_lock lock(m_d->mu);
     m_d->cacheTtlMs = safeCacheTtlMs(tuning.cacheRefreshMs);
+    // A shorter TTL takes effect now, not after the old one runs out.
+    const qint64 soonest = m_d->clock.elapsed() + m_d->cacheTtlMs;
+    m_d->nextDumpMs     = std::min(m_d->nextDumpMs, soonest);
+    m_d->nextProcWalkMs = std::min(m_d->nextProcWalkMs, soonest);
 }
 
 SockDiagResolver::~SockDiagResolver()
@@ -262,8 +274,8 @@ bool SockDiagResolver::initialize()
         return false;
     }
     m_d->ready      = true;
-    // Leave lastDumpMs at its sentinel so the first resolvePid() call
-    // triggers a fresh dump. The probe dump above only loaded TCPv4 and
+    // nextDumpMs is still 0, so the first resolvePid() call triggers a
+    // fresh dump. The probe dump above only loaded TCPv4 and
     // is meant strictly for capability detection.
     m_d->keyToInode.clear();
     qCInfo(lcVerbose) << "SockDiagResolver: ready (probe ok)";
@@ -294,15 +306,16 @@ qint32 SockDiagResolver::resolvePid(const Connection &flow)
     // excluded from the local fallback: listener collisions are common and
     // live TCP flows should have a full tuple. The host dump and the flow's
     // ifIndex share the host netns, so device-scoped keys apply here.
+    const Endpoint &local  = flow.socketLocal();
+    const Endpoint &remote = flow.socketRemote();
     quint64 inode = sockdiag::kAmbiguousLocalInode;
     if (const auto it = m_d->keyToInode.constFind(
-            makeKey(proto, flow.local.address, flow.local.port,
-                    flow.remote.address, flow.remote.port));
+            makeKey(proto, local.address, local.port, remote.address, remote.port));
         it != m_d->keyToInode.constEnd()) {
         inode = *it;
     } else if (proto == IPPROTO_UDP) {
-        inode = sockdiag::lookupLocalInode(m_d->keyToInode, proto, flow.local.address,
-                                           flow.local.port, flow.ifIndex);
+        inode = sockdiag::lookupLocalInode(m_d->keyToInode, proto, local.address,
+                                           local.port, flow.ifIndex);
     }
     if (sockdiag::isAmbiguousLocalInode(inode)) return 0;
     auto itPid = m_d->inodeToPid.constFind(inode);
@@ -340,7 +353,7 @@ std::optional<ProcessInfo> SockDiagResolver::enrichPid(qint32 pid)
 
     ProcessInfo info;
     info.pid = pid;
-    readProcStatus(info.pid, info.comm, info.uid);
+    procsnap::readProcStatus(info.pid, info.comm, info.uid);
     // cmdline / exe are deliberately NOT read here. This runs per pid on
     // every tick, while those fields never ride the wire (toDto drops them)
     // and no consumer reads ProcessInfo::cmdline/exe — UIs fetch them on

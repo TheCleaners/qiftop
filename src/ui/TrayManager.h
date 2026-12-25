@@ -1,10 +1,9 @@
 #pragma once
 
-#include <QElapsedTimer>
-#include <QHash>
 #include <QObject>
 #include <QStringList>
 
+#include "aggregate/InterfaceAggregator.h"
 #include "backend/NetworkMonitor.h"
 
 class QAction;
@@ -31,10 +30,14 @@ public:
     // Reflects the current Pause state to the tray context menu.
     void setPaused(bool paused);
 
+    // Whole-host rates of the last snapshot; also shown in the status bar.
+    [[nodiscard]] const qiftop::aggregate::InterfaceAggregator &rates() const { return m_rates; }
+
 public slots:
     // Consume the same stat snapshots the model receives; computes per-tick
     // rates and refreshes the tooltip.
-    void onStatsUpdated(const QList<InterfaceStats> &stats);
+    void onStatsUpdated(const QList<InterfaceStats> &stats,
+                        qint64 sampleMs = qiftop::backend::kUnstamped);
 
 signals:
     // Triggered by left-click / DoubleClick / "Show window" menu entry.
@@ -48,7 +51,7 @@ private slots:
     void onActivated(int reason); // QSystemTrayIcon::ActivationReason
 
 private:
-    void rebuildTooltip(const QList<InterfaceStats> &stats);
+    void rebuildTooltip();
 
     Settings        *m_settings = nullptr;
     QSystemTrayIcon *m_icon     = nullptr;
@@ -57,9 +60,5 @@ private:
     QAction         *m_pauseAction = nullptr;
     QAction         *m_quitAction  = nullptr;
 
-    // Previous-sample byte counters per interface, plus a per-source elapsed
-    // timer for rate computation independent of the model.
-    QHash<QString, InterfaceStats> m_prev;
-    QElapsedTimer                  m_elapsed;
-    qint64                         m_lastElapsedMs = 0;
+    qiftop::aggregate::InterfaceAggregator m_rates;
 };

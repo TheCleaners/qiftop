@@ -69,6 +69,34 @@ elapsed < \fIw1\fR uses
 The third interval is the "paused" sentinel and is ignored; \fIw3\fR
 should match
 .BR timeout_secs .
+.SH "SECTION [attribution]"
+How hard the agent works to find the process and container behind each flow.
+Read once at startup; clients can change the eagerness at runtime unless it is
+.BR off .
+.TP
+.BI eagerness= mode
+.B balanced
+(default),
+.B eager
+(fresher results for more CPU) or
+.B off
+(no attribution at all; clients cannot re\-enable it).
+.TP
+.BI process= bool ", container=" bool ", netns=" bool
+Switch off single layers. Without
+.B process
+the other two do nothing. Default
+.BR true .
+.TP
+.BI cache_refresh_ms= N
+How often sockets and processes are looked up again, 100\-60000;
+.B 0
+(default) uses the eagerness preset.
+.TP
+.BI netns_refresh_ms= N
+How often other network namespaces (containers) are scanned, 250\-300000;
+.B 0
+(default) uses the eagerness preset.
 .SH "SECTION [process_details]"
 Controls who may read the
 .B privileged

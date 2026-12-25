@@ -38,9 +38,12 @@ rather than blocking the scheduler.
 .SH OPTIONS
 .TP
 .BI \-\-warning " rate"
-Warning threshold (required). Accepts bytes per second with an optional IEC
-suffix:
-.BR K / Ki ", " M / Mi ", " G / Gi
+Warning threshold (required). Accepts bytes per second with an optional
+decimal
+.RB ( K ", " M ", " G ", " T )
+or binary
+.RB ( Ki ", " Mi ", " Gi ", " Ti )
+suffix
 (e.g.
 .BR 50Mi ).
 .TP
@@ -74,7 +77,13 @@ bus instead of the system bus (development/testing).
 .BI \-\-timeout " seconds"
 Maximum time to wait for live data before returning
 .B UNKNOWN
-(default 10).
+(default 5).
+.TP
+.BR \-h ", " \-\-help
+Show the options.
+.TP
+.BR \-V ", " \-\-version
+Show the version.
 .TP
 .BI \-\-interval\-ms " ms"
 Agent poll cadence to request while sampling (default 1000).

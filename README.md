@@ -14,6 +14,8 @@ points.
 
 - **`qiftop`** — the Qt 6 desktop GUI.
 - **`nqiftop`** — an ncurses terminal UI for SSH and headless machines.
+- **`check_qiftop`** (package `qiftop-monitoring-plugin`) — a Nagios/Icinga
+  plugin that alerts on interface or filtered flow rates.
 - **`qiftop-agent`** — a privileged DBus daemon that collects network data and
   serves unprivileged clients.
 - **`libqiftop`** — a Widgets-free shared Qt library (`qiftop::qiftop`) for
@@ -43,7 +45,7 @@ settings panel and live theme switching](https://github.com/TheCleaners/qiftop/r
 - **Grouped Connections views** in the GUI and TUI: flat/off, by interface, by
   process or by container; group rows aggregate child rates and totals.
 - **Powerful filters** shared by GUI, TUI and libqiftop:
-  `proto:tcp and dport=443`, `iface:wlp* and rate>1Mi`, `comm=postgres`,
+  `proto:tcp and dport=443`, `iface:wlp and rate>1Mi`, `comm=postgres`,
   `container:nginx`, `chain_has:kubernetes`, `reason:forwarded`, `pid=0`, with
   boolean operators, numeric comparisons, byte suffixes and regex.
 - **Live visual gauges** with direction tinting, sensible UDP peer grouping and
@@ -129,6 +131,8 @@ consumers/examples:
 ```sh
 sudo dnf install nqiftop qiftop-devel
 ```
+
+The Nagios/Icinga plugin is `qiftop-monitoring-plugin` on both.
 
 The repositories are signed with the qiftop package signing key (fingerprint
 `7AC658ABFADD1AAF6E0EDA6F6DD33D47032BD42D`).

@@ -8,7 +8,7 @@ namespace {
 
 double byteRate(quint64 current, quint64 previous, double deltaSecs)
 {
-    return current >= previous
+    return current >= previous && deltaSecs > 0.0
         ? static_cast<double>(current - previous) / deltaSecs
         : 0.0;
 }
@@ -21,12 +21,28 @@ InterfaceAggregator::InterfaceAggregator(QObject *parent)
     m_elapsed.start();
 }
 
-void InterfaceAggregator::updateStats(QList<InterfaceStats> stats)
+InterfaceAggregator::Totals InterfaceAggregator::totals() const
 {
-    const qint64 nowMs     = m_elapsed.elapsed();
-    const qint64 deltaMs   = nowMs - m_lastElapsedMs;
-    m_lastElapsedMs        = nowMs;
-    const double deltaSecs = deltaMs > 0 ? deltaMs / 1000.0 : 1.0;
+    const auto isCard = [](const Row &r) {
+        constexpr int kOperUnknown = 0, kOperUp = 6; // RFC 2863
+        return r.current.type == QLatin1String("ethernet") && r.current.isUp
+               && (r.current.operState == kOperUp || r.current.operState == kOperUnknown);
+    };
+    const bool haveCard = std::ranges::any_of(m_rows, isCard);
+    Totals t;
+    for (const Row &r : m_rows) {
+        if (haveCard ? !isCard(r) : r.current.isLoopback)
+            continue;
+        t.rxRate += r.rxRate;
+        t.txRate += r.txRate;
+    }
+    return t;
+}
+
+void InterfaceAggregator::updateStats(QList<InterfaceStats> stats, qint64 sampleMs)
+{
+    const double deltaSecs = m_clock.advance(sampleMs, m_elapsed.elapsed()) / 1000.0;
+    m_hasRates = deltaSecs > 0.0;
 
     // Sort by name for deterministic row order; a sort proxy / the TUI can
     // re-sort on top.

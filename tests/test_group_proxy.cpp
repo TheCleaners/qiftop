@@ -5,6 +5,8 @@
 // values via the ConnectionRole — no Qt Widgets, no real
 // ConnectionModel needed.
 
+#include <QSortFilterProxyModel>
+#include <QStandardItemModel>
 #include <QAbstractTableModel>
 #include <QSignalSpy>
 #include <QSortFilterProxyModel>
@@ -229,6 +231,47 @@ private slots:
         QCOMPARE(p.rowCount(), 3);  // docker, podman, host
     }
 
+    // The view keeps expansion and selection as persistent indexes; those of
+    // a group's children must survive another group's disappearance.
+    void childIndexesSurviveRemovalOfAnEarlierGroup()
+    {
+        StubFlows src;
+        src.replace({mk("eth0", "", "", 1, "a"), mk("wlan0", "", "", 2, "b"),
+                     mk("wlan0", "", "", 3, "c")});
+        ConnectionGroupProxy p;
+        p.setSourceModel(&src);
+        p.setViewMode(Settings::ConnectionViewMode::ByInterface);
+        const QPersistentModelIndex child(p.index(1, 0, p.index(1, 0)));
+        QCOMPARE(child.data(ConnectionModel::ConnectionRole).value<Connection>().process.pid, 3);
+        src.removeAt(0);
+        QCOMPARE(p.rowCount(), 1);
+        QVERIFY(child.isValid());
+        QCOMPARE(child.data(ConnectionModel::ConnectionRole).value<Connection>().process.pid, 3);
+        QCOMPARE(child.parent(), p.index(0, 0));
+    }
+
+    void valueChangesResortChildrenAndKeepTies()
+    {
+        StubFlows src;
+        src.replace({mk("eth0", "", "", 1, "a", 0), mk("eth0", "", "", 2, "b", 0),
+                     mk("eth0", "", "", 3, "c", 0)});
+        ConnectionGroupProxy p;
+        p.setSourceModel(&src);
+        p.setViewMode(Settings::ConnectionViewMode::ByInterface);
+        p.sort(static_cast<int>(ConnectionModel::Column::RxRate), Qt::DescendingOrder);
+        const auto pids = [&p] {
+            QList<int> l;
+            for (int i = 0; i < p.rowCount(p.index(0, 0)); ++i)
+                l << p.index(i, 0, p.index(0, 0)).data(ConnectionModel::ConnectionRole)
+                         .value<Connection>().process.pid;
+            return l;
+        };
+        QCOMPARE(pids(), (QList<int>{1, 2, 3}));
+        src.setRow(2, mk("eth0", "", "", 3, "c", 900), {ConnectionModel::SortRole});
+        QCOMPARE(p.index(0, 0).data(ConnectionModel::RxRateRole).toDouble(), 900.0);
+        QTRY_COMPARE(pids(), (QList<int>{3, 1, 2}));
+    }
+
     void aggregateRatesSum()
     {
         StubFlows src;
@@ -415,6 +458,11 @@ private slots:
         QCOMPARE(byKind.value(QStringLiteral("pid")),     QStringLiteral("pid 4242"));
         QVERIFY(byKind.value(QStringLiteral("user")).contains(QStringLiteral("uid 0")));
         QVERIFY(byKind.value(QStringLiteral("count")).contains(QStringLiteral("2 flows")));
+        // The pid isn't said twice; without the details the label has it.
+        QCOMPARE(p.index(0, 0).data().toString(), QStringLiteral("chrome  [2]"));
+        p.setShowGroupDetails(false);
+        QCOMPARE(p.index(0, 0).data().toString(), QStringLiteral("chrome  [pid 4242]  [2]"));
+        p.setShowGroupDetails(true);
 
         // Flow rows (children) must NOT carry chips — only group headers.
         const QModelIndex grp = p.index(0, 0);
@@ -887,6 +935,31 @@ private slots:
     // tooltip builder must escape every dynamic field and wrap the
     // result in <qt>…</qt> so injected markup displays as text instead
     // of being interpreted (remote <img> loads, spoofed content).
+    // The filter proxy re-sorts by itself as rates change. The selection (a
+    // persistent index in the view) must follow its flow, not the row number.
+    void flatSelectionFollowsFlowAcrossDynamicResort()
+    {
+        QStandardItemModel src(3, 1);
+        for (int r = 0; r < 3; ++r)
+            src.setItem(r, new QStandardItem);
+        for (int r = 0; r < 3; ++r)
+            src.item(r)->setData(r, Qt::DisplayRole);
+        QSortFilterProxyModel sorted;
+        sorted.setSourceModel(&src);
+        ConnectionGroupProxy p;
+        p.setSourceModel(&sorted);
+        p.sort(0, Qt::DescendingOrder);            // 2, 1, 0
+
+        const QPersistentModelIndex top(p.index(0, 0));
+        const QPersistentModelIndex last(p.index(2, 0));
+        QCOMPARE(top.data().toInt(), 2);
+        src.item(0)->setData(9, Qt::DisplayRole);  // 0 becomes 9: now first
+        QCOMPARE(last.row(), 0);
+        QCOMPARE(last.data().toInt(), 9);
+        QCOMPARE(top.row(), 1);
+        QCOMPARE(top.data().toInt(), 2);
+    }
+
     void groupTooltipEscapesAttackerControlledFields()
     {
         // --- ByProcess: hostile comm + hostile on-demand details ---

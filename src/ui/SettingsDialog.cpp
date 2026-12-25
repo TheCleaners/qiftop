@@ -1,4 +1,5 @@
 #include "SettingsDialog.h"
+#include "Contrast.h"
 #include "GuiTheme.h"
 #include "config/Settings.h"
 
@@ -40,14 +41,7 @@ QWidget *makeFormTab(QFormLayout *&form)
 // muddy mid-tones, so the hex label always stands out against its swatch.
 QColor contrastText(const QColor &bg)
 {
-    const auto lin = [](int c) {
-        const double s = c / 255.0;
-        return s <= 0.03928 ? s / 12.92 : std::pow((s + 0.055) / 1.055, 2.4);
-    };
-    const double luminance = 0.2126 * lin(bg.red())
-                           + 0.7152 * lin(bg.green())
-                           + 0.0722 * lin(bg.blue());
-    return luminance > 0.179 ? QColor(Qt::black) : QColor(Qt::white);
+    return qiftop::ui::luminance(bg) > 0.179 ? QColor(Qt::black) : QColor(Qt::white);
 }
 } // namespace
 
@@ -382,6 +376,7 @@ SettingsDialog::SettingsDialog(Settings *settings,
 
     m_startOnLoginBox = new QCheckBox(tr("Start on login (silently into tray)"));
     m_startOnLoginBox->setChecked(m_settings->startOnLogin());
+    m_startOnLoginBox->setEnabled(m_settings->canPersist());
     m_startOnLoginBox->setToolTip(tr(
         "Installs an XDG autostart entry under ~/.config/autostart/. "
         "Launches qiftop with --tray at desktop login so it comes up "

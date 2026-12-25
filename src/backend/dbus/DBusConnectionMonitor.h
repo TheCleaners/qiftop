@@ -31,16 +31,20 @@ private slots:
     void onConnectionsChanged(const QDBusMessage &msg);
     void onAttributionChanged(const QDBusMessage &msg);
     void onPermissionDenied(const QString &detail);
+    void onAccountingChanged(bool enabled);
     void onAttributionEagernessChanged(const QString &mode);
 
 private:
     void requestInitialSnapshot();
+    void requestAccountingState();
     void sendDesiredIntervalAsync(int ms);
 
     bool m_useSessionBus = false;
     bool m_started       = false;
     int  m_desiredMs     = 0;
     QString m_desiredEagerness;   // last requested eagerness (re-asserted on start)
+    bool m_accountingOk = true;
+    bool m_gotSignal = false;   // since start()
 };
 
 } // namespace qiftop::backend::dbus_client

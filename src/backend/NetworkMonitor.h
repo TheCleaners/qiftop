@@ -1,5 +1,7 @@
 #pragma once
 
+#include "SampleClock.h"
+
 #include <QList>
 #include <QObject>
 #include <QString>
@@ -75,5 +77,9 @@ public:
 
 signals:
     // Emitted (from worker thread, queued) at each polling interval.
-    void statsUpdated(QList<InterfaceStats> stats);
+    // `sampleMs`: when the counters were read, see SampleClock.h.
+    void statsUpdated(QList<InterfaceStats> stats,
+                      qint64 sampleMs = qiftop::backend::kUnstamped);
+    // The source stopped answering (agent gone), or is back.
+    void availableChanged(bool available);
 };

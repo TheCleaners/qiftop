@@ -24,7 +24,7 @@ public slots:
     void setPollIntervalMs(int ms);
 
 signals:
-    void statsUpdated(QList<InterfaceStats> stats);
+    void statsUpdated(QList<InterfaceStats> stats, qint64 sampleMs);
 
 private slots:
     void poll();
@@ -34,4 +34,6 @@ private:
     nl_cache *m_linkCache = nullptr;
     nl_cache *m_addrCache = nullptr;
     QTimer   *m_timer     = nullptr;
+    qint64    m_lastPollMs = 0;
+    bool      m_pollQueued = false;
 };

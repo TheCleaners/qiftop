@@ -50,6 +50,11 @@ public:
         for (auto &c : m_children) c->setTuning(tuning);
     }
 
+    void setActive(bool active) override
+    {
+        for (auto &c : m_children) c->setActive(active);
+    }
+
     void requestDeepScan() override
     {
         // Fan out: only the netns scanner acts on it; the rest no-op.

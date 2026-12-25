@@ -7,6 +7,7 @@
 #include "backend/ProcessResolverFactory.h"
 #include "util/Logging.h"
 
+#include <QElapsedTimer>
 #include <QFile>
 #include <QHash>
 #include <QHostAddress>
@@ -16,7 +17,6 @@
 #include <QtDebug>
 
 #include <algorithm>
-#include <list>
 #include <memory>
 #include <utility>
 
@@ -34,8 +34,9 @@ extern "C" {
 
 namespace {
 
-constexpr std::size_t kRouteCacheMaxEntries = 8192;
-constexpr std::size_t kIfIndexCacheMaxEntries = 256;
+constexpr qsizetype kRouteCacheMaxEntries = 8192;
+// Routes change (VPN up, DHCP renew), so answers are only kept this long.
+constexpr qint64 kRouteCacheTtlMs = 5000;
 
 // Bound the in-process snapshot to the top-N flows by total bytes, mirroring
 // the agent's ConnectionsService::kMaxConnections (keep these two in sync).
@@ -48,66 +49,9 @@ constexpr int kMaxInProcessFlows = 4096;
 
 using AddrToIface = QHash<QHostAddress, QString>;
 
-template <typename Key, typename Value>
-class LruCache {
-public:
-    explicit LruCache(std::size_t maxEntries)
-        : m_maxEntries(maxEntries)
-    {
-    }
-
-    Value *find(const Key &key)
-    {
-        auto it = m_items.find(key);
-        if (it == m_items.end())
-            return nullptr;
-        touch(it.value());
-        return &it.value().value;
-    }
-
-    void insert(const Key &key, const Value &value)
-    {
-        auto it = m_items.find(key);
-        if (it != m_items.end()) {
-            it.value().value = value;
-            touch(it.value());
-            return;
-        }
-
-        if (m_maxEntries == 0)
-            return;
-
-        m_recent.push_front(key);
-        m_items.insert(key, Entry{value, m_recent.begin()});
-        if (m_items.size() > qsizetype(m_maxEntries))
-            evictLeastRecent();
-    }
-
-private:
-    struct Entry {
-        Value value;
-        typename std::list<Key>::iterator recentIt;
-    };
-
-    void touch(Entry &entry)
-    {
-        m_recent.splice(m_recent.begin(), m_recent, entry.recentIt);
-    }
-
-    void evictLeastRecent()
-    {
-        const Key &key = m_recent.back();
-        m_items.remove(key);
-        m_recent.pop_back();
-    }
-
-    std::size_t m_maxEntries;
-    std::list<Key> m_recent;
-    QHash<Key, Entry> m_items;
-};
-
 struct IfaceMap {
     AddrToIface byAddr;     // any local IP → ifname
+    QHash<QString, quint32> indexByName;
 };
 
 // Build the address → interface name map from QNetworkInterface (which wraps
@@ -119,6 +63,7 @@ IfaceMap buildIfaceMap()
     const auto ifaces = QNetworkInterface::allInterfaces();
     for (const auto &i : ifaces) {
         const QString name = i.name();
+        m.indexByName.insert(name, quint32(i.index()));
         for (const auto &e : i.addressEntries())
             m.byAddr.insert(e.ip(), name);
     }
@@ -179,26 +124,17 @@ QHostAddress routeSourceForDest(const QHostAddress &dst)
 struct PollCtx {
     QList<Connection>            *out;
     const QSet<QHostAddress>     *localAddrs;
-    const IfaceMap               *ifaceMap;
-    LruCache<QHostAddress, QString> *routeCache;   // dst → ifname
-    LruCache<QString, quint32>      *ifIndexCache; // ifname → ifindex (cached if_nametoindex)
     int                           cap  = 0;        // top-N keep limit (<=0 = unbounded)
     int                           seen = 0;        // total flows observed this dump
 };
 
-quint32 cachedIfIndex(LruCache<QString, quint32> *cache, const QString &name)
-{
-    if (name.isEmpty()) return 0;
-    if (const quint32 *idx = cache->find(name)) return *idx;
-    const unsigned idx = ::if_nametoindex(name.toLocal8Bit().constData());
-    cache->insert(name, idx);
-    return idx;
-}
+using RouteCache = QHash<QHostAddress, QString>; // dst → ifname
 
-QString attributeIface(PollCtx *ctx, const QHostAddress &local, const QHostAddress &remote)
+QString attributeIface(const IfaceMap &ifaces, RouteCache &routes,
+                       const QHostAddress &local, const QHostAddress &remote)
 {
     // Fast path: the local endpoint is one of our addresses.
-    if (auto it = ctx->ifaceMap->byAddr.constFind(local); it != ctx->ifaceMap->byAddr.cend())
+    if (auto it = ifaces.byAddr.constFind(local); it != ifaces.byAddr.cend())
         return it.value();
 
     // Forwarded / NAT / virt flow: neither side is a host address. Ask the
@@ -206,16 +142,28 @@ QString attributeIface(PollCtx *ctx, const QHostAddress &local, const QHostAddre
     // answer per-destination to keep syscall pressure low.
     if (remote.isNull())
         return {};
-    if (const QString *iface = ctx->routeCache->find(remote))
-        return *iface;
+    if (auto it = routes.constFind(remote); it != routes.cend())
+        return it.value();
     const QHostAddress src = routeSourceForDest(remote);
     QString iface;
     if (!src.isNull()) {
-        if (auto it = ctx->ifaceMap->byAddr.constFind(src); it != ctx->ifaceMap->byAddr.cend())
+        if (auto it = ifaces.byAddr.constFind(src); it != ifaces.byAddr.cend())
             iface = it.value();
     }
-    ctx->routeCache->insert(remote, iface);
+    if (routes.size() >= kRouteCacheMaxEntries)
+        routes.clear();
+    routes.insert(remote, iface);
     return iface;
+}
+
+QHostAddress replyAddress(const struct nf_conntrack *ct, uint8_t l3, bool source)
+{
+    if (l3 == AF_INET)
+        return QHostAddress(ntohl(nfct_get_attr_u32(
+            ct, source ? ATTR_REPL_IPV4_SRC : ATTR_REPL_IPV4_DST)));
+    const auto *a = static_cast<const Q_IPV6ADDR *>(
+        nfct_get_attr(ct, source ? ATTR_REPL_IPV6_SRC : ATTR_REPL_IPV6_DST));
+    return a ? QHostAddress(*a) : QHostAddress();
 }
 
 int nfctCallback(enum nf_conntrack_msg_type, struct nf_conntrack *ct, void *data)
@@ -270,8 +218,18 @@ int nfctCallback(enum nf_conntrack_msg_type, struct nf_conntrack *ct, void *data
                                                                origBytes, replBytes,
                                                                origPkts, replPkts,
                                                                *ctx->localAddrs);
-    c.iface   = attributeIface(ctx, c.local.address, c.remote.address);
-    c.ifIndex = cachedIfIndex(ctx->ifIndexCache, c.iface);
+    // Interface lookup waits until the top-K is known: it can cost syscalls.
+    if (c.local.address == dst && c.local.port == dport && c.remote.address == src) {
+        // Inbound. If the reply comes from elsewhere the flow was DNATed (a
+        // published container port): that's where the socket really is.
+        const Endpoint server{replyAddress(ct, l3, /*source=*/true),
+                              ntohs(nfct_get_attr_u16(ct, ATTR_REPL_PORT_SRC))};
+        if (dport != 0 && !server.address.isNull() && server != c.local) {
+            c.natLocal  = server;
+            c.natRemote = {replyAddress(ct, l3, /*source=*/false),
+                           ntohs(nfct_get_attr_u16(ct, ATTR_REPL_PORT_DST))};
+        }
+    }
     if (proto == L4Proto::Tcp && nfct_attr_is_set(ct, ATTR_TCP_STATE)) {
         const quint8 raw = nfct_get_attr_u8(ct, ATTR_TCP_STATE);
         // Clamp to known TcpState range; future kernel additions become None
@@ -327,10 +285,8 @@ public slots:
         connect(m_timer, &QTimer::timeout, this, &Worker::poll);
         m_timer->start(1000);
 
-        ensureAccountingEnabled();
-
         // Fire an immediate poll so the table populates without waiting a tick.
-        QMetaObject::invokeMethod(this, &Worker::poll, Qt::QueuedConnection);
+        pollSoon();
     }
 
     void stop()
@@ -345,63 +301,77 @@ public slots:
     void setPollIntervalMs(int ms)
     {
         if (!m_timer) return;
+        if (m_resolver) m_resolver->setActive(ms > 0);
         if (ms <= 0) {
-            if (m_timer->isActive()) m_timer->stop();
-        } else {
-            m_timer->setInterval(ms);
-            if (!m_timer->isActive()) m_timer->start();
+            m_timer->stop();
+            return;
         }
+        // Coming out of a pause or a slow cadence, whoever asked is waiting.
+        const bool overdue = !m_timer->isActive() || !m_sincePoll.isValid()
+                          || m_sincePoll.elapsed() >= ms;
+        m_timer->start(ms);
+        if (overdue) pollSoon();
     }
 
 signals:
-    void connectionsUpdated(QList<Connection> connections);
+    void connectionsUpdated(QList<Connection> connections, qint64 sampleMs);
     void permissionDenied(QString detail);
     void accountingUnavailable(QString detail);
+    void accountingRestored();
 
 private:
     // Kernel flow accounting (nf_conntrack_acct) must be on for the
     // CTA_COUNTERS_{ORIG,REPLY} attributes to be present. If it's off, try
     // to flip it ourselves (needs CAP_NET_ADMIN, which we have if conntrack
     // dumps work). If we can't, tell the UI so it can hint at the user.
-    void ensureAccountingEnabled()
+    // Re-checked now and then: the module may load after us, or someone may
+    // reset the sysctl.
+    void checkAccounting()
     {
-        if (m_acctChecked) return;
-        m_acctChecked = true;
-
-        constexpr const char *kSysctl = "/proc/sys/net/netfilter/nf_conntrack_acct";
-        QFile f(QString::fromLatin1(kSysctl));
-        if (!f.open(QIODevice::ReadOnly)) {
-            // No accounting sysctl present at all — unusual but possible on
-            // stripped-down kernels. Surface as a hint and move on.
-            emit accountingUnavailable(tr("kernel sysctl unavailable: %1")
-                                           .arg(QString::fromLocal8Bit(std::strerror(errno))));
+        if (m_acctAge.isValid() && m_acctAge.elapsed() < (m_acctOk ? 30'000 : 5'000))
             return;
-        }
+        m_acctAge.start();
+        const QString problem = enableAccounting();
+        const bool ok = problem.isEmpty();
+        if (ok == m_acctOk) return;
+        m_acctOk = ok;
+        if (ok) emit accountingRestored();
+        else    emit accountingUnavailable(problem);
+    }
+
+    // Returns what is wrong, or an empty string when accounting is on.
+    QString enableAccounting()
+    {
+        QFile f(QStringLiteral("/proc/sys/net/netfilter/nf_conntrack_acct"));
+        if (!f.open(QIODevice::ReadOnly))
+            return tr("kernel sysctl unavailable: %1").arg(f.errorString());
         const QByteArray cur = f.readAll().trimmed();
         f.close();
-        if (cur == "1") return; // already on, nothing to do
+        if (cur == "1") return {};
 
-        if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-            emit accountingUnavailable(tr("kernel flow accounting is off and "
-                "we lack permission to enable it (try: sudo sysctl -w "
-                "net.netfilter.nf_conntrack_acct=1)"));
-            return;
-        }
-        if (f.write("1\n") != 2) {
-            emit accountingUnavailable(tr("failed to enable kernel flow accounting: %1")
-                                           .arg(f.errorString()));
-            f.close();
-            return;
-        }
-        f.close();
+        if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate))
+            return tr("kernel flow accounting is off and we lack permission to "
+                      "enable it (try: sudo sysctl -w "
+                      "net.netfilter.nf_conntrack_acct=1)");
+        if (f.write("1\n") != 2 || !f.flush())
+            return tr("failed to enable kernel flow accounting: %1").arg(f.errorString());
         qCInfo(lcVerbose) << "ConntrackMonitor: enabled nf_conntrack_acct";
         // New flows from now on carry counters. Existing flows in the dump
         // will still show 0 until they're renewed.
+        return {};
+    }
+
+    void pollSoon()
+    {
+        if (std::exchange(m_pollQueued, true)) return;
+        QMetaObject::invokeMethod(this, &Worker::poll, Qt::QueuedConnection);
     }
 
 private slots:
     void poll()
     {
+        m_pollQueued = false;
+        m_sincePoll.start();
         QList<Connection> flows;
         flows.reserve(kMaxInProcessFlows);
         const IfaceMap ifaceMap = buildIfaceMap();
@@ -413,17 +383,19 @@ private slots:
         struct nfct_handle *h = nfct_open(CONNTRACK, 0);
         if (!h) {
             if (!m_warnedOpen) {
+                const QString reason = QString::fromLocal8Bit(std::strerror(errno));
                 qWarning("ConntrackMonitor: nfct_open failed (need CAP_NET_ADMIN); "
                          "the Connections tab will stay empty.");
-                emit permissionDenied(QString::fromLocal8Bit(std::strerror(errno)));
+                emit permissionDenied(reason);
                 m_warnedOpen = true;
             }
-            emit connectionsUpdated(applyAttribution(flows));
+            emit connectionsUpdated(applyAttribution(flows),
+                                    qiftop::backend::monotonicMs());
             return;
         }
 
-        PollCtx ctx{&flows, &localAddrs, &ifaceMap, &m_routeCache,
-                    &m_ifIndexCache, kMaxInProcessFlows, 0};
+        const qint64 sampleMs = qiftop::backend::monotonicMs();
+        PollCtx ctx{&flows, &localAddrs, kMaxInProcessFlows, 0};
         nfct_callback_register(h, NFCT_T_ALL, &nfctCallback, &ctx);
 
         // Dump v4 and v6 in two separate queries. AF_UNSPEC is documented
@@ -435,16 +407,29 @@ private slots:
             const int rc = nfct_query(h, NFCT_Q_DUMP, &family);
             if (rc < 0) {
                 if (!m_warnedDump) {
+                    const int err = errno;   // logging may change it
                     qWarning("ConntrackMonitor: nfct_query(NFCT_Q_DUMP, family=%u) failed: %s",
-                             family, std::strerror(errno));
-                    if (errno == EPERM || errno == EACCES)
-                        emit permissionDenied(QString::fromLocal8Bit(std::strerror(errno)));
+                             family, std::strerror(err));
+                    if (err == EPERM || err == EACCES)
+                        emit permissionDenied(QString::fromLocal8Bit(std::strerror(err)));
                     m_warnedDump = true;
                 }
                 // Don't break — the other family might still succeed.
             }
         }
         nfct_close(h);
+        // After the dump: opening conntrack may just have loaded the module.
+        checkAccounting();
+
+        if (!m_routeAge.isValid() || m_routeAge.elapsed() >= kRouteCacheTtlMs) {
+            m_routeCache.clear();
+            m_routeAge.start();
+        }
+        for (Connection &c : flows) {
+            c.iface   = attributeIface(ifaceMap, m_routeCache,
+                                       c.local.address, c.remote.address);
+            c.ifIndex = ifaceMap.indexByName.value(c.iface, 0);
+        }
 
         // One-time notice if the kernel table exceeded the cap — the user is
         // seeing only the loudest kMaxInProcessFlows flows (matches the agent).
@@ -456,7 +441,7 @@ private slots:
             m_warnedCap = true;
         }
 
-        emit connectionsUpdated(applyAttribution(flows));
+        emit connectionsUpdated(applyAttribution(flows), sampleMs);
     }
 
 private:
@@ -482,7 +467,10 @@ private:
     bool    m_warnedOpen  = false;
     bool    m_warnedDump  = false;
     bool    m_warnedCap   = false;
-    bool    m_acctChecked = false;
+    bool    m_acctOk      = true;
+    QElapsedTimer m_acctAge;
+    bool    m_pollQueued  = false;
+    QElapsedTimer m_sincePoll;
 
     // Process/container attribution resolver, constructed on the main thread
     // and used here on the worker thread (fds are not thread-affine).
@@ -490,14 +478,9 @@ private:
     std::unique_ptr<ProcessResolver> m_resolver;
     bool                             m_wantChain = false;
 
-    // dst-address → ifname cache for the route-lookup fallback (forwarded
-    // flows). Bounded LRU so it can't grow unboundedly on a busy router.
-    // Entries persist until evicted; this keeps the existing cached-across-
-    // ticks staleness tradeoff while avoiding whole-cache thrash.
-    LruCache<QHostAddress, QString> m_routeCache{kRouteCacheMaxEntries};
-    // ifname → ifindex cache, shared across the whole tick. Avoids one
-    // if_nametoindex() syscall per flow.
-    LruCache<QString, quint32>      m_ifIndexCache{kIfIndexCacheMaxEntries};
+    // Interface of forwarded flows by destination, see attributeIface().
+    RouteCache    m_routeCache;
+    QElapsedTimer m_routeAge;
 };
 
 ConntrackMonitor::ConntrackMonitor(QObject *parent)
@@ -532,6 +515,8 @@ void ConntrackMonitor::init(std::unique_ptr<qiftop::backend::ProcessResolver> re
             this,     &ConnectionMonitor::permissionDenied);
     connect(m_worker, &Worker::accountingUnavailable,
             this,     &ConnectionMonitor::accountingUnavailable);
+    connect(m_worker, &Worker::accountingRestored,
+            this,     &ConnectionMonitor::accountingRestored);
 }
 
 ConntrackMonitor::~ConntrackMonitor()

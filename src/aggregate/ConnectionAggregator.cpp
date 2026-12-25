@@ -247,7 +247,7 @@ QString ConnectionAggregator::peerAddressText(int row) const
 {
     if (row < 0 || row >= m_rows.size()) return {};
     const Connection &c = m_rows[row].current;
-    const Endpoint &peer = (c.direction == Direction::Inbound) ? c.local : c.remote;
+    const Endpoint &peer = c.remote; // `local` is this host, whoever connected
     if (peer.address.isNull()) return {};
     return peer.address.toString();
 }
@@ -266,12 +266,13 @@ void ConnectionAggregator::setUdpAggregateByPeer(bool v)
     m_udpAggregateByPeer = v;
 }
 
-void ConnectionAggregator::updateConnections(QList<Connection> connections)
+void ConnectionAggregator::updateConnections(QList<Connection> connections, qint64 sampleMs)
 {
     const qint64 nowMs     = m_elapsed.elapsed();
-    const qint64 deltaMs   = nowMs - m_lastElapsedMs;
+    const qint64 deltaMs   = m_clock.advance(sampleMs, nowMs); // 0: no baseline
     m_lastElapsedMs        = nowMs;
-    const double deltaSecs = deltaMs > 0 ? deltaMs / 1000.0 : 1.0;
+    const double deltaSecs = deltaMs / 1000.0;
+    m_hasRates             = deltaMs > 0;
 
     // --- compute Direction (heuristic fallback when wire says Unknown) ---
     for (Connection &c : connections) {
@@ -382,7 +383,7 @@ void ConnectionAggregator::updateConnections(QList<Connection> connections)
             const Connection &c = it.value();
             double rawRx = 0.0;
             double rawTx = 0.0;
-            if (auto p = m_prev.constFind(k); p != m_prev.constEnd()) {
+            if (auto p = m_prev.constFind(k); deltaMs > 0 && p != m_prev.constEnd()) {
                 rawRx = c.rxBytes >= p->rxBytes
                     ? static_cast<double>(c.rxBytes - p->rxBytes) / deltaSecs : 0.0;
                 rawTx = c.txBytes >= p->txBytes

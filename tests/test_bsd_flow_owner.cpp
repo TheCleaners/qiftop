@@ -42,6 +42,22 @@ private slots:
                             ep("2001:db8::2", 53)).who.process.pid, 11);
     }
 
+    // IPv4 connections of an IPv6 socket.
+    void dualStackSocketsOwnIPv4Flows()
+    {
+        SocketIndex idx;
+        const Endpoint local = ep("192.0.2.1", 443);
+        idx.add(L4Proto::Tcp, ep("::", 443), ep("::", 0), proc(1));
+        QCOMPARE(idx.lookup(L4Proto::Tcp, local, kPeer).who.process.pid, 1);
+        idx.add(L4Proto::Tcp, ep("::ffff:192.0.2.1", 443), ep("::ffff:198.51.100.7", 53), proc(2));
+        const auto m = idx.lookup(L4Proto::Tcp, local, kPeer);
+        QCOMPARE(m.who.process.pid, 2);
+        QVERIFY(m.exact);
+        // A real IPv4 socket on the port goes before the "::" one.
+        idx.add(L4Proto::Tcp, ep("0.0.0.0", 443), kNone, proc(3));
+        QCOMPARE(idx.lookup(L4Proto::Tcp, local, ep("203.0.113.1", 9)).who.process.pid, 3);
+    }
+
     void mostSpecificSocketWins()
     {
         SocketIndex idx;

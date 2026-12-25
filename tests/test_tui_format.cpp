@@ -1,6 +1,7 @@
 // Unit tests for the pure-logic TUI formatting + sorting (src/tui/TuiFormat.h).
 // No ncurses, no event loop.
 
+#include <clocale>
 #include <QHostAddress>
 #include <QTest>
 
@@ -342,13 +343,67 @@ private slots:
 
     // Process/Container sort keys: Process sorts by pid, Container by name/id
     // with host flows sorted last (the \u0001 sentinel prefix).
+    void cellsAreMeasuredNotCounted()
+    {
+        // Control characters take one cell (shown as a replacement character).
+        QCOMPARE(cellWidth(QStringLiteral("a\x1b[31mb")), 7);
+        QCOMPARE(printable(QStringLiteral("x\ny")), QStringLiteral("x\uFFFDy"));
+        for (const ushort c : {0x1b, 0x9b, 0x202e})
+            QCOMPARE(printable(QString(QChar(c))), QString(QChar(0xFFFD)));
+        const QString emoji = QStringLiteral("\U0001F600ok");
+        QCOMPARE(printable(emoji), emoji);
+        for (int w = 1; w < 8; ++w)
+            QCOMPARE(cellWidth(fitCell(QStringLiteral("abcdef"), w)), w);
+        QCOMPARE(fitCell(QStringLiteral("ab"), 4, true), QStringLiteral("  ab"));
+
+        if (!std::setlocale(LC_CTYPE, "C.UTF-8") || ::wcwidth(L'\u65e5') != 2)
+            QSKIP("no UTF-8 locale for the double-width part");
+        const QString jp = QStringLiteral("\u65e5\u672c\u8a9e");
+        QCOMPARE(cellWidth(jp), 6);
+        QCOMPARE(cellWidth(fitCell(jp, 3)), 3);   // one character and the ellipsis
+        QCOMPARE(cellWidth(fitCell(jp, 4)), 4);   // never half a character
+    }
+
+    void narrowTerminalsDropColumns_data()
+    {
+        QTest::addColumn<int>("width");
+        QTest::addColumn<QList<ColumnId>>("shown");
+        using C = ColumnId;
+        QTest::newRow("200") << 200 << QList<C>{C::Flow, C::RxRate, C::TxRate, C::RxTotal,
+                                                C::TxTotal, C::Process, C::Container};
+        QTest::newRow("100") << 100 << QList<C>{C::Flow, C::RxRate, C::TxRate, C::Process};
+        QTest::newRow("80")  << 80  << QList<C>{C::Flow, C::RxRate, C::TxRate, C::Process};
+        QTest::newRow("60")  << 60  << QList<C>{C::Flow, C::RxRate, C::TxRate};
+        QTest::newRow("40")  << 40  << QList<C>{C::Flow, C::RxRate};
+    }
+    void narrowTerminalsDropColumns()
+    {
+        QFETCH(int, width);
+        QFETCH(QList<ColumnId>, shown);
+        const auto cols = columnsFor(View::Connections, {true, true});
+        const QList<int> w = layoutColumns(cols, width, ColumnId::RxRate);
+        QCOMPARE(w.size(), cols.size());
+        QList<ColumnId> got;
+        int total = -kColumnGap;
+        for (int i = 0; i < w.size(); ++i) {
+            if (w[i] <= 0) continue;
+            got << cols[i].id;
+            total += w[i] + kColumnGap;
+        }
+        QCOMPARE(got, shown);
+        QCOMPARE(total, width);              // no overflow, no gap
+        // The sorted column outlives the ones that would normally stay.
+        const QList<int> byTotal = layoutColumns(cols, 60, ColumnId::TxTotal);
+        QVERIFY(byTotal[4] > 0);
+    }
+
     void connectionSortByAttribution()
     {
         QList<ConnectionAggregator::Row> rows(3);
         rows[0].current.process = {300, QStringLiteral("c"), {}, {}, 0};
         rows[1].current.process = {100, QStringLiteral("a"), {}, {}, 0};
         rows[2].current.process = {200, QStringLiteral("b"), {}, {}, 0};
-        // Ascending by pid → 100, 200, 300.
+        // Ascending by name.
         QCOMPARE(sortedConnectionIndices(rows, ColumnId::Process, false),
                  (QList<int>{1, 2, 0}));
 

@@ -57,9 +57,11 @@ properties
 Interface:
 .BR org.qiftop.NetworkAgent1.Connections :
 methods
-.BR GetConnections() ", " GetProcessDetails(u) ", " SetDesiredIntervalMs(u) ;
+.BR GetConnections() ", " GetProcessDetails(u) ", " SetDesiredIntervalMs(u) ", " SetDesiredAttributionEagerness(s) ;
 signals
-.BR ConnectionsChanged ", " PermissionDenied ", " AccountingChanged .
+.BR ConnectionsChanged ", " PermissionDenied ", " AccountingChanged ", " AttributionChanged ", " AttributionEagernessChanged ;
+properties
+.BR AccountingEnabled ", " AttributionEagerness .
 .SH SECURITY
 .SS Access control
 The system\-bus policy
@@ -125,9 +127,8 @@ busctl \-\-system call org.qiftop.NetworkAgent1 \\
 .RE
 .PP
 .B GetConnections
-returns the last emitted snapshot, refreshed on a poll tick. Send a
-.B SetDesiredIntervalMs
-hint and wait one tick before reading if you need a fresh capture.
+returns the last snapshot, at most one poll interval old. If polling was
+paused, the reply waits for a fresh one.
 .SH FILES
 .TP
 .I /etc/qiftop/agent.conf

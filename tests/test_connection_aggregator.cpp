@@ -212,6 +212,13 @@ private slots:
         QCOMPARE(agg.copyTextForEndpoint(0, ConnectionAggregator::FlowEnd::Destination),
                  QStringLiteral("1.1.1.1:443"));
         QCOMPARE(agg.peerAddressText(0), QStringLiteral("1.1.1.1"));
+
+        // Someone connected to us: the peer is still the other machine.
+        auto in = makeFlow(L4Proto::Tcp, "10.0.0.1", 22, "10.0.0.7", 50000, 1, 1);
+        in.direction = Direction::Inbound;
+        ConnectionAggregator agg2;
+        agg2.updateConnections({in});
+        QCOMPARE(agg2.peerAddressText(0), QStringLiteral("10.0.0.7"));
     }
 
     // The aggregator keys rows by Connection::flowKey() (no string
@@ -267,6 +274,27 @@ private slots:
         QVERIFY(equalPairs > flows.size()); // non-trivial equalities were exercised
     }
 
+    // Rates come from the sampling times, not from when snapshots arrive, and
+    // an agent's cached reply of unknown age is never a baseline.
+    void ratesUseSampleTimes()
+    {
+        using qiftop::backend::kUnknownAge;
+        const auto flow = [](quint64 rx) {
+            return QList<Connection>{makeFlow(L4Proto::Tcp, "10.0.0.1", 40000,
+                                              "1.1.1.1", 443, rx, 0)};
+        };
+        ConnectionAggregator agg;
+        agg.updateConnections(flow(1'000), kUnknownAge);
+        agg.updateConnections(flow(900'000'000), 5'000);   // hours of traffic
+        QCOMPARE(agg.rowAt(0).rxRaw, 0.0);
+        agg.updateConnections(flow(900'004'000), 7'000);   // 4000 B in 2 s
+        QCOMPARE(agg.rowAt(0).rxRaw, 2000.0);
+        agg.updateConnections(flow(900'008'000), 100);     // agent restarted
+        QCOMPARE(agg.rowAt(0).rxRaw, 0.0);
+        agg.updateConnections(flow(900'009'000), 1'100);
+        QCOMPARE(agg.rowAt(0).rxRaw, 1000.0);
+    }
+
     // End-to-end consequence of the scope-id rule: two link-local flows that
     // differ only by interface scope stay two rows (as they did with key()).
     void scopedLinkLocalFlowsStayDistinct()
@@ -276,12 +304,12 @@ private slots:
         agg.updateConnections({
             makeFlow(L4Proto::Tcp, "fe80::1%eth0", 5000, "fe80::2%eth0", 22, 1, 1),
             makeFlow(L4Proto::Tcp, "fe80::1%wlan0", 5000, "fe80::2%wlan0", 22, 1, 1),
-        });
+        }, 0);
         QCOMPARE(agg.rowCount(), 2);
         agg.updateConnections({
             makeFlow(L4Proto::Tcp, "fe80::1%eth0", 5000, "fe80::2%eth0", 22, 101, 1),
             makeFlow(L4Proto::Tcp, "fe80::1%wlan0", 5000, "fe80::2%wlan0", 22, 1, 1),
-        });
+        }, 1000);
         QCOMPARE(agg.rowCount(), 2);
         int moving = 0;
         for (int i = 0; i < agg.rowCount(); ++i)

@@ -44,10 +44,10 @@ struct BirthKey {
 {
     return BirthKey{
         .proto         = c.proto,
-        .localAddress  = c.local.address,
-        .localPort     = c.local.port,
-        .remoteAddress = c.remote.address,
-        .remotePort    = c.remote.port,
+        .localAddress  = c.socketLocal().address,
+        .localPort     = c.socketLocal().port,
+        .remoteAddress = c.socketRemote().address,
+        .remotePort    = c.socketRemote().port,
     };
 }
 

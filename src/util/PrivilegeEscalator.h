@@ -82,6 +82,11 @@ public:
                   const QStringList &args,
                   QString *usedStrategy = nullptr);
 
+    // Called with the helper's exit code when it ends (-1: crashed), possibly
+    // long after this object is gone. Non-zero before the child has reported in
+    // usually means the user cancelled the password prompt.
+    void setOnHelperExit(std::function<void(int)> cb) { m_onHelperExit = std::move(cb); }
+
 signals:
     void status(QString message);
 
@@ -98,6 +103,7 @@ private:
     bool runGksu    (const QString &id, const QString &program, const QStringList &args);
     bool runTermSudo(const QString &program, const QStringList &args);
 
+    std::function<void(int)> m_onHelperExit;
     bool m_verbose = false;
 };
 

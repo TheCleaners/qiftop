@@ -68,6 +68,10 @@ RestrictNamespaces=net
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
 SystemCallArchitectures=native
+# Not @debug (perf_event_open) nor @privileged (bpf, open_by_handle_at): the
+# eBPF birth attribution needs calls from both.
+SystemCallFilter=~@clock @cpu-emulation @module @mount @obsolete @raw-io @reboot @swap
+SystemCallErrorNumber=EPERM
 # Additional hardening (none of these affect netlink, conntrack, /proc
 # reads, or NetnsScanner's setns — see CapabilityBoundingSet rationale
 # above before adding anything stronger):
@@ -82,9 +86,19 @@ RestrictSUIDSGID=yes
 ProtectClock=yes
 ProtectHostname=yes
 PrivateDevices=yes
+#   ProtectKernelLogs — never reads the kernel log.
+#   RestrictRealtime  — never asks for realtime scheduling.
+#   UMask             — anything it might create is root-only.
+#   IPAddressDeny     — it opens sockets only to ask the kernel for routes and
+#                       never sends or receives a packet.
+ProtectKernelLogs=yes
+RestrictRealtime=yes
+UMask=0077
+IPAddressDeny=any
 Restart=on-failure
 RestartSec=2
 
 [Install]
-# Activated on demand via DBus; no WantedBy needed by default. Admins who
-# want it always on can `systemctl enable qiftop-agent.service`.
+# Started on demand via D-Bus; no need to enable it. Admins who want it always
+# on can `systemctl enable qiftop-agent.service`.
+WantedBy=multi-user.target

@@ -97,6 +97,10 @@ qiftop_add_test(test_tui_format
     ${CMAKE_SOURCE_DIR}/src/backend/PlatformInfo.cpp
     ${CMAKE_SOURCE_DIR}/src/dns/DnsResolver.cpp)
 qiftop_add_test(test_tui_theme test_tui_theme.cpp)
+if(TARGET nqiftop)
+    qiftop_add_test(test_tui_keys test_tui_keys.cpp)
+    target_include_directories(test_tui_keys PRIVATE ${CURSES_INCLUDE_DIRS})
+endif()
 qiftop_add_test(test_gui_theme
     test_gui_theme.cpp
     ${CMAKE_SOURCE_DIR}/src/ui/GuiTheme.cpp)
@@ -174,6 +178,7 @@ qiftop_add_test(test_bpf_birth_resolver test_bpf_birth_resolver.cpp)
 
 # BSD flow-ownership logic; header-only without BSD headers, so tested everywhere.
 qiftop_add_test(test_bsd_flow_owner test_bsd_flow_owner.cpp)
+qiftop_add_test(test_packet_parser test_packet_parser.cpp)
 
 qiftop_add_test(test_deep_worker
     test_deep_worker.cpp
@@ -302,6 +307,15 @@ if(QIFTOP_BUILD_INTEGRATION_TESTS AND TARGET qiftop-agent)
     target_compile_definitions(test_agent_integration PRIVATE
         "QIFTOP_AGENT_BINARY=\"$<TARGET_FILE:qiftop-agent>\"")
     add_dependencies(test_agent_integration qiftop-agent)
+
+    qiftop_add_test(test_agent_lost test_agent_lost.cpp)
+    target_link_libraries(test_agent_lost PRIVATE qiftoplib Qt6::DBus)
+    target_compile_definitions(test_agent_lost PRIVATE
+        "QIFTOP_AGENT_BINARY=\"$<TARGET_FILE:qiftop-agent>\"")
+    add_dependencies(test_agent_lost qiftop-agent)
+    # Both own the agent's name on the session bus.
+    set_tests_properties(test_agent_integration test_agent_lost PROPERTIES
+        RESOURCE_LOCK qiftop-agent-bus-name)
 endif()
 
 # Tier-2 attribution integration harness. OFF by default — requires root,

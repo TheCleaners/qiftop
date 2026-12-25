@@ -11,8 +11,10 @@
 #include <QSet>
 #include <QSignalBlocker>
 #include <QStringList>
+#include <QTimer>
 
 #include <algorithm>
+#include <utility>
 
 namespace {
 
@@ -26,6 +28,17 @@ Connection connectionAt(QAbstractItemModel *src, int row)
     if (!src) return {};
     const QModelIndex idx = src->index(row, 0);
     return idx.data(ConnectionModel::ConnectionRole).value<Connection>();
+}
+
+// By-container group for a flow without one. "(host)" is a claim about the
+// owner, so it needs a known owner.
+QString noContainerBucket(const Connection &c)
+{
+    if (c.process.pid > 0 || c.reason == AttributionReason::Resolved)
+        return QStringLiteral("(host)");
+    return c.reason == AttributionReason::Forwarded
+               ? QStringLiteral("(forwarded)")
+               : QStringLiteral("(unattributed)");
 }
 
 // PID-reuse guard for the on-demand process-details cache: a cached
@@ -44,7 +57,13 @@ bool detailsMatchFlow(const qiftop::backend::ProcessDetails &d, const Connection
 
 ConnectionGroupProxy::ConnectionGroupProxy(QObject *parent)
     : QAbstractItemModel(parent)
-{}
+    , m_resortTimer(new QTimer(this))
+{
+    m_resortTimer->setSingleShot(true);
+    m_resortTimer->setInterval(250);
+    connect(m_resortTimer, &QTimer::timeout, this,
+            [this] { resortGroupsPreservingIndexes(); });
+}
 
 void ConnectionGroupProxy::setSourceModel(QAbstractItemModel *src)
 {
@@ -64,17 +83,17 @@ void ConnectionGroupProxy::setSourceModel(QAbstractItemModel *src)
         connect(m_src, &QAbstractItemModel::rowsRemoved,
                 this, &ConnectionGroupProxy::onSourceRowsRemoved);
         connect(m_src, &QAbstractItemModel::layoutAboutToBeChanged, this,
-                [this](const QList<QPersistentModelIndex> &parents,
+                [this](const QList<QPersistentModelIndex> &,
                        QAbstractItemModel::LayoutChangeHint hint) {
                     if (m_mode == ViewMode::Flat && !m_inFlatSort)
-                        emit layoutAboutToBeChanged(parents, hint);
+                        beginFlatLayoutChange(hint);
                 });
         connect(m_src, &QAbstractItemModel::layoutChanged, this,
-                [this](const QList<QPersistentModelIndex> &parents,
+                [this](const QList<QPersistentModelIndex> &,
                        QAbstractItemModel::LayoutChangeHint hint) {
                     if (m_mode == ViewMode::Flat) {
                         if (!m_inFlatSort)
-                            emit layoutChanged(parents, hint);
+                            endFlatLayoutChange(hint);
                     } else {
                         onSourceReset();
                     }
@@ -118,6 +137,30 @@ void ConnectionGroupProxy::setViewMode(ViewMode mode)
     endResetModel();
 }
 
+void ConnectionGroupProxy::beginFlatLayoutChange(LayoutChangeHint hint)
+{
+    emit layoutAboutToBeChanged({}, hint);
+    // The source's persistent indexes follow its row remap automatically.
+    m_flatOwn = persistentIndexList();
+    m_flatSource.clear();
+    m_flatSource.reserve(m_flatOwn.size());
+    for (const QModelIndex &p : std::as_const(m_flatOwn))
+        m_flatSource.append(QPersistentModelIndex(m_src->index(p.row(), p.column())));
+}
+
+void ConnectionGroupProxy::endFlatLayoutChange(LayoutChangeHint hint)
+{
+    QModelIndexList moved;
+    moved.reserve(m_flatSource.size());
+    for (const QPersistentModelIndex &sp : std::as_const(m_flatSource))
+        moved.append(sp.isValid() ? createIndex(sp.row(), sp.column(), kTopLevelId)
+                                  : QModelIndex{});
+    changePersistentIndexList(m_flatOwn, moved);
+    m_flatOwn.clear();
+    m_flatSource.clear();
+    emit layoutChanged({}, hint);
+}
+
 void ConnectionGroupProxy::onSourceReset()
 {
     beginResetModel();
@@ -147,6 +190,7 @@ void ConnectionGroupProxy::onSourceRowsInserted(const QModelIndex &, int first, 
     // can never keep a group expanded.
     const int insertedCount = last - first + 1;
 
+    ++m_dataGen;
     // 1. Shift existing srcRows >= first by the insertion count so
     //    they continue to point at the same logical source rows.
     for (Group &g : m_groups) {
@@ -184,10 +228,12 @@ void ConnectionGroupProxy::onSourceRowsInserted(const QModelIndex &, int first, 
             const int groupRow = m_groups.size();
             beginInsertRows({}, groupRow, groupRow);
             Group g;
+            g.id = m_nextGroupId++;
             g.key = key;
             g.label = groupLabelFor(srcRow, key);
             g.srcRows.append(srcRow);
             m_groups.append(std::move(g));
+            reindexGroups();
             endInsertRows();
         }
     }
@@ -227,6 +273,7 @@ void ConnectionGroupProxy::onSourceRowsRemoved(const QModelIndex &, int first, i
         endRemoveRows();
         return;
     }
+    ++m_dataGen;
     // Use the snapshot if it matches; the args we just got should
     // equal the pre-removal first/last. Defensive in case of races.
     if (m_pendingRemovalFirst != first || m_pendingRemovalLast != last) {
@@ -243,7 +290,11 @@ void ConnectionGroupProxy::onSourceRowsRemoved(const QModelIndex &, int first, i
     QList<int> emptiedGroups;
     QSet<QString> touchedKeys;
     for (int srcRow = first; srcRow <= last; ++srcRow) {
-        for (int gi = 0; gi < m_groups.size(); ++gi) {
+        // m_srcIndex still describes the state before the removal; groups keep
+        // their rows until step 3, only child rows shift.
+        const int gi = groupIndexForSourceRow(srcRow);
+        if (gi < 0 || gi >= m_groups.size()) continue;
+        {
             const int childRow = static_cast<int>(
                 m_groups[gi].srcRows.indexOf(srcRow));
             if (childRow < 0) continue;
@@ -257,7 +308,6 @@ void ConnectionGroupProxy::onSourceRowsRemoved(const QModelIndex &, int first, i
             } else {
                 touchedKeys.insert(m_groups[gi].key);
             }
-            break;  // a srcRow lives in exactly one group
         }
     }
 
@@ -274,9 +324,11 @@ void ConnectionGroupProxy::onSourceRowsRemoved(const QModelIndex &, int first, i
     for (int gi : emptiedGroups) {
         beginRemoveRows({}, gi, gi);
         m_groups.removeAt(gi);
+        reindexGroups();
         endRemoveRows();
     }
 
+    ++m_dataGen; // totals read by views during the steps above are stale
     // The childRow positions within touched groups and the group
     // indices after any pruning have shifted — rebuild the O(1) index.
     refreshSrcIndex();
@@ -307,6 +359,11 @@ void ConnectionGroupProxy::onSourceDataChanged(const QModelIndex &topLeft,
                          roles);
         return;
     }
+
+    ++m_dataGen;
+    if (m_sortColumn >= 0 && !m_resortTimer->isActive()
+        && (roles.isEmpty() || roles.contains(ConnectionModel::SortRole)))
+        m_resortTimer->start();
 
     const bool maybeGroupKeyChanged =
         roles.isEmpty() || roles.contains(ConnectionModel::ConnectionRole);
@@ -362,6 +419,7 @@ bool ConnectionGroupProxy::regroupSourceRow(int srcRow)
         if (m_groups[curGi].srcRows.isEmpty()) {
             beginRemoveRows({}, curGi, curGi);
             m_groups.removeAt(curGi);
+            reindexGroups();
             endRemoveRows();
         } else {
             // Surviving old group lost a child — its header aggregates
@@ -387,13 +445,16 @@ bool ConnectionGroupProxy::regroupSourceRow(int srcRow)
         const int groupRow = m_groups.size();
         beginInsertRows({}, groupRow, groupRow);
         Group g;
+        g.id    = m_nextGroupId++;
         g.key   = newKey;
         g.label = groupLabelFor(srcRow, newKey);
         g.srcRows.append(srcRow);
         m_groups.append(std::move(g));
+        reindexGroups();
         endInsertRows();
     }
 
+    ++m_dataGen;
     // Child positions + group indices shifted — rebuild the O(1) index.
     refreshSrcIndex();
     return true;
@@ -401,7 +462,9 @@ bool ConnectionGroupProxy::regroupSourceRow(int srcRow)
 
 void ConnectionGroupProxy::rebuild()
 {
+    ++m_dataGen;
     m_groups.clear();
+    m_groupRows.clear();
     m_srcIndex.clear();
     if (!m_src || m_mode == ViewMode::Flat)
         return;
@@ -415,6 +478,7 @@ void ConnectionGroupProxy::rebuild()
             idx = static_cast<int>(m_groups.size());
             keyToIdx.insert(key, idx);
             Group g;
+            g.id = m_nextGroupId++;
             g.key = key;
             g.label = groupLabelFor(r, key);
             m_groups.append(std::move(g));
@@ -423,6 +487,7 @@ void ConnectionGroupProxy::rebuild()
     }
 
     applyCurrentSort();
+    reindexGroups();
     refreshSrcIndex();
 }
 
@@ -435,26 +500,25 @@ void ConnectionGroupProxy::applyCurrentSort()
 
 void ConnectionGroupProxy::sortGroups(QList<Group> &groups) const
 {
-    const auto cmpVariant = [order = m_sortOrder](const QVariant &a, const QVariant &b) {
-        // QVariant::compare returns QPartialOrdering. Use it so numeric and
-        // string sort roles compare correctly without ambiguous toString.
-        const auto ord = QVariant::compare(a, b);
-        const bool less = (ord == QPartialOrdering::Less);
-        const bool equal = (ord == QPartialOrdering::Equivalent);
-        if (equal) return false;
-        return order == Qt::AscendingOrder ? less : !less;
+    // Fetch each key once, and keep ties where they are: with every idle flow at
+    // 0 B/s an unstable sort would shuffle them on each pass.
+    using Key = std::pair<QVariant, int>;
+    const auto less = [order = m_sortOrder](const Key &a, const Key &b) {
+        const auto ord = QVariant::compare(a.first, b.first);
+        return order == Qt::AscendingOrder ? ord == QPartialOrdering::Less
+                                           : ord == QPartialOrdering::Greater;
     };
+    QList<Key> keys;
 
-    // Sort each group's children by the source SortRole for the sort column.
     for (Group &g : groups) {
-        std::sort(g.srcRows.begin(), g.srcRows.end(),
-                  [&](int lhs, int rhs) {
-                      const QVariant a = m_src->index(lhs, m_sortColumn)
-                                             .data(ConnectionModel::SortRole);
-                      const QVariant b = m_src->index(rhs, m_sortColumn)
-                                             .data(ConnectionModel::SortRole);
-                      return cmpVariant(a, b);
-                  });
+        keys.clear();
+        keys.reserve(g.srcRows.size());
+        for (int row : std::as_const(g.srcRows))
+            keys.emplaceBack(m_src->index(row, m_sortColumn).data(ConnectionModel::SortRole),
+                             row);
+        std::stable_sort(keys.begin(), keys.end(), less);
+        for (qsizetype i = 0; i < keys.size(); ++i)
+            g.srcRows[i] = keys[i].second;
     }
 
     // "Sort within groups" (default): leave the group order fixed
@@ -463,14 +527,15 @@ void ConnectionGroupProxy::sortGroups(QList<Group> &groups) const
     // mode additionally orders the groups by their aggregated SortRole.
     if (m_sortWithinGroups)
         return;
-    std::sort(groups.begin(), groups.end(),
-              [&](const Group &lhs, const Group &rhs) {
-                  const QVariant a = aggregateData(lhs, m_sortColumn,
-                                                   ConnectionModel::SortRole);
-                  const QVariant b = aggregateData(rhs, m_sortColumn,
-                                                   ConnectionModel::SortRole);
-                  return cmpVariant(a, b);
-              });
+    keys.clear();
+    for (int i = 0; i < groups.size(); ++i)
+        keys.emplaceBack(aggregateData(groups[i], m_sortColumn, ConnectionModel::SortRole), i);
+    std::stable_sort(keys.begin(), keys.end(), less);
+    QList<Group> sorted;
+    sorted.reserve(groups.size());
+    for (const Key &k : std::as_const(keys))
+        sorted.append(std::move(groups[k.second]));
+    groups = std::move(sorted);
 }
 
 bool ConnectionGroupProxy::resortGroupsPreservingIndexes()
@@ -513,7 +578,7 @@ bool ConnectionGroupProxy::resortGroupsPreservingIndexes()
             const int gi = p.row();
             if (gi >= 0 && gi < m_groups.size()) id.key = m_groups[gi].key;
         } else {
-            const auto gi = static_cast<int>(p.internalId());
+            const int gi = groupRowOf(p.internalId());
             if (gi >= 0 && gi < m_groups.size()
                 && p.row() >= 0 && p.row() < m_groups[gi].srcRows.size()) {
                 id.key = m_groups[gi].key;
@@ -524,6 +589,7 @@ bool ConnectionGroupProxy::resortGroupsPreservingIndexes()
     }
 
     m_groups = std::move(sorted);
+    reindexGroups();
     // Rebuild the O(1) reverse index for the post-sort layout; the
     // persistent-index remap below then uses it instead of an O(N)
     // indexOf per persistent.
@@ -547,7 +613,7 @@ bool ConnectionGroupProxy::resortGroupsPreservingIndexes()
             const auto it = m_srcIndex.constFind(id.srcRow);
             newList.append(it != m_srcIndex.constEnd()
                                ? createIndex(it->second, id.col,
-                                             static_cast<quintptr>(it->first))
+                                             m_groups[it->first].id)
                                : QModelIndex{});
         }
     }
@@ -574,31 +640,11 @@ void ConnectionGroupProxy::sort(int column, Qt::SortOrder order)
         // signals are suppressed while we drive the sort (m_inFlatSort)
         // so the view sees exactly ONE layout-change pair, not a nested
         // double emission.
-        emit layoutAboutToBeChanged({}, QAbstractItemModel::VerticalSortHint);
-
-        // Snapshot identities via source's QPersistentModelIndex; these
-        // follow the source's row remap automatically.
-        const auto oldList = persistentIndexList();
-        QList<QPersistentModelIndex> srcPersistents;
-        srcPersistents.reserve(oldList.size());
-        for (const QModelIndex &p : oldList)
-            srcPersistents.append(QPersistentModelIndex(m_src->index(p.row(), p.column())));
-
+        beginFlatLayoutChange(QAbstractItemModel::VerticalSortHint);
         m_inFlatSort = true;
         m_src->sort(column, order);
         m_inFlatSort = false;
-
-        QModelIndexList newList;
-        newList.reserve(oldList.size());
-        for (int i = 0; i < oldList.size(); ++i) {
-            const QPersistentModelIndex &sp = srcPersistents[i];
-            newList.append(sp.isValid()
-                               ? createIndex(sp.row(), sp.column(), kTopLevelId)
-                               : QModelIndex{});
-        }
-        changePersistentIndexList(oldList, newList);
-
-        emit layoutChanged({}, QAbstractItemModel::VerticalSortHint);
+        endFlatLayoutChange(QAbstractItemModel::VerticalSortHint);
         return;
     }
 
@@ -623,7 +669,7 @@ QString ConnectionGroupProxy::groupKeyFor(int srcRow) const
             return QStringLiteral("%1/%2").arg(c.container.runtime, c.container.id);
         if (!c.container.name.isEmpty())
             return QStringLiteral("%1/%2").arg(c.container.runtime, c.container.name);
-        return QStringLiteral("(host)");
+        return noContainerBucket(c);
     case ViewMode::ByProcess:
         if (c.process.pid > 0)
             return QStringLiteral("%1/%2")
@@ -648,7 +694,7 @@ QString ConnectionGroupProxy::groupLabelFor(int srcRow, const QString &key) cons
         return c.iface.isEmpty() ? QStringLiteral("(unattributed)") : c.iface;
     case ViewMode::ByContainer: {
         if (c.container.id.isEmpty() && c.container.name.isEmpty())
-            return QStringLiteral("(host)");
+            return noContainerBucket(c);
         const QString display = !c.container.name.isEmpty() ? c.container.name
                                                             : c.container.id.left(12);
         return c.container.runtime.isEmpty()
@@ -684,7 +730,7 @@ QModelIndex ConnectionGroupProxy::mapToSource(const QModelIndex &proxy) const
     }
     if (proxy.internalId() == kTopLevelId)
         return {};  // group rows have no source
-    const auto groupIdx = static_cast<int>(proxy.internalId());
+    const int groupIdx = groupRowOf(proxy.internalId());
     if (groupIdx < 0 || groupIdx >= m_groups.size()) return {};
     const Group &g = m_groups[groupIdx];
     if (proxy.row() < 0 || proxy.row() >= g.srcRows.size()) return {};
@@ -701,7 +747,7 @@ QModelIndex ConnectionGroupProxy::mapFromSource(const QModelIndex &src) const
     if (it == m_srcIndex.constEnd()) return {};
     const int gi       = it->first;
     const int childRow = it->second;
-    return createIndex(childRow, src.column(), static_cast<quintptr>(gi));
+    return createIndex(childRow, src.column(), m_groups[gi].id);
 }
 
 QModelIndex ConnectionGroupProxy::index(int row, int column,
@@ -723,14 +769,15 @@ QModelIndex ConnectionGroupProxy::index(int row, int column,
     const int gi = parent.row();
     if (gi < 0 || gi >= m_groups.size()) return {};
     if (row >= m_groups[gi].srcRows.size()) return {};
-    return createIndex(row, column, static_cast<quintptr>(gi));
+    return createIndex(row, column, m_groups[gi].id);
 }
 
 QModelIndex ConnectionGroupProxy::parent(const QModelIndex &child) const
 {
     if (!child.isValid() || m_mode == ViewMode::Flat) return {};
     if (child.internalId() == kTopLevelId) return {};
-    return createIndex(static_cast<int>(child.internalId()), 0, kTopLevelId);
+    const int gi = groupRowOf(child.internalId());
+    return gi < 0 ? QModelIndex{} : createIndex(gi, 0, kTopLevelId);
 }
 
 int ConnectionGroupProxy::rowCount(const QModelIndex &parent) const
@@ -958,19 +1005,35 @@ QString ConnectionGroupProxy::groupDetailTooltip(const Group &g) const
         .arg(lines.join(QStringLiteral("<br>")));
 }
 
+const ConnectionGroupProxy::Group::Totals &ConnectionGroupProxy::totalsOf(const Group &g) const
+{
+    if (g.totalsGen == m_dataGen)
+        return g.totals;
+    Group::Totals t;
+    for (int r : g.srcRows) {
+        const QModelIndex i0 = m_src->index(r, 0);
+        t.rxRate += i0.data(ConnectionModel::RxRateRole).toDouble();
+        t.txRate += i0.data(ConnectionModel::TxRateRole).toDouble();
+        const Connection c = i0.data(ConnectionModel::ConnectionRole).value<Connection>();
+        t.rxBytes += c.rxBytes;
+        t.txBytes += c.txBytes;
+    }
+    g.totals = t;
+    g.totalsGen = m_dataGen;
+    return g.totals;
+}
+
+void ConnectionGroupProxy::reindexGroups()
+{
+    m_groupRows.clear();
+    m_groupRows.reserve(m_groups.size());
+    for (int gi = 0; gi < m_groups.size(); ++gi)
+        m_groupRows.insert(m_groups[gi].id, gi);
+}
+
 QVariant ConnectionGroupProxy::aggregateData(const Group &g, int column, int role) const
 {
     using Col = ConnectionModel::Column;
-    double rxSum = 0, txSum = 0;
-    quint64 rxBytes = 0, txBytes = 0;
-    for (int r : g.srcRows) {
-        const QModelIndex i0 = m_src->index(r, 0);
-        rxSum   += i0.data(ConnectionModel::RxRateRole).toDouble();
-        txSum   += i0.data(ConnectionModel::TxRateRole).toDouble();
-        const Connection c = i0.data(ConnectionModel::ConnectionRole).value<Connection>();
-        rxBytes += c.rxBytes;
-        txBytes += c.txBytes;
-    }
     // Max columns: SUM of the per-flow adaptive references (consistent
     // with the other rate columns' SUM aggregation), fetched lazily —
     // only the Max columns pay for the extra per-row data() calls (L1).
@@ -982,12 +1045,35 @@ QVariant ConnectionGroupProxy::aggregateData(const Group &g, int column, int rol
         return s;
     };
 
+    // Tooltip, font, chips: no sums needed.
+    if (role == Qt::ToolTipRole)
+        return groupDetailTooltip(g);
+    if (role == ConnectionModel::GroupChipsRole)
+        return groupChips(g);
+    if (role == Qt::FontRole) {
+        QFont f;
+        f.setBold(true);
+        return f;
+    }
+    if (role == Qt::TextAlignmentRole)      // sums line up with their flows
+        return g.srcRows.isEmpty() ? QVariant()
+                                   : m_src->index(g.srcRows.first(), column).data(role);
+    if (role != Qt::DisplayRole && role != ConnectionModel::SortRole
+        && role != ConnectionModel::RxRateRole && role != ConnectionModel::TxRateRole)
+        return {};
+
+    const auto &[rxSum, txSum, rxBytes, txBytes] = totalsOf(g);
     const auto col = static_cast<Col>(column);
     if (role == Qt::DisplayRole) {
         switch (col) {
-        case Col::Iface:
-            return QStringLiteral("%1  [%2]")
-                .arg(g.label).arg(g.srcRows.size());
+        case Col::Iface: {
+            // The details next to it already say the pid; this column is narrow.
+            QString label = g.label;
+            if (m_mode == ViewMode::ByProcess && m_showGroupDetails)
+                if (const auto at = label.lastIndexOf(QLatin1String("  [pid ")); at > 0)
+                    label.truncate(at);
+            return QStringLiteral("%1  [%2]").arg(label).arg(g.srcRows.size());
+        }
         case Col::Flow:
             // Plain-text fallback (copy/export/accessibility). The
             // delegate paints the colour-coded chip version from
@@ -1027,19 +1113,8 @@ QVariant ConnectionGroupProxy::aggregateData(const Group &g, int column, int rol
         case Col::ColumnCount: break;
         }
     }
-    if (role == Qt::ToolTipRole) {
-        return groupDetailTooltip(g);
-    }
-    if (role == ConnectionModel::GroupChipsRole) {
-        return groupChips(g);
-    }
     if (role == ConnectionModel::RxRateRole) return rxSum;
     if (role == ConnectionModel::TxRateRole) return txSum;
-    if (role == Qt::FontRole) {
-        QFont f;
-        f.setBold(true);
-        return f;
-    }
     return {};
 }
 

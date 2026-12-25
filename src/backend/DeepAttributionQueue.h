@@ -61,20 +61,16 @@ public:
         if (batch <= 0 || m_byKey.isEmpty())
             return out;
 
-        std::vector<DeepAttributionRequest> all;
-        all.reserve(static_cast<std::size_t>(m_byKey.size()));
-        for (const auto &r : std::as_const(m_byKey))
-            all.push_back(r);
-
+        auto all = pointers();
         const auto n = std::min<std::size_t>(static_cast<std::size_t>(batch),
                                              all.size());
         std::partial_sort(all.begin(), all.begin() + static_cast<long>(n),
                           all.end(), moreBytes);
         out.reserve(static_cast<int>(n));
-        for (std::size_t i = 0; i < n; ++i) {
-            out.append(all[i]);
-            m_byKey.remove(all[i].key);
-        }
+        for (std::size_t i = 0; i < n; ++i)
+            out.append(*all[i]);          // before remove(): it moves entries
+        for (const auto &r : std::as_const(out))
+            m_byKey.remove(r.key);
         return out;
     }
 
@@ -87,10 +83,19 @@ private:
     {
         return r.flow.rxBytes + r.flow.txBytes;
     }
-    static bool moreBytes(const DeepAttributionRequest &a,
-                          const DeepAttributionRequest &b)
+    static bool moreBytes(const DeepAttributionRequest *a,
+                          const DeepAttributionRequest *b)
     {
-        return totalBytes(a) > totalBytes(b);
+        return totalBytes(*a) > totalBytes(*b);
+    }
+
+    [[nodiscard]] std::vector<const DeepAttributionRequest *> pointers() const
+    {
+        std::vector<const DeepAttributionRequest *> all;
+        all.reserve(static_cast<std::size_t>(m_byKey.size()));
+        for (const auto &r : m_byKey)
+            all.push_back(&r);
+        return all;
     }
 
     // Drop quietest entries until within capacity. Returns count dropped.
@@ -104,15 +109,15 @@ private:
         if (m_byKey.size() <= m_cap)
             return 0;
 
-        std::vector<DeepAttributionRequest> all;
-        all.reserve(static_cast<std::size_t>(m_byKey.size()));
-        for (const auto &r : std::as_const(m_byKey))
-            all.push_back(r);
+        auto all = pointers();
         // Keep the loudest m_cap; drop the rest.
         std::partial_sort(all.begin(), all.begin() + m_cap, all.end(), moreBytes);
         const int dropped = static_cast<int>(all.size()) - m_cap;
+        QList<AttributionFlowKey> quietest;
         for (std::size_t i = static_cast<std::size_t>(m_cap); i < all.size(); ++i)
-            m_byKey.remove(all[i].key);
+            quietest.append(all[i]->key);
+        for (const auto &key : std::as_const(quietest))
+            m_byKey.remove(key);
         warnOnce(dropped);
         return dropped;
     }

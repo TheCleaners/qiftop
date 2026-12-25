@@ -62,6 +62,7 @@ bool Application::start()
     m_ifaceSvc->setProcessResolver(m_resolver.get());
     m_connSvc  = new ConnectionsService(m_connMonitor);
     m_connSvc->setProcessDetailsPolicy(m_detailsPolicy);
+    m_connSvc->setRefreshOverrides(m_cacheOverrideMs, m_netnsOverrideMs);
     if (m_resolver) {
         // `container-chain-wire` is gated on the resolver's own
         // `container-chain` capability; mirror that here so we don't
@@ -122,7 +123,8 @@ bool Application::start()
         m_resolver->capabilities().contains(QStringLiteral("process-attribution"))) {
         m_deepWorker = new backend::ResolverDeepWorker(this);
         m_deepWorker->setResolver(m_resolver.get());
-        m_deepWorker->setTuning(backend::resolverTuningFor(m_attrMode));
+        m_deepWorker->setTuning(backend::resolverTuningFor(
+            m_attrMode, m_cacheOverrideMs, m_netnsOverrideMs));
         m_deepWorker->setActive(m_attrMode != backend::AttributionEagerness::Off);
         m_connSvc->setDeepWorker(m_deepWorker);
         m_ifaceSvc->setAsyncRefinement(true);

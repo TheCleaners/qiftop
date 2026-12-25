@@ -116,42 +116,65 @@ AgentProbe probeAgent()
 
 } // namespace
 
+// The command line, shared by main() and the display-less --help / --version.
+struct CommandLine {
+    QCommandLineParser parser;
+    QCommandLineOption verboseOpt{QStringLiteral("verbose"),
+        QStringLiteral("Print diagnostic information to stderr "
+                       "(privilege escalation, backend errors, …).")};
+    QCommandLineOption noAgentOpt{QStringLiteral("no-agent"),
+        QStringLiteral("Skip the system-bus agent and always use the in-process "
+                       "backend (development / debugging).")};
+    QCommandLineOption ifaceOpt{QStringList{QStringLiteral("i"), QStringLiteral("interface")},
+        QStringLiteral("Open on the Connections tab and restrict it to flows on "
+                       "<iface> (may be given more than once). Matches iftop(8)."),
+        QStringLiteral("iface")};
+    QCommandLineOption trayOpt{QStringLiteral("tray"),
+        QStringLiteral("Start with no main window visible — only the system tray "
+                       "icon. Used by the XDG autostart entry installed via "
+                       "Settings → Tray → Start on login.")};
+
+    CommandLine()
+    {
+        parser.setApplicationDescription(QStringLiteral("qiftop — Qt6 network monitor"));
+        parser.addHelpOption();
+        parser.addVersionOption();
+        parser.addOption(verboseOpt);
+        parser.addOption(noAgentOpt);
+        parser.addOption(ifaceOpt);
+        parser.addOption(trayOpt);
+    }
+};
+
 int main(int argc, char *argv[])
 {
-    QApplication app(argc, argv);
     QCoreApplication::setOrganizationName(QStringLiteral("qiftop"));
     QCoreApplication::setApplicationName(QStringLiteral("qiftop"));
     QCoreApplication::setApplicationVersion(QStringLiteral(QIFTOP_VERSION));
-    // Picks up dist/desktop/qiftop.svg from the hicolor theme once installed;
+
+    // QApplication aborts without a display; these two need none.
+    const auto wants = [&](std::initializer_list<const char *> names) {
+        return std::any_of(argv + 1, argv + argc, [&](const char *arg) {
+            return std::ranges::any_of(names, [&](const char *n) { return qstrcmp(arg, n) == 0; });
+        });
+    };
+    if (wants({"-h", "--help", "--help-all", "-v", "--version"})) {
+        const QCoreApplication core(argc, argv);
+        CommandLine().parser.process(core);
+    }
+
+    QApplication app(argc, argv);
+    // Picks up the installed icon from the hicolor theme once installed;
     // falls through silently when running from the build tree.
     QGuiApplication::setDesktopFileName(QStringLiteral("io.github.thecleaners.qiftop"));
-    QApplication::setWindowIcon(QIcon::fromTheme(QStringLiteral("qiftop")));
+    QApplication::setWindowIcon(QIcon::fromTheme(
+        QStringLiteral("io.github.thecleaners.qiftop")));
 
-    QCommandLineParser parser;
-    parser.setApplicationDescription(QStringLiteral("qiftop — Qt6 network monitor"));
-    parser.addHelpOption();
-    parser.addVersionOption();
-    QCommandLineOption verboseOpt(QStringLiteral("verbose"),
-        QStringLiteral("Print diagnostic information to stderr "
-                       "(privilege escalation, backend errors, …)."));
-    QCommandLineOption noAgentOpt(QStringLiteral("no-agent"),
-        QStringLiteral("Skip the system-bus agent and always use the in-process "
-                       "backend (development / debugging)."));
-    QCommandLineOption ifaceOpt(QStringList{QStringLiteral("i"), QStringLiteral("interface")},
-        QStringLiteral("Open on the Connections tab and restrict it to flows on "
-                       "<iface> (may be given more than once). Matches iftop(8)."),
-        QStringLiteral("iface"));
-    QCommandLineOption trayOpt(QStringLiteral("tray"),
-        QStringLiteral("Start with no main window visible — only the system tray "
-                       "icon. Used by the XDG autostart entry installed via "
-                       "Settings → Tray → Start on login."));
-    parser.addOption(verboseOpt);
-    parser.addOption(noAgentOpt);
-    parser.addOption(ifaceOpt);
-    parser.addOption(trayOpt);
+    CommandLine cmd;
+    QCommandLineParser &parser = cmd.parser;
     parser.process(app);
 
-    util::logging::setVerbose(parser.isSet(verboseOpt));
+    util::logging::setVerbose(parser.isSet(cmd.verboseOpt));
 
     qRegisterMetaType<InterfaceStats>();
     qRegisterMetaType<QList<InterfaceStats>>();
@@ -180,7 +203,7 @@ int main(int argc, char *argv[])
     std::unique_ptr<NetworkMonitor>    netMonitor;
     std::unique_ptr<ConnectionMonitor> connMonitor;
 
-    const auto probe = parser.isSet(noAgentOpt) ? AgentProbe{} : probeAgent();
+    const auto probe = parser.isSet(cmd.noAgentOpt) ? AgentProbe{} : probeAgent();
     const bool useAgent = probe.reachable;
     if (useAgent) {
         qCInfo(lcVerbose) << "main: using DBus agent" << kAgentBusName
@@ -223,14 +246,23 @@ int main(int argc, char *argv[])
                 netMonitor.get())) {
             QObject::connect(dbusNet, &qiftop::backend::dbus_client::DBusNetworkMonitor::agentCadenceChanged,
                              &window, &MainWindow::notifyAgentCadence);
+            // A restarted agent may be another version with other features.
+            QObject::connect(dbusNet, &NetworkMonitor::availableChanged, &window,
+                             [&window, dbusNet, &connMonitor](bool available) {
+                if (!available) return;
+                const AgentProbe p = probeAgent();
+                if (!p.reachable) return;
+                dbusNet->setAgentCapabilities(p.capabilities);
+                window.setBackendInfo(true, p.version, qiftop::backend::mergeCapabilities(
+                                                           dbusNet, connMonitor.get()));
+            });
         }
     }
     // --tray suppresses the initial window show; the tray icon (set up
     // by MainWindow's ctor) remains the only visible surface, and the
-    // user can click it to summon the window. If the tray turns out
-    // not to be available (no host), the window will be unreachable
-    // until they re-launch without --tray — we log a warning then.
-    const bool startInTray = parser.isSet(trayOpt);
+    // user can click it to summon the window. If no tray turns up,
+    // MainWindow shows the window minimized instead.
+    const bool startInTray = parser.isSet(cmd.trayOpt);
     if (!startInTray)
         window.show();
     else
@@ -238,7 +270,7 @@ int main(int argc, char *argv[])
 
     // -i <iface> [-i <iface> …] — restrict the Connections view to the named
     // interfaces (transient, not persisted) and jump to that tab.
-    const QStringList cliIfaces = parser.values(ifaceOpt);
+    const QStringList cliIfaces = parser.values(cmd.ifaceOpt);
     if (!cliIfaces.isEmpty()) {
         QStringList unique = cliIfaces;
         unique.removeDuplicates();

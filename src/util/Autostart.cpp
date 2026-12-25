@@ -4,6 +4,8 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QRegularExpression>
+#include <QSaveFile>
 #include <QSettings>
 #include <QStandardPaths>
 
@@ -39,6 +41,21 @@ QString execPath()
 QString entryPath()
 {
     return autostartDir() + QLatin1Char('/') + QLatin1String(kFileName);
+}
+
+// Desktop Entry Specification, "The Exec key": quote the argument, escape
+// " ` $ \\ in it, then escape backslashes again for the string value. % starts a
+// field code. Plain paths are left as they are.
+QString quoteExecArg(QString arg)
+{
+    static const QRegularExpression plain(QStringLiteral("^[A-Za-z0-9_./+:@=-]+$"));
+    if (plain.match(arg).hasMatch())
+        return arg;
+    static const QRegularExpression special(QStringLiteral("([\"`$\\\\])"));
+    arg.replace(special, QStringLiteral("\\\\1"));
+    arg.replace(QLatin1Char('%'), QStringLiteral("%%"));
+    return QLatin1Char('"') + arg.replace(QStringLiteral("\\"), QStringLiteral("\\\\"))
+         + QLatin1Char('"');
 }
 
 bool isEnabled()
@@ -81,8 +98,8 @@ bool setEnabled(bool enabled)
     // Hand-rolled because it's 8 keys and that's smaller than parsing
     // the installed dist/desktop/qiftop.desktop, mutating Exec, and
     // re-serializing. Keys are stable XDG vocabulary.
-    QFile f(path);
-    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) {
+    QSaveFile f(path);
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Text)) {
         qWarning("autostart: failed to open %s: %s",
                  qUtf8Printable(path), qUtf8Printable(f.errorString()));
         return false;
@@ -93,14 +110,18 @@ bool setEnabled(bool enabled)
         "Name=qiftop\n"
         "Comment=Qt6 iftop-style network monitor\n"
         "Exec=%1 --tray\n"
-        "Icon=qiftop\n"
+        "Icon=io.github.thecleaners.qiftop\n"
         "Terminal=false\n"
         "Categories=Network;Monitor;\n"
         "X-GNOME-Autostart-enabled=true\n"
         "Hidden=false\n")
-        .arg(execPath());
+        .arg(quoteExecArg(execPath()));
     f.write(body.toUtf8());
-    f.close();
+    if (!f.commit()) {
+        qWarning("autostart: failed to write %s: %s",
+                 qUtf8Printable(path), qUtf8Printable(f.errorString()));
+        return false;
+    }
     // .desktop files in autostart don't need +x — XDG launchers exec
     // the Exec= line directly. Permissions left at the default (umask).
     return true;

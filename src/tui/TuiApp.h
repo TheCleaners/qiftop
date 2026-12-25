@@ -1,10 +1,12 @@
 #pragma once
 
 #include <QObject>
+#include <QElapsedTimer>
 #include <QHash>
 #include <QSet>
 
 #include <functional>
+#include <optional>
 
 #include "tui/Screen.h"
 #include "tui/TuiFormat.h"
@@ -69,6 +71,13 @@ public:
     void setBackendInfo(bool usingAgent, const QString &version,
                         const QStringList &caps);
 
+    // Standing problems, shown on the last line until they are over (empty =
+    // over). The source stopped answering / may not read connections / counts
+    // no bytes per connection.
+    void setSourceNotice(const QString &text)     { setNotice(m_sourceNotice, text); }
+    void setPermissionNotice(const QString &text) { setNotice(m_permissionNotice, text); }
+    void setAccountingNotice(const QString &text) { setNotice(m_accountingNotice, text); }
+
 private:
     // A single declarative, runtime-adjustable preference. value() renders the
     // current value; adjust(dir) changes it (dir = -1 left, +1 right/activate).
@@ -90,8 +99,7 @@ private:
     void  handleInfoKey(int key);              // key routing while Help/About open
     void  handleDetailKey(int key);            // key routing while a row Detail is open
     void  openDetail();                        // open the Detail overlay for the cursor row
-    void  openGroupDetail();                   // open the group-info overlay for a header
-    // Ensure on-demand details for `pid` are requested (once) if not cached.
+    // Ask for fresh details of `pid`, unless a request is under way.
     void  ensureProcessDetails(qint32 pid);
     void  exportCurrentView(const QString &explicitPath = QString()); // write CSV
     void  promptExportFilename();              // start the "save as" prompt (W)
@@ -99,7 +107,13 @@ private:
     void  applyAggregatorSettings();           // push flags into the aggregator
     void  loadSettings();                      // restore view/sort/toggles/theme
     void  saveSettings() const;                // persist them (QSettings)
-    void  onDataChanged();                     // data-driven redraw (paused-aware)
+    void  onDataChanged(View view);            // data-driven redraw (paused-aware)
+    void  setNotice(QString &slot, const QString &text);
+    [[nodiscard]] QString currentNotice() const;
+    void  setView(View v);
+    void  setGroupBy(GroupBy g);
+    void  updateSmoothTimer();                 // runs only while it changes the screen
+    [[nodiscard]] const qiftop::backend::ProcessDetails *detailsFor(const Connection &c) const;
     void  handleFilterKey(int key);            // key routing while editing a filter
     void  handleExportKey(int key);            // key routing while typing a filename
     void  commitFilter();                      // parse m_filterDraft -> m_filterExpr
@@ -145,24 +159,33 @@ private:
     // identity key (flows) and the group key it belongs to. Drives cursor
     // navigation, the Detail overlay, and group collapse/expand.
     struct RowRef {
-        bool    selectable = false; // cursor may land here (headers AND members)
-        bool    header     = false; // true for a group header row
-        QString key;                // flow identity (members only)
+        bool    header = false;     // true for a group header row
+        FlowKey flow;               // flow identity (connections)
+        QString iface;              // interface name (interfaces)
         QString groupKey;           // owning group key (headers and members)
+        [[nodiscard]] bool sameAs(const RowRef &o) const
+        {
+            return header == o.header && iface == o.iface && flow == o.flow
+                && (!header || groupKey == o.groupKey);
+        }
     };
     QList<RowRef> m_rowRefs;
-    void moveCursor(int delta);   // move selection over landable rows
+    void moveCursor(int delta);
+    // The row the user selected. The cursor stays on it, at the same height on
+    // the screen, however the rows are re-sorted. Unset while the cursor rests
+    // on the first row, which then simply shows whatever comes first.
+    std::optional<RowRef> m_ifaceAnchor;
+    std::optional<RowRef> m_connAnchor;
+    [[nodiscard]] int cursorRow() const
+    { return m_view == View::Interfaces ? m_ifaceCursor : m_connCursor; }
+    [[nodiscard]] const RowRef *cursorRef() const;
+    void cursorToTop();           // Connections: the row set changed
+    [[nodiscard]] int bodyHeight() const;
 
     // Group keys the user has collapsed (Connections view, when grouped). Keyed
     // by the same group key buildFrame buckets on, so collapse survives the
     // per-tick frame rebuild. Cleared when the grouping mode changes.
     QSet<QString> m_collapsedGroups;
-    // When set, after the next buildFrame the cursor is moved onto this group's
-    // header row (used so collapsing keeps the cursor on the folded header).
-    // A separate validity flag is needed because the empty string is itself a
-    // valid group key (the "(unattributed)" / "(no container)" bucket).
-    QString m_cursorTargetGroup;
-    bool    m_cursorTargetValid = false;
     void collapseAtCursor();      // h/Left: fold the cursor's group
     void expandAtCursor();        // l/Right on a collapsed header: unfold
     void toggleCollapseAtCursor();// Enter/Space on a header: fold/unfold
@@ -170,12 +193,10 @@ private:
 
     // Detail overlay target: the stable key + view of the row whose details are
     // shown. Rebuilt live each frame from the current rows so rates stay fresh.
-    QString m_detailKey;
+    RowRef  m_detailRow;
     View    m_detailView = View::Connections;
     // When the Detail overlay shows a GROUP header (Enter on a header) rather
-    // than a flow: the group key + the grouping mode it was opened in. Empty
-    // m_detailGroupKey ⇒ the overlay is a per-flow/interface detail.
-    QString m_detailGroupKey;
+    // than a flow (m_detailRow.header): the grouping mode it was opened in.
     GroupBy m_detailGroupBy = GroupBy::None;
 
     // Modal overlays (only one open at a time). Settings = runtime toggles,
@@ -185,6 +206,8 @@ private:
     Overlay m_overlay = Overlay::None;
     int  m_settingsSel    = 0;
     int  m_fieldsSel      = 0;
+    int  m_infoScroll     = 0;   // Help / About / Detail
+    bool scrollInfo(int key);    // PgUp/PgDn/Home/End; false = not a scroll key
 
     // Runtime-toggleable settings (the modal). Defaults mirror main.cpp's
     // initial aggregator wiring (smoothing on @ 300ms, UDP-by-peer on).
@@ -223,7 +246,7 @@ private:
     QString                     m_attributionEagerness;
     std::function<void(QString)> m_requestEagerness;
     QHash<qint32, qiftop::backend::ProcessDetails> m_procDetails;
-    QSet<qint32> m_detailsRequested;         // de-dup in-flight requests
+    QHash<qint32, QElapsedTimer> m_detailsRequested; // under way since
     QList<SettingItem> m_settings;           // declarative settings model
 
     // Pause: freeze live updates so the snapshot can be read.
@@ -245,9 +268,19 @@ private:
     QString               m_filterDraft;   // text being typed
     bool                  m_exportPrompt  = false; // "save as" filename prompt (W)
     QString               m_exportDraft;   // filename being typed
+    QString               m_exportExisting; // file the user was warned about
     QString               m_filterText;    // committed text
     qiftop::filter::ExprPtr m_filterExpr;  // parsed (null = match-all)
     QString               m_filterError;   // last parse error (empty = ok)
+
+    QString m_sourceNotice, m_permissionNotice, m_accountingNotice;
+
+    // Command-line values hold for this run: they are saved only once the
+    // user picks something else.
+    std::optional<int>     m_cliTheme;
+    std::optional<int>     m_cliPollMs;
+    std::optional<View>    m_cliView;
+    std::optional<GroupBy> m_cliGroup;
 
     QTimer *m_redrawTimer = nullptr; // single-shot throttle
     QTimer *m_smoothTimer = nullptr; // advanceSmoothing tick
