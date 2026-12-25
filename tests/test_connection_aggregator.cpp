@@ -459,6 +459,83 @@ private slots:
         QCOMPARE(sum, 200.0);
     }
 
+    static Connection steadyUdp(int second, bool swapped = false)
+    {
+        const quint64 moved = 100'000u * quint64(second);
+        Connection c = swapped
+            ? makeFlow(L4Proto::Udp, "10.0.0.9", 51820, "10.0.0.1", 51820, 0, moved)
+            : makeFlow(L4Proto::Udp, "10.0.0.1", 51820, "10.0.0.9", 51820, moved, 0);
+        c.direction = swapped ? Direction::Inbound : Direction::Outbound;
+        return c;
+    }
+    static double totalRate(const ConnectionAggregator &agg)
+    {
+        double sum = 0;
+        for (const auto &r : agg.rows()) sum += r.rxRaw + r.txRaw;
+        return sum;
+    }
+
+    // Listed again after being cut off: what it moved meanwhile isn't a spike.
+    void memberReturningToAFullListHasNoSpike()
+    {
+        QList<Connection> full;
+        for (int i = 0; i < 4095; ++i)
+            full << makeFlow(L4Proto::Tcp, "10.0.0.1", quint16(1000 + i), "1.1.1.1", 443, 10, 0);
+        Connection sibling = makeFlow(L4Proto::Udp, "10.0.0.1", 7, "10.0.0.9", 51820, 10, 0);
+        sibling.direction = Direction::Outbound;
+        full << sibling;
+        auto with = full;
+        ConnectionAggregator agg;
+        with[0] = steadyUdp(1);
+        agg.updateConnections(with, 1'000);
+        for (int s = 2; s < 20; ++s)
+            agg.updateConnections(full, s * 1'000);
+        with[0] = steadyUdp(20);
+        agg.updateConnections(with, 20'000);
+        QCOMPARE(totalRate(agg), 0.0);          // unknown
+        with[0] = steadyUdp(21);
+        agg.updateConnections(with, 21'000);
+        QCOMPARE(totalRate(agg), 100'000.0);
+    }
+
+    // Its ends are read one way, the other, and the first again.
+    void steadyFlowStaysSteadyWhenReKeyed_data()
+    {
+        QTest::addColumn<bool>("combine");
+        QTest::newRow("separate") << false;
+        QTest::newRow("combined") << true;
+    }
+    void steadyFlowStaysSteadyWhenReKeyed()
+    {
+        QFETCH(const bool, combine);
+        ConnectionAggregator agg;
+        agg.setUdpAggregateByPeer(combine);
+        agg.updateConnections({steadyUdp(1)}, 1'000);
+        for (int s = 2; s < 60; ++s) {
+            const bool swapped = (s / 10) % 2 == 1;
+            if (s % 20 == 0)    // the address change behind it is noticed, or not
+                agg.setLocalAddresses({QHostAddress(quint32(s))});
+            agg.updateConnections({steadyUdp(s, swapped)}, s * 1'000);
+            QCOMPARE(totalRate(agg), 100'000.0);
+        }
+    }
+
+    void combiningAgainHidesNoTraffic()
+    {
+        const Connection other = makeFlow(L4Proto::Tcp, "10.0.0.1", 1, "1.1.1.1", 443, 0, 0);
+        ConnectionAggregator agg;
+        agg.updateConnections({other, steadyUdp(9)}, 1'000);
+        agg.updateConnections({other}, 2'000);
+        agg.setUdpAggregateByPeer(false);
+        agg.updateConnections({other}, 3'000);
+        agg.setUdpAggregateByPeer(true);
+        agg.updateConnections({other}, 4'000);
+        Connection fresh = steadyUdp(10);
+        fresh.local.port = 5;
+        agg.updateConnections({other, fresh}, 5'000);
+        QCOMPARE(totalRate(agg), 1'000'000.0);
+    }
+
     // Many members come and go; every byte counts exactly once.
     void combinedChurnMatchesTheTruth()
     {

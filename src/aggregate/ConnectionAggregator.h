@@ -164,8 +164,7 @@ private:
     // A combined row: everything its members have added so far.
     struct UdpAggState {
         Counters   total;
-        Counters   old;            // of `total`: moved before the previous snapshot,
-                                   // though only added with this one
+        Counters   old;            // of `total`: moved before the previous snapshot
         qint64     lastSeenMs = 0;
         quint64    tick = 0;       // snapshot `snapshot` belongs to
         Connection snapshot;       // the row's, taken from its lead member
@@ -175,8 +174,10 @@ private:
     };
     struct UdpAggMember {
         Counters     now, before;  // `before`: in the previous snapshot
-        Counters     old;          // when first seen: moved before that snapshot
-        bool         isNew = true;
+        // For a member that wasn't in the previous snapshot (isNew): what it had
+        // moved by then, and whether that is certain.
+        Counters     old;
+        bool         isNew = true, oldKnown = false;
         quint64      tick = 0;
         qint64       lastSeenMs = 0;
         UdpAggState *row = nullptr;

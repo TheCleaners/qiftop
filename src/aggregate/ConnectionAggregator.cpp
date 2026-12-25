@@ -293,7 +293,7 @@ ConnectionAggregator::countersUnderOtherKey(const FlowKey &k) const
             other.direction = d;
             if (const auto p = m_prev.constFind(other); p != m_prev.constEnd())
                 return seen(p->rxBytes, p->txBytes);
-            if (const auto m = m_udpMembers.constFind(other); m != m_udpMembers.constEnd())
+            if (const auto m = m_udpMembers.constFind(other); m != m_udpMembers.constEnd() && m->tick + 1 == m_tick)
                 return seen(m->now.rxBytes, m->now.txBytes);
         }
     }
@@ -323,9 +323,13 @@ QList<Connection> ConnectionAggregator::combineByPeer(const QList<Connection> &c
         const quint16 port = std::exchange(ownPort, 0);
 
         UdpAggMember &mem = m_udpMembers[memberKey];
-        if (!mem.row) {
+        if (!mem.row)
             mem.row = &m_udpAgg[rowKey];
-            mem.old = countersUnderOtherKey(memberKey).value_or(Counters{});
+        if (mem.tick + 1 < m_tick || mem.tick == 0) { // not in the previous snapshot
+            const auto was = countersUnderOtherKey(memberKey);
+            mem.isNew    = true;
+            mem.oldKnown = was.has_value();
+            mem.old      = was.value_or(mem.now);
         }
         UdpAggState &row = *mem.row;
         if (mem.tick != m_tick) {
@@ -345,7 +349,7 @@ QList<Connection> ConnectionAggregator::combineByPeer(const QList<Connection> &c
         const bool first = row.tick != m_tick;
         if (first) {
             row.tick = m_tick;
-            row.old  = {};
+            row.old  = row.total;
             rows.append(&row);
         }
         const auto rank = [&](bool hasOwner, quint16 p, const Connection &f) {
@@ -373,12 +377,16 @@ QList<Connection> ConnectionAggregator::combineByPeer(const QList<Connection> &c
             t.rxPackets += m.now.rxPackets - std::min(from.rxPackets, m.now.rxPackets);
             t.txPackets += m.now.txPackets - std::min(from.txPackets, m.now.txPackets);
             if (std::exchange(m.isNew, false)) {
-                const Counters old = m_newRowsUnknown > 0 ? m.now : m.old;
                 // Fewer now than then: another flow with the same ports.
-                if (m.now.rxBytes >= old.rxBytes && m.now.txBytes >= old.txBytes) {
-                    m.row->old.rxBytes += old.rxBytes;
-                    m.row->old.txBytes += old.txBytes;
-                }
+                const bool same = m.now.rxBytes >= m.old.rxBytes
+                               && m.now.txBytes >= m.old.txBytes;
+                const Counters old = same && m.oldKnown   ? m.old
+                                   : m_newRowsUnknown > 0 ? m.now
+                                   : same                 ? m.old : Counters{};
+                // `total` has had `from` since before.
+                Counters &o = m.row->old;
+                o.rxBytes += old.rxBytes - std::min(from.rxBytes, old.rxBytes);
+                o.txBytes += old.txBytes - std::min(from.txBytes, old.txBytes);
             }
         }
     }
@@ -469,25 +477,21 @@ void ConnectionAggregator::updateConnections(QList<Connection> connections, qint
                               const Row *stale) -> std::optional<Counters> {
         if (deltaMs <= 0)
             return std::nullopt;
-        const auto combined = m_combined.constFind(k);
-        const Counters old = combined != m_combined.constEnd() ? *combined : Counters{};
-        const auto of = [&](const Connection &p) {
-            return Counters{p.rxBytes + old.rxBytes, p.txBytes + old.txBytes, 0, 0};
-        };
+        if (const auto combined = m_combined.constFind(k); combined != m_combined.constEnd())
+            return *combined;
+        const auto of = [](const Connection &p) { return Counters{p.rxBytes, p.txBytes, 0, 0}; };
         if (const auto p = m_prev.constFind(k); p != m_prev.constEnd())
             return of(*p);
-        if (combined == m_combined.constEnd()) {
-            if (const auto was = countersUnderOtherKey(k);
-                was && c.rxBytes >= was->rxBytes && c.txBytes >= was->txBytes)
-                return was;
-        }
+        if (const auto was = countersUnderOtherKey(k);
+            was && c.rxBytes >= was->rxBytes && c.txBytes >= was->txBytes)
+            return was;
         if (m_newRowsUnknown > 0)
             return std::nullopt;
         // Back after missing from some snapshots, unless it is a new flow with
         // an old one's ports.
         if (stale && c.rxBytes >= stale->current.rxBytes && c.txBytes >= stale->current.txBytes)
             return of(stale->current);
-        return old;
+        return Counters{};
     };
 
     // --- update existing rows / mark survivors as stale ---
