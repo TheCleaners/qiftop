@@ -183,6 +183,9 @@ sudo apt install \
 # Optional: name processes that exit within milliseconds (eBPF). On Debian and
 # Ubuntu 26.04, `bpftool` instead of `linux-tools-generic`.
 sudo apt install clang libbpf-dev linux-tools-generic
+
+# To build packages
+sudo apt install file dpkg-dev
 ```
 
 `cmake` prints `eBPF birth attribution ENABLED` when the optional part is found.
@@ -220,6 +223,7 @@ ls *.deb
 # nqiftop_<ver>_amd64.deb
 # qiftop-agent_<ver>_amd64.deb
 # qiftop_<ver>_amd64.deb
+# qiftop-monitoring-plugin_<ver>_amd64.deb
 ```
 
 Fedora (`.rpm`) — requires `rpm-build` and Fedora `-devel` packages, so build
@@ -233,6 +237,7 @@ ls *.rpm
 # qiftop-libs-<ver>-1.fc44.x86_64.rpm
 # qiftop-devel-<ver>-1.fc44.x86_64.rpm
 # nqiftop-<ver>-1.fc44.x86_64.rpm
+# qiftop-monitoring-plugin-<ver>-1.fc44.x86_64.rpm
 ```
 
 Package dependencies are resolved automatically. `qiftop` and `nqiftop` can

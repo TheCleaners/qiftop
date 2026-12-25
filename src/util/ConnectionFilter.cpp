@@ -719,6 +719,28 @@ ParseResult parse(const QString &input)
     return p.parse();
 }
 
+QString hostNameTerm(const ExprPtr &expr)
+{
+    if (!expr) return {};
+    if (const auto *n = std::get_if<Not>(&expr->node)) return hostNameTerm(n->child);
+    const auto either = [](const ExprPtr &a, const ExprPtr &b) {
+        const QString first = hostNameTerm(a);
+        return first.isEmpty() ? hostNameTerm(b) : first;
+    };
+    if (const auto *n = std::get_if<And>(&expr->node)) return either(n->lhs, n->rhs);
+    if (const auto *n = std::get_if<Or>(&expr->node))  return either(n->lhs, n->rhs);
+
+    const auto &p = std::get<Predicate>(expr->node);
+    if (p.field != Field::Host) return {};
+    // Addresses have no letters after f, but may end in an interface (%eth0),
+    // and patterns have escapes (\\d).
+    static const QRegularExpression ignored(QStringLiteral("%.*|\\\\."));
+    static const QRegularExpression letter(QStringLiteral("[g-z]"),
+                                           QRegularExpression::CaseInsensitiveOption);
+    QString rest = p.textValue;
+    return rest.remove(ignored).contains(letter) ? p.textValue : QString();
+}
+
 bool matches(const ExprPtr &expr, const Context &ctx)
 {
     return evalExpr(expr, ctx);

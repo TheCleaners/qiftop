@@ -131,7 +131,21 @@ set(QIFTOP_HAVE_BPF OFF)
 if(QIFTOP_ENABLE_BPF AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     find_package(PkgConfig)
     find_program(QIFTOP_CLANG_BPF NAMES clang)
-    find_program(QIFTOP_BPFTOOL   NAMES bpftool /usr/sbin/bpftool)
+    # Ubuntu's bpftool is a wrapper that fails when the tools for the running
+    # kernel aren't installed. Any version will do for generating the skeleton.
+    file(GLOB _bpftools /usr/lib/linux-tools/*/bpftool /usr/lib/linux-tools-*/bpftool)
+    find_program(_bpftool_path NAMES bpftool PATHS /usr/sbin NO_CACHE)
+    set(_bpftool_works)
+    foreach(_tool IN LISTS QIFTOP_BPFTOOL _bpftool_path _bpftools)
+        if(_tool AND NOT _bpftool_works)
+            execute_process(COMMAND ${_tool} version
+                RESULT_VARIABLE _rc OUTPUT_QUIET ERROR_QUIET)
+            if(_rc EQUAL 0)
+                set(_bpftool_works ${_tool})
+            endif()
+        endif()
+    endforeach()
+    set(QIFTOP_BPFTOOL "${_bpftool_works}" CACHE FILEPATH "bpftool" FORCE)
     if(PkgConfig_FOUND)
         pkg_check_modules(LIBBPF libbpf>=1.0)        # not REQUIRED — optional
     endif()
@@ -619,8 +633,14 @@ if(TARGET qiftop-agent)
 
     # Default configuration file. Marked as a Debian conffile (see
     # dist/debian/conffiles) so dpkg will preserve user edits across upgrades.
-    install(FILES dist/conf/agent.conf
-            DESTINATION /etc/qiftop
+    # `cmake --install` straight into the system leaves an existing file alone.
+    install(CODE "
+        if(\"\$ENV{DESTDIR}\" STREQUAL \"\" AND EXISTS /etc/qiftop/agent.conf)
+            message(STATUS \"Keeping: /etc/qiftop/agent.conf\")
+        else()
+            file(INSTALL DESTINATION /etc/qiftop TYPE FILE FILES
+                 \"${CMAKE_CURRENT_SOURCE_DIR}/dist/conf/agent.conf\")
+        endif()"
             COMPONENT qiftop-agent)
 
     # nftables shim that the agent's systemd unit loads via ExecStartPre to

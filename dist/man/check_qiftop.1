@@ -70,7 +70,9 @@ Mutually exclusive with
 .TP
 .BI \-\-filter " expr"
 Restrict the check to flows matching a qiftop filter expression, aggregating
-their rate. For a per\-interface flow check use
+their rate. Host names are not looked up: give addresses to
+.B host
+(a name there is an error). For a per\-interface flow check use
 .BR "\-\-filter iface=<name>" .
 Mutually exclusive with
 .BR \-\-iface .

@@ -441,6 +441,28 @@ private slots:
         QVERIFY2(t.elapsed() < 500, qPrintable(QString::number(t.elapsed())));
     }
 
+    void hostNameTerms_data()
+    {
+        QTest::addColumn<QString>("expr");
+        QTest::addColumn<QString>("name");
+        QTest::newRow("empty")      << QString() << QString();
+        QTest::newRow("name")       << QStringLiteral("host:blob.example.test") << QStringLiteral("blob.example.test");
+        QTest::newRow("nested")     << QStringLiteral("tcp and not (port=1 or host=Myhost)") << QStringLiteral("Myhost");
+        QTest::newRow("name regex") << QStringLiteral("host ~ amazonaws") << QStringLiteral("amazonaws");
+        QTest::newRow("v4")         << QStringLiteral("host=10.0.0.1") << QString();
+        QTest::newRow("v4 regex")   << QStringLiteral("host ~ \"^10\\.\\d+\"") << QString();
+        QTest::newRow("scoped v6")  << QStringLiteral("host=fe80::1%wlan0") << QString();
+        QTest::newRow("process")    << QStringLiteral("comm:nginx") << QString();
+    }
+    void hostNameTerms()
+    {
+        QFETCH(QString, expr);
+        QFETCH(QString, name);
+        const auto r = parse(expr);
+        QVERIFY2(r.error.isEmpty(), qPrintable(r.error));
+        QCOMPARE(qiftop::filter::hostNameTerm(r.expr), name);
+    }
+
     void unknownOwnerIsNotRoot()
     {
         Connection c;

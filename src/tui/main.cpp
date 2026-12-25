@@ -248,6 +248,8 @@ int main(int argc, char *argv[])
     parser.addOption(themeOpt);
     parser.addOption(viewOpt);
     parser.addOption(groupOpt);
+    if (!parser.parse(app.arguments()))
+        return usageError(parser.errorText());
     parser.process(app);
 
     // Declared before everything but the application, so it goes second to last.

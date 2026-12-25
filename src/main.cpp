@@ -175,12 +175,16 @@ int main(int argc, char *argv[])
 
     CommandLine cmd;
     QCommandLineParser &parser = cmd.parser;
-    parser.process(app);
-    if (!parser.positionalArguments().isEmpty()) {
-        std::fprintf(stderr, "qiftop: unexpected argument \"%s\"\n",
-                     qPrintable(parser.positionalArguments().first()));
+    QString wrong;
+    if (!parser.parse(QCoreApplication::arguments()))
+        wrong = parser.errorText();
+    else if (!parser.positionalArguments().isEmpty())
+        wrong = QStringLiteral("unexpected argument \"%1\"").arg(parser.positionalArguments().first());
+    if (!wrong.isEmpty()) {
+        std::fprintf(stderr, "qiftop: %s\n", qPrintable(wrong));
         return 2;
     }
+    parser.process(app);
 
     // Declared before everything but the application, so it goes second to last.
     // Host name lookups can't be stopped, and Qt waits for them when the

@@ -61,6 +61,14 @@ jobs:
           echo "Build type:      ${build_type}"
           echo "Strip binaries:  ${strip_files}"
 
+      - name: Check that the release is described
+        if: ${{ !contains(github.ref_name, '-') }}
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          grep -F "## [${VERSION}]" CHANGELOG.md
+          grep -F "<release version=\"${VERSION}\"" dist/desktop/*.metainfo.xml
+
       - name: Install build dependencies
         run: |
           sudo apt-get update

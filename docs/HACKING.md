@@ -287,18 +287,12 @@ done
 
 ### Packaging
 
-The `.deb`s are **regenerated automatically on every build** that re-links
-`qiftop-agent`. This is a developer convenience; disable with:
-
 ```bash
-cmake -S . -B build -DQIFTOP_AUTO_PACKAGE=OFF
+(cd build && cpack -G DEB)   # needs file and dpkg-dev
 ```
 
-To force a manual run (rare):
-
-```bash
-(cd build && cpack -G DEB)
-```
+With `-DQIFTOP_AUTO_PACKAGE=ON`, every build that re-links `qiftop-agent` does
+this by itself.
 
 DEB output (component packages):
 ```
@@ -937,22 +931,13 @@ should not appear.
 
 ### Stale package after `cpack`
 
-The auto-package `add_custom_command(POST_BUILD)` is wired to the
-`qiftop-agent` target only — client-only edits (e.g. anything in
-`src/ui/`) build & link the new `qiftop` binary but **do not** trigger
-a package regen, so reinstalling `build/qiftop_*_amd64.deb` can keep
-installing the *previous* client. Symptom: edits seem to have no effect
-at runtime even though the build succeeded.
-
-Two fixes:
+A build doesn't update the `.deb`s, and with `QIFTOP_AUTO_PACKAGE=ON` only one
+that re-links `qiftop-agent` does. Symptom: edits seem to have no effect at
+runtime even though the build succeeded. Run `cpack` again:
 
 ```bash
-# Force a repackage by hand:
 (cd build && cpack -G DEB)
 sudo apt install ./build/libqiftop0_*.deb ./build/qiftop_*.deb
-
-# Or touch the agent so the POST_BUILD hook fires:
-touch src/agent/main.cpp && cmake --build build -j$(nproc)
 ```
 
 If the cpack manifest itself looks stale, nuke and retry:
