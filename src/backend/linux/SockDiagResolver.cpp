@@ -235,7 +235,8 @@ struct SockDiagResolver::Impl {
             walkFlowOwners();
             const qint64 end = clock.elapsed();
             nextQuickWalkMs  = nextRefreshAt(end, end - now, cacheTtlMs);
-            if ((owner = knownOwner(inode))) return owner;
+            owner = knownOwner(inode);
+            if (owner) return owner;
         }
         if (const qint64 start = clock.elapsed(); start >= nextProcWalkMs) {
             walkedAtMs = start;

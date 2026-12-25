@@ -17,6 +17,8 @@ public:
         if (roles.isEmpty() || roles.contains(Qt::SizeHintRole))
             QTreeView::dataChanged(topLeft, bottomRight, roles);
         else if (QAccessible::isActive())
+            // Skipping QTreeView's version is the point.
+            // NOLINTNEXTLINE(bugprone-parent-virtual-call)
             QAbstractItemView::dataChanged(topLeft, bottomRight, roles);
         else
             // Not the base class: it asks where the rows are, for which older

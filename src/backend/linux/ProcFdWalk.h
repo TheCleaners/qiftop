@@ -8,6 +8,7 @@
 
 #include <cerrno>
 #include <cstdio>
+#include <cstdlib>
 #include <optional>
 
 #include <dirent.h>
@@ -57,6 +58,10 @@ public:
         std::snprintf(path, sizeof(path), "/proc/%ld", pid);
         const uid_t uid   = ::stat(path, &st) == 0 ? st.st_uid : 0;
         const int   dirFd = ::dirfd(dir);
+        if (dirFd < 0) {
+            ::closedir(dir);
+            return false;
+        }
         qint64     &ofUser = m_perUser[uid];
         int         ofPid  = 0;
         while (const dirent *de = ::readdir(dir)) {
@@ -70,7 +75,7 @@ public:
             ++m_total;
             int error = 0;
             if (const auto inode = socketInodeAt(dirFd, de->d_name, &error))
-                found(*inode, ::atoi(de->d_name));
+                found(*inode, int(::strtol(de->d_name, nullptr, 10)));
             if (error == EACCES) ++m_denied;
             else if (error == 0) ++m_read;
         }
