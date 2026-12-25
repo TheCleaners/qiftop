@@ -195,6 +195,7 @@ target_link_libraries(test_network_model PRIVATE Qt6::Widgets)
 qiftop_add_test(test_priv_escalator
     test_priv_escalator.cpp
     ${CMAKE_SOURCE_DIR}/src/util/PrivilegeEscalator.cpp
+    ${CMAKE_SOURCE_DIR}/src/backend/PlatformInfo.cpp
     ${CMAKE_SOURCE_DIR}/src/util/Logging.cpp)
 
 qiftop_add_test(test_process_resolver_null
@@ -313,8 +314,14 @@ if(QIFTOP_BUILD_INTEGRATION_TESTS AND TARGET qiftop-agent)
     target_compile_definitions(test_agent_lost PRIVATE
         "QIFTOP_AGENT_BINARY=\"$<TARGET_FILE:qiftop-agent>\"")
     add_dependencies(test_agent_lost qiftop-agent)
-    # Both own the agent's name on the session bus.
-    set_tests_properties(test_agent_integration test_agent_lost PROPERTIES
+
+    qiftop_add_test(test_check_qiftop test_check_qiftop.cpp)
+    target_link_libraries(test_check_qiftop PRIVATE qiftoplib Qt6::DBus)
+    target_compile_definitions(test_check_qiftop PRIVATE
+        "CHECK_QIFTOP_BINARY=\"$<TARGET_FILE:check_qiftop>\"")
+    add_dependencies(test_check_qiftop check_qiftop)
+    # These own the agent's name on the session bus.
+    set_tests_properties(test_agent_integration test_agent_lost test_check_qiftop PROPERTIES
         RESOURCE_LOCK qiftop-agent-bus-name)
 endif()
 

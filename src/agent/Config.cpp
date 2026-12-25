@@ -2,7 +2,9 @@
 
 #include <QFileInfo>
 #include <QRegularExpression>
+#include <QFile>
 #include <QSettings>
+#include <QTemporaryFile>
 #include <QStringList>
 #include <QtDebug>
 
@@ -43,6 +45,32 @@ qint64 parseInt(const QString &key, const QString &text, qint64 fallback)
                          << "is not a number — ignoring it";
     return fallback;
 }
+
+// QSettings only knows comments with ';'. In a line with '#' a stray quote would
+// make it take the following lines for part of the same value, so it reads a
+// copy without them.
+struct ConfigFile {
+    explicit ConfigFile(const QString &path)
+        : ini(withoutComments(path, copy), QSettings::IniFormat)
+    {}
+
+    QTemporaryFile copy;
+    QSettings      ini;
+
+private:
+    static QString withoutComments(const QString &path, QTemporaryFile &copy)
+    {
+        QFile in(path);
+        if (!in.open(QIODevice::ReadOnly) || !copy.open())
+            return path;
+        while (!in.atEnd()) {
+            const QByteArray line = in.readLine();
+            if (!line.trimmed().startsWith('#'))
+                copy.write(line);
+        }
+        return copy.flush() ? copy.fileName() : path;
+    }
+};
 
 qint64 readInt(const QSettings &ini, const QString &iniKey, qint64 fallback)
 {
@@ -102,7 +130,8 @@ IdleManager::Config loadIdleConfig(const QString &path)
                                     << "— using built-in defaults";
         return cfg;
     }
-    QSettings ini(path, QSettings::IniFormat);
+    const ConfigFile file(path);
+    const QSettings &ini = file.ini;
 
     // Reasonable bounds: nothing below 10 ms (would be a hard DoS on the
     // netlink subsystem); nothing above one hour (clearly a typo).
@@ -213,7 +242,8 @@ AttributionConfig loadAttributionConfig(const QString &path)
                                     << path << "— using built-in defaults";
         return cfg;
     }
-    QSettings ini(path, QSettings::IniFormat);
+    const ConfigFile file(path);
+    const QSettings &ini = file.ini;
 
     const QString eagerness = ini.value(QStringLiteral("attribution/eagerness"),
                                         QStringLiteral("balanced"))
@@ -286,7 +316,8 @@ ProcessDetailsPolicy loadProcessDetailsPolicy(const QString &path)
     ProcessDetailsPolicy pol; // default: Owner
     if (!QFileInfo::exists(path))
         return pol;
-    QSettings ini(path, QSettings::IniFormat);
+    const ConfigFile file(path);
+    const QSettings &ini = file.ini;
 
     const QString mode = ini.value(QStringLiteral("process_details/disclosure"),
                                     QStringLiteral("owner")).toString().trimmed().toLower();

@@ -344,6 +344,29 @@ private slots:
         QCOMPARE(chain[1].id, QString(12, QLatin1Char('c')));
     }
 
+    void containerOnlyOnV1Lines()
+    {
+        // Hybrid v1/v2 hosts: the v2 line needn't know about the container.
+        using qiftop::backend::cgroup::classifyProcCgroup;
+        const QString id(64, QLatin1Char('a'));
+        const QString v1 = QStringLiteral("12:misc:/\n11:pids:/docker/%1\n"
+                                          "1:name=systemd:/docker/%1\n").arg(id);
+        for (const auto &v2 : {QString(), QStringLiteral("0::/\n"),
+                               QStringLiteral("0::/system.slice/docker.service\n")}) {
+            for (const QString &text : {v1 + v2, v2 + v1}) {
+                const auto info = classifyProcCgroup(text);
+                QVERIFY2(info, qPrintable(text));
+                QCOMPARE(info->runtime, QStringLiteral("docker"));
+            }
+        }
+        // No container anywhere: still the systemd unit, and nothing for a user session.
+        const auto unit = classifyProcCgroup(
+            u"5:devices:/\n1:name=systemd:/system.slice/nginx.service\n0::/system.slice/nginx.service\n");
+        QVERIFY(unit);
+        QCOMPARE(unit->runtime, QStringLiteral("systemd"));
+        QVERIFY(!classifyProcCgroup(u"5:devices:/user.slice\n0::/user.slice/user-1000.slice/session-2.scope\n"));
+    }
+
     void kubepodsFallbackWhenNoRuntimeScope()
     {
         // If the leaf isn't a recognised runtime scope but the path

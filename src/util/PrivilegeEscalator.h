@@ -58,6 +58,9 @@ public:
     // original values. Empty values are skipped.
     [[nodiscard]] static QProcessEnvironment filterEnv(const QProcessEnvironment &in);
 
+    // The child's whole environment, as "KEY=VALUE". Exposed for tests.
+    [[nodiscard]] static QStringList sessionEnv();
+
     // The fixed list of directories searched when resolving a privilege
     // helper binary (pkexec, sudo, kdesu, …). Matches the PATH forced into
     // the privileged child. Exposed for tests / auditing.

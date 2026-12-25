@@ -39,6 +39,12 @@ protected:
                               const QStyleOptionViewItem &option,
                               const QModelIndex &index) const;
 
+    // After initStyleOption(). When we drew the background (`ownBg`), keeps the
+    // style from drawing one over it, and makes the text colours readable on it.
+    // Returns the colour text must be readable on, or an invalid one.
+    static QColor adaptToBackground(QStyleOptionViewItem &opt, const QModelIndex &index,
+                                    bool ownBg);
+
     // The view this delegate paints into (may be null). Subclasses use
     // it to query live column widths for wrap-aware sizeHint().
     [[nodiscard]] QAbstractItemView *view() const { return m_view; }

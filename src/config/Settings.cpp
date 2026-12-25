@@ -58,6 +58,7 @@ constexpr auto kChipColorDetail  = "connections/chipColorDetail";
 
 Settings::Settings(QObject *parent)
     : QObject(parent)
+    , m_store(qiftop::platform::openSettings())
 {
     // Refuse to write QSettings into another user's $HOME when running
     // privileged (e.g. `sudo -E nqiftop`, or the GUI self-elevation re-exec
@@ -120,7 +121,7 @@ void Settings::load()
     if (m_rateSmoothingMs == 0 && m_store.contains(kRateSmoothingSecsLegacy)) {
         const int legacy = m_store.value(kRateSmoothingSecsLegacy).toInt();
         if (legacy > 0) {
-            m_rateSmoothingMs = legacy * 1000;
+            m_rateSmoothingMs = std::min(legacy, 60) * 1000;
             if (m_persist)
                 m_store.setValue(QString::fromLatin1(kRateSmoothingMs),
                                  m_rateSmoothingMs);

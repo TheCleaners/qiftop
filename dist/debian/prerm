@@ -1,0 +1,10 @@
+#!/bin/sh
+# prerm for qiftop-agent
+set -e
+
+# Undo a `systemctl enable`, while the unit file is still there.
+if [ "$1" = "remove" ] && [ -d /run/systemd/system ]; then
+    systemctl --no-reload disable --now qiftop-agent.service >/dev/null 2>&1 || true
+fi
+
+exit 0

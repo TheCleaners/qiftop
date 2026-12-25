@@ -17,7 +17,7 @@ _check_qiftop()
     esac
 
     if [[ "$cur" == -* ]]; then
-        COMPREPLY=( $(compgen -W '--warning --critical --metric --iface --filter --session --timeout --interval-ms' -- "$cur") )
+        COMPREPLY=( $(compgen -W '--warning --critical --metric --iface --filter --session --timeout --interval-ms --help --version' -- "$cur") )
     fi
 }
 complete -F _check_qiftop check_qiftop

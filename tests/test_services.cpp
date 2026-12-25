@@ -4,6 +4,7 @@
 #include <optional>
 
 #include "agent/ConnectionsService.h"
+#include "agent/FreshReply.h"
 #include "agent/InterfacesService.h"
 #include "agent/AttributionHintManager.h"
 #include "backend/DeepAttributionWorker.h"
@@ -195,6 +196,41 @@ private slots:
         QCOMPARE(cached.size(), 2);
         QCOMPARE(cached[0].name, QStringLiteral("eth0"));
         QCOMPARE(cached[1].name, QStringLiteral("lo"));
+    }
+
+    // Clients clear their rates when told of a pause; a poll that was still
+    // running must not bring them back.
+    void snapshotArrivingAfterPauseIsNotSent()
+    {
+        qiftop::tests::FakeNetworkMonitor monitor;
+        qiftop::agent::InterfacesService service(&monitor);
+        QSignalSpy changed(&service, &qiftop::agent::InterfacesService::StatsChanged);
+        qiftop::tests::FakeConnectionMonitor flows;
+        qiftop::agent::IdleManager idle(&monitor, &flows, {});
+        service.setIdleManager(&idle);
+        emit idle.cadenceChanged(0);
+        monitor.emitSnapshot({qiftop::tests::mkIface("eth0", 2, 100, 200)});
+        QCOMPARE(changed.size(), 0);
+        emit idle.cadenceChanged(1000);
+        monitor.emitSnapshot({qiftop::tests::mkIface("eth0", 2, 100, 200)});
+        QCOMPARE(changed.size(), 1);
+    }
+
+    void snapshotArrivingAfterPauseIsNotFresh()
+    {
+        qiftop::agent::FreshReply reply([] { return QVariant(); }, nullptr);
+        QVERIFY(!reply.isFresh());
+        reply.setPaused(false);
+        reply.setFresh();
+        QVERIFY(reply.isFresh());
+        reply.setPaused(true);
+        QVERIFY(!reply.isFresh());
+        reply.setFresh();            // a poll that was still running
+        QVERIFY(!reply.isFresh());
+        reply.setPaused(false);
+        QVERIFY(!reply.isFresh());   // until the next poll delivers
+        reply.setFresh();
+        QVERIFY(reply.isFresh());
     }
 
     void connectionsServiceCapsAndEnrichesFakeSnapshot()

@@ -36,8 +36,8 @@ QString endpointText(const Endpoint &e, L4Proto proto)
     QString host = e.address.toString();
     if (!l4proto::hasPorts(proto))
         return host;
-    return e.isIPv6() ? QStringLiteral("[%1]:%2").arg(host).arg(e.port)
-                      : QStringLiteral("%1:%2").arg(host).arg(e.port);
+    return e.isIPv6() ? QStringLiteral("[%1]:%2").arg(host, QString::number(e.port))
+                      : QStringLiteral("%1:%2").arg(host, QString::number(e.port));
 }
 
 // Backspace: remove what the user sees as one character.
@@ -828,7 +828,11 @@ void TuiApp::buildModal(Frame &f) const
             Connection rep;
             int flows = 0;
             bool found = false;
-            for (const auto &r : (m_paused ? m_frozenConnRows : m_connAgg->rows())) {
+            // The members the list shows.
+            const auto &all = m_paused ? m_frozenConnRows : m_connAgg->rows();
+            for (int i : displayedConnectionIndices(all, *m_connAgg, m_connSortField,
+                                                    m_connSortDesc, m_filterExpr)) {
+                const auto &r = all[i];
                 if (groupKeyFor(m_detailGroupBy, r.current) != m_detailRow.groupKey)
                     continue;
                 if (!found) { rep = r.current; found = true; }

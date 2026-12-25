@@ -14,18 +14,19 @@ points.
 
 - **`qiftop`** — the Qt 6 desktop GUI.
 - **`nqiftop`** — an ncurses terminal UI for SSH and headless machines.
-- **`check_qiftop`** (package `qiftop-monitoring-plugin`) — a Nagios/Icinga
-  plugin that alerts on interface or filtered flow rates.
+- **`check_qiftop`** (package `qiftop-monitoring-plugin`, installed as
+  `/usr/libexec/qiftop/check_qiftop`) — a Nagios/Icinga plugin that alerts on
+  interface or filtered flow rates.
 - **`qiftop-agent`** — a privileged DBus daemon that collects network data and
   serves unprivileged clients.
 - **`libqiftop`** — a Widgets-free shared Qt library (`qiftop::qiftop`) for
   building your own qiftop-powered tools.
 
 ![qiftop grouping live synthetic traffic by process and touring the
-preferences dialog](https://github.com/TheCleaners/qiftop/releases/download/v0.3.2/demo.gif)
+preferences dialog](https://github.com/TheCleaners/qiftop/releases/download/v0.4.0/demo.gif)
 
 ![nqiftop showing connections grouped by container with the row gauge, the
-settings panel and live theme switching](https://github.com/TheCleaners/qiftop/releases/download/v0.3.2/nqiftop-demo.gif)
+settings panel and live theme switching](https://github.com/TheCleaners/qiftop/releases/download/v0.4.0/nqiftop-demo.gif)
 
 > Both captures are driven entirely by **synthetic data** (reserved
 > documentation addresses + `example.*` hostnames) — see
@@ -97,7 +98,8 @@ not regularly tested.</sub>
 
 ### Package repository (recommended)
 
-Signed **apt** (Debian/Ubuntu) and **dnf** (Fedora) repositories are hosted at
+Signed **apt** (Ubuntu 24.04 or later, Debian 13 or later) and **dnf** (Fedora 44)
+repositories, for x86-64, are hosted at
 <https://thecleaners.github.io/qiftop/>.
 
 **Debian / Ubuntu:**
@@ -133,6 +135,10 @@ sudo dnf install nqiftop qiftop-devel
 ```
 
 The Nagios/Icinga plugin is `qiftop-monitoring-plugin` on both.
+
+**Log out and in again after installing.** The agent only answers members of the
+`netdev` group. Installing it with `sudo` adds you to that group, which takes
+effect at the next login. Other users: `sudo usermod -aG netdev <user>`.
 
 The repositories are signed with the qiftop package signing key (fingerprint
 `7AC658ABFADD1AAF6E0EDA6F6DD33D47032BD42D`).
@@ -177,12 +183,27 @@ sudo apt install \
     libnl-3-dev libnl-route-3-dev \
     libnetfilter-conntrack-dev \
     libncurses-dev
+
+# Optional: name processes that exit within milliseconds (eBPF). On Debian and
+# Ubuntu 26.04, `bpftool` instead of `linux-tools-generic`.
+sudo apt install clang libbpf-dev linux-tools-generic
+
+# To build packages
+sudo apt install file dpkg-dev
 ```
+
+`cmake` prints `eBPF birth attribution ENABLED` when the optional part is found.
 
 ## Install from a local build
 
+The systemd unit and the DBus activation file expect the agent in `/usr/bin`, so
+build with that prefix (and remove the packages first, if installed):
+
 ```sh
+cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr
+cmake --build build -j$(nproc)
 sudo cmake --install build
+sudo ldconfig && sudo systemctl daemon-reload
 # the agent activates on demand over DBus, or:
 sudo systemctl start qiftop-agent
 ```
@@ -206,6 +227,7 @@ ls *.deb
 # nqiftop_<ver>_amd64.deb
 # qiftop-agent_<ver>_amd64.deb
 # qiftop_<ver>_amd64.deb
+# qiftop-monitoring-plugin_<ver>_amd64.deb
 ```
 
 Fedora (`.rpm`) — requires `rpm-build` and Fedora `-devel` packages, so build
@@ -219,6 +241,7 @@ ls *.rpm
 # qiftop-libs-<ver>-1.fc44.x86_64.rpm
 # qiftop-devel-<ver>-1.fc44.x86_64.rpm
 # nqiftop-<ver>-1.fc44.x86_64.rpm
+# qiftop-monitoring-plugin-<ver>-1.fc44.x86_64.rpm
 ```
 
 Package dependencies are resolved automatically. `qiftop` and `nqiftop` can

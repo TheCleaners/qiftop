@@ -19,22 +19,28 @@
 #include <qiftop/backend/dbus/DBusConnectionMonitor.h>
 #include <qiftop/dbus/Types.h>
 
+#include <QCommandLineOption>
+#include <QCommandLineParser>
 #include <QCoreApplication>
+#include <QElapsedTimer>
 #include <QDateTime>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QTimer>
 
 #include <cstdio>
+#include <cstdlib>
 
 using qiftop::aggregate::ConnectionAggregator;
 using qiftop::backend::dbus_client::DBusConnectionMonitor;
 
 namespace {
 
-QString endpoint(const Endpoint &e)
+QString endpoint(const Endpoint &e, L4Proto proto)
 {
     const QString host = e.address.toString();
+    if (!l4proto::hasPorts(proto))
+        return host;        // for ICMP, `port` is the echo id
     return e.isIPv6() ? QStringLiteral("[%1]:%2").arg(host).arg(e.port)
                       : QStringLiteral("%1:%2").arg(host).arg(e.port);
 }
@@ -48,15 +54,16 @@ const char *directionStr(Direction d)
     }
 }
 
-int argValue(const QStringList &args, const QString &flag, int dflt)
+// Like QCommandLineParser, says what is wrong and exits.
+int number(const QCommandLineParser &parser, const QCommandLineOption &opt)
 {
-    const int i = args.indexOf(flag);
-    if (i >= 0 && i + 1 < args.size()) {
-        bool ok = false;
-        const int v = args.at(i + 1).toInt(&ok);
-        if (ok) return v;
+    bool ok = false;
+    const int v = parser.value(opt).toInt(&ok);
+    if (!ok || v < 0) {
+        std::fprintf(stderr, "--%s needs a number\n", qPrintable(opt.names().constFirst()));
+        std::exit(2);
     }
-    return dflt;
+    return v;
 }
 
 } // namespace
@@ -69,20 +76,33 @@ int main(int argc, char **argv)
     qRegisterMetaType<QList<Connection>>();
     qiftop::dbus::registerTypes();
 
-    const QStringList args = app.arguments();
-    const bool sessionBus  = args.contains(QStringLiteral("--session"));
-    const bool once        = args.contains(QStringLiteral("--once"));
-    const int intervalMs   = argValue(args, QStringLiteral("--interval-ms"), 1000);
+    QCommandLineParser parser;
+    parser.setApplicationDescription(QStringLiteral("Connections from qiftop-agent as NDJSON"));
+    parser.addHelpOption();
+    const QCommandLineOption sessionOpt(QStringLiteral("session"), QStringLiteral("Use the agent on the session bus (development)."));
+    const QCommandLineOption onceOpt(QStringLiteral("once"), QStringLiteral("Print one snapshot and exit."));
+    const QCommandLineOption intervalOpt(QStringLiteral("interval-ms"), QStringLiteral("Milliseconds between snapshots."),
+        QStringLiteral("n"), QStringLiteral("1000"));
+    parser.addOptions({sessionOpt, onceOpt, intervalOpt});
+    parser.process(app);
+    const bool sessionBus  = parser.isSet(sessionOpt);
+    const bool once        = parser.isSet(onceOpt);
+    const int intervalMs   = number(parser, intervalOpt);
 
     auto *monitor = new DBusConnectionMonitor(sessionBus, &app);
     auto *agg     = new ConnectionAggregator(&app);
+    agg->setUdpAggregateByPeer(false);  // one line per flow, not per peer
 
     QObject::connect(monitor, &ConnectionMonitor::connectionsUpdated,
                      agg,     &ConnectionAggregator::updateConnections);
 
-    const auto emitSnapshot = [agg, once, &app] {
-        if (once && !agg->hasRates())
+    const auto emitSnapshot = [agg, once, intervalMs, &app, last = QElapsedTimer()]() mutable {
+        if (!agg->hasRates())
             return;     // rates need two samples
+        // Other clients, or its configuration, may have the agent send more often.
+        if (last.isValid() && last.elapsed() < intervalMs * 9 / 10)
+            return;
+        last.start();
         const qint64 t = QDateTime::currentMSecsSinceEpoch();
         for (const ConnectionAggregator::Row &r : agg->rows()) {
             if (r.stale)
@@ -91,8 +111,8 @@ int main(int argc, char **argv)
             QJsonObject o{
                 {QStringLiteral("t"),        t},
                 {QStringLiteral("proto"),    l4ProtoToString(c.proto)},
-                {QStringLiteral("local"),    endpoint(c.local)},
-                {QStringLiteral("remote"),   endpoint(c.remote)},
+                {QStringLiteral("local"),    endpoint(c.local, c.proto)},
+                {QStringLiteral("remote"),   endpoint(c.remote, c.proto)},
                 {QStringLiteral("iface"),    c.iface},
                 {QStringLiteral("direction"), QLatin1String(directionStr(c.direction))},
                 {QStringLiteral("rx_rate"),  r.rxRaw},
@@ -122,6 +142,15 @@ int main(int argc, char **argv)
     // Connected after the aggregator's own slot, so it sees the new rows. One
     // batch per snapshot: when the agent stops, so does the output.
     QObject::connect(monitor, &ConnectionMonitor::connectionsUpdated, &app, emitSnapshot);
+
+    // Without the right to read connections the agent sends empty lists.
+    QObject::connect(monitor, &ConnectionMonitor::permissionDenied, &app, [once, &app](const QString &why) {
+        std::fprintf(stderr, "qiftop-ndjson-connections: qiftop-agent can't read connections: %s\n", qPrintable(why));
+        if (once) app.exit(1);
+    });
+    QObject::connect(monitor, &ConnectionMonitor::accountingUnavailable, &app, [](const QString &why) {
+        std::fprintf(stderr, "qiftop-ndjson-connections: all rates are 0: %s\n", qPrintable(why));
+    });
 
     monitor->setDesiredIntervalMs(intervalMs);
     monitor->start();

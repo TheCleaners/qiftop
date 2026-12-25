@@ -9,6 +9,7 @@ dnf -y --setopt=install_weak_deps=False --setopt=fastestmirror=True \
     cmake ninja-build gcc-c++ pkgconf-pkg-config rpm-build \
     qt6-qtbase-devel qt6-qtbase-private-devel mesa-libGL-devel \
     libnl3-devel libnfnetlink-devel libnetfilter_conntrack-devel \
+    ncurses-devel clang bpftool libbpf-devel \
     dbus-daemon systemd shadow-utils >/tmp/dnf.log 2>&1 \
     || { tail -25 /tmp/dnf.log; exit 1; }
 echo "deps OK"
@@ -16,6 +17,7 @@ echo "deps OK"
 echo "===== copy source + configure ====="
 mkdir -p /work && cp -a /src/. /work/ && cd /work
 rm -rf build build-* CMakeCache.txt
+export CXXFLAGS="$(rpm --eval '%{optflags}')" LDFLAGS="$(rpm --eval '%{build_ldflags}')"
 cmake -S . -B build -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \
     -DQIFTOP_BUILD_TESTS=OFF \

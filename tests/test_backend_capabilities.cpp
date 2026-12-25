@@ -286,8 +286,9 @@ private slots:
         const QSet<QString> caps = asSet(conn.capabilities());
         QVERIFY(caps.contains(QStringLiteral("iana-proto")));
         QVERIFY(caps.contains(QStringLiteral("direction-on-wire")));
-        // BsdSocketResolver attributes a PID on every BSD.
+#  if defined(__FreeBSD__) || defined(__NetBSD__)
         QVERIFY(caps.contains(QStringLiteral("process-attribution-wire")));
+#  endif
         // FreeBSD additionally tags jailed flows; the other BSDs don't.
 #  ifdef __FreeBSD__
         QVERIFY(caps.contains(QStringLiteral("container-attribution-wire")));

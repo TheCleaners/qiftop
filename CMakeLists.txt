@@ -7,8 +7,11 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 # libqiftop is a SHARED library that absorbs the static backend_<platform>
 # lib, so every object that can end up inside it must be position-independent.
-# (Executables become PIE, which is already the toolchain default.)
+# Executables become PIE; the check is what makes CMake pass -pie to the linker
+# (Debian's gcc does it by itself, Fedora's doesn't).
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+include(CheckPIESupported)
+check_pie_supported()
 
 # Emit compile_commands.json for editors / language servers (clangd, VS Code,
 # etc.). Honoured by the Makefile and Ninja generators; harmlessly ignored by
@@ -128,7 +131,21 @@ set(QIFTOP_HAVE_BPF OFF)
 if(QIFTOP_ENABLE_BPF AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     find_package(PkgConfig)
     find_program(QIFTOP_CLANG_BPF NAMES clang)
-    find_program(QIFTOP_BPFTOOL   NAMES bpftool /usr/sbin/bpftool)
+    # Ubuntu's bpftool is a wrapper that fails when the tools for the running
+    # kernel aren't installed. Any version will do for generating the skeleton.
+    file(GLOB _bpftools /usr/lib/linux-tools/*/bpftool /usr/lib/linux-tools-*/bpftool)
+    find_program(_bpftool_path NAMES bpftool PATHS /usr/sbin NO_CACHE)
+    set(_bpftool_works)
+    foreach(_tool IN LISTS QIFTOP_BPFTOOL _bpftool_path _bpftools)
+        if(_tool AND NOT _bpftool_works)
+            execute_process(COMMAND ${_tool} version
+                RESULT_VARIABLE _rc OUTPUT_QUIET ERROR_QUIET)
+            if(_rc EQUAL 0)
+                set(_bpftool_works ${_tool})
+            endif()
+        endif()
+    endforeach()
+    set(QIFTOP_BPFTOOL "${_bpftool_works}" CACHE FILEPATH "bpftool" FORCE)
     if(PkgConfig_FOUND)
         pkg_check_modules(LIBBPF libbpf>=1.0)        # not REQUIRED — optional
     endif()
@@ -207,6 +224,7 @@ add_library(qiftoplib SHARED
     src/backend/Attribution.cpp
     src/backend/DeepAttributionWorker.cpp
     src/backend/ResolverDeepWorker.cpp
+    src/backend/dbus/AgentLink.cpp
     src/backend/dbus/DBusNetworkMonitor.cpp
     src/backend/dbus/DBusConnectionMonitor.cpp
     src/config/Settings.cpp
@@ -412,6 +430,7 @@ install(DIRECTORY src/backend/
         DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/qiftop/backend
         COMPONENT libqiftop-dev
         FILES_MATCHING PATTERN "*.h"
+        PATTERN "AgentLink.h" EXCLUDE
         PATTERN "linux" EXCLUDE
         PATTERN "bsd" EXCLUDE)
 
@@ -610,14 +629,22 @@ if(TARGET qiftop-agent)
     # systemd unit (absolute path — must be picked up by systemd regardless of
     # CMAKE_INSTALL_PREFIX; pkg-config could be used for the systemd-detected
     # location but /lib/systemd/system is correct on every Debian-derived distro).
+    set(QIFTOP_SYSTEMD_UNIT_DIR "/lib/systemd/system" CACHE STRING
+        "Where the agent's systemd unit is installed")
     install(FILES dist/systemd/qiftop-agent.service
-            DESTINATION /lib/systemd/system
+            DESTINATION "${QIFTOP_SYSTEMD_UNIT_DIR}"
             COMPONENT qiftop-agent)
 
     # Default configuration file. Marked as a Debian conffile (see
     # dist/debian/conffiles) so dpkg will preserve user edits across upgrades.
-    install(FILES dist/conf/agent.conf
-            DESTINATION /etc/qiftop
+    # `cmake --install` straight into the system leaves an existing file alone.
+    install(CODE "
+        if(\"\$ENV{DESTDIR}\" STREQUAL \"\" AND EXISTS /etc/qiftop/agent.conf)
+            message(STATUS \"Keeping: /etc/qiftop/agent.conf\")
+        else()
+            file(INSTALL DESTINATION /etc/qiftop TYPE FILE FILES
+                 \"${CMAKE_CURRENT_SOURCE_DIR}/dist/conf/agent.conf\")
+        endif()"
             COMPONENT qiftop-agent)
 
     # nftables shim that the agent's systemd unit loads via ExecStartPre to
@@ -660,6 +687,10 @@ set(CPACK_DEBIAN_ENABLE_COMPONENT_DEPENDS ON)
 # pre-release tag, qiftop_0.2~rc1_amd64.deb).
 set(CPACK_DEBIAN_FILE_NAME          "DEB-DEFAULT")
 set(CPACK_DEBIAN_PACKAGE_SHLIBDEPS  ON)
+# CPack looks dpkg-shlibdeps up in this variable; ours also accepts the library
+# names of Debian 13 and later Ubuntus.
+set(CPACK_SHLIBDEPS_EXECUTABLE "${CMAKE_SOURCE_DIR}/dist/debian/shlibdeps.sh")
+set(CPACK_PROJECT_CONFIG_FILE  "${CMAKE_SOURCE_DIR}/dist/debian/cpack-config.cmake")
 # Generate a Debian `shlibs` control file for packages that ship a shared
 # library (libqiftop0). Without it lintian errors with `no-shlibs`, and
 # downstream packages linking libqiftop can't auto-derive their dependency.
@@ -691,7 +722,7 @@ set(CPACK_DEBIAN_PACKAGE_PRIORITY   "optional")
 
 # --- GUI package ------------------------------------------------------------
 set(CPACK_DEBIAN_QIFTOP_PACKAGE_NAME         "qiftop")
-set(CPACK_DEBIAN_QIFTOP_PACKAGE_DEPENDS      "libc6, libqt6core6t64 | libqt6core6, libqt6widgets6, libqt6network6, libqt6dbus6, libqiftop0 (= ${CPACK_PACKAGE_VERSION})")
+set(CPACK_DEBIAN_QIFTOP_PACKAGE_DEPENDS      "libc6, libqiftop0 (= ${CPACK_PACKAGE_VERSION})")
 # Pin to the exact package version built in this run (incl. any ~rcN suffix)
 # so the GUI Recommends matches the agent .deb produced alongside it.
 set(CPACK_DEBIAN_QIFTOP_PACKAGE_RECOMMENDS   "qiftop-agent (= ${CPACK_PACKAGE_VERSION})")
@@ -704,7 +735,7 @@ fall back to running with elevated privileges on demand.")
 
 # --- Agent package ----------------------------------------------------------
 set(CPACK_DEBIAN_QIFTOP-AGENT_PACKAGE_NAME       "qiftop-agent")
-set(CPACK_DEBIAN_QIFTOP-AGENT_PACKAGE_DEPENDS    "libc6, libnl-3-200, libnl-route-3-200, libnetfilter-conntrack3, libqt6core6t64 | libqt6core6, libqt6network6, libqt6dbus6, dbus, libqiftop0 (= ${CPACK_PACKAGE_VERSION})")
+set(CPACK_DEBIAN_QIFTOP-AGENT_PACKAGE_DEPENDS    "libc6, libnl-3-200, libnl-route-3-200, libnetfilter-conntrack3, dbus, libqiftop0 (= ${CPACK_PACKAGE_VERSION})")
 # nftables is used by the systemd unit's ExecStartPre to wire up per-family
 # conntrack so IPv6 flows actually show up. Soft-recommend so the package
 # still installs on hosts that don't have it (the unit fails the
@@ -724,7 +755,7 @@ in a sandbox with only the capabilities it needs.")
 
 # Run systemctl/dbus reload hooks on install/remove + declare /etc conffiles.
 set(CPACK_DEBIAN_QIFTOP-AGENT_PACKAGE_CONTROL_EXTRA
-    "${CMAKE_SOURCE_DIR}/dist/debian/postinst;${CMAKE_SOURCE_DIR}/dist/debian/postrm;${CMAKE_SOURCE_DIR}/dist/debian/conffiles")
+    "${CMAKE_SOURCE_DIR}/dist/debian/preinst;${CMAKE_SOURCE_DIR}/dist/debian/postinst;${CMAKE_SOURCE_DIR}/dist/debian/prerm;${CMAKE_SOURCE_DIR}/dist/debian/postrm;${CMAKE_SOURCE_DIR}/dist/debian/conffiles")
 
 # --- libqiftop runtime + dev packages ---------------------------------------
 # Debian shared-library convention: lib<name><soversion> for the runtime
@@ -836,6 +867,8 @@ set(CPACK_RPM_QIFTOP-AGENT_USER_FILELIST "%config(noreplace) /etc/qiftop/agent.c
 # maintainer scripts (RPM scriptlet semantics differ — see the files).
 set(CPACK_RPM_QIFTOP-AGENT_POST_INSTALL_SCRIPT_FILE
     "${CMAKE_SOURCE_DIR}/dist/rpm/post-agent.sh")
+set(CPACK_RPM_QIFTOP-AGENT_PRE_UNINSTALL_SCRIPT_FILE
+    "${CMAKE_SOURCE_DIR}/dist/rpm/preun-agent.sh")
 set(CPACK_RPM_QIFTOP-AGENT_POST_UNINSTALL_SCRIPT_FILE
     "${CMAKE_SOURCE_DIR}/dist/rpm/postun-agent.sh")
 # Don't claim ownership of standard system directories that are already owned
@@ -887,10 +920,10 @@ cpack_add_component(check-qiftop
     DESCRIPTION  "Nagios/Icinga/Zabbix-compatible one-shot qiftop threshold checker")
 
 # --- Auto-rebuild .deb packages on every build ------------------------------
-# Convenience for developers: keep the per-component .debs in the build dir
-# always in sync with the freshly-linked binaries. Disable with
-#   cmake -DQIFTOP_AUTO_PACKAGE=OFF
-# in clean-room / CI builds that drive cpack themselves.
+# Convenience for developers on Debian-likes: keep the per-component .debs in
+# the build dir always in sync with the freshly-linked binaries. Enable with
+#   cmake -DQIFTOP_AUTO_PACKAGE=ON
+# Off by default: it needs Debian's packaging tools and slows every build down.
 #
 # Implementation note: we run cpack via add_custom_command(TARGET ... POST_BUILD)
 # rather than a separate ALL custom_target/custom_command pair. The latter
@@ -900,7 +933,7 @@ cpack_add_component(check-qiftop
 # POST_BUILD fires exactly once per link of the named target — no stamps,
 # no file-level DEPENDS on source files, no reconfigure churn.
 option(QIFTOP_AUTO_PACKAGE
-    "Run cpack -G DEB automatically after each build" ON)
+    "Run cpack -G DEB automatically after each build" OFF)
 if(QIFTOP_AUTO_PACKAGE AND TARGET qiftop-agent)
     # cpack installs EVERY component, so all packaged binaries must exist
     # before the hook runs. Without this ordering a clean parallel build (or

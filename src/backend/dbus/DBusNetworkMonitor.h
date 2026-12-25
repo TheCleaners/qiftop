@@ -4,9 +4,13 @@
 
 #include <QDBusMessage>
 
+#include <memory>
+
 class QDBusServiceWatcher;
 
 namespace qiftop::backend::dbus_client {
+
+class AgentLink;
 
 // Client-side NetworkMonitor implementation that consumes the
 // org.qiftop.NetworkAgent1.Interfaces DBus interface published by the
@@ -45,11 +49,13 @@ private slots:
 
 private:
     void onAgentOwnerChanged(bool present);
+    void subscribe();
+    void requestState();
     void requestInitialSnapshot();
     void sendDesiredIntervalAsync(int ms);
     void setAvailable(bool available);
 
-    bool m_useSessionBus = false;
+    std::shared_ptr<AgentLink> m_link;
     bool m_started       = false;
     int  m_desiredMs     = 0; // last hint we sent (also acts as heartbeat value)
     QStringList m_caps;       // agent's merged Capabilities list (seeded by main)

@@ -39,11 +39,16 @@
   <screenshots>
     <screenshot type="default">
       <caption>qiftop showing grouped live traffic and preferences</caption>
-      <image type="source">https://github.com/TheCleaners/qiftop/releases/download/v0.2-rc1/demo.gif</image>
+      <image type="source">https://github.com/TheCleaners/qiftop/releases/download/v0.4.0/demo.gif</image>
     </screenshot>
   </screenshots>
 
   <releases>
+    <release version="0.4.0" date="2026-12-25">
+      <description>
+        <p>Names the process of even the shortest connections, lists every protocol, uses less CPU, and fixes rates, totals and attribution in many corner cases.</p>
+      </description>
+    </release>
     <release version="0.3.2" date="2026-06-18">
       <description>
         <p>Colour themes, and process and container columns in the terminal UI.</p>

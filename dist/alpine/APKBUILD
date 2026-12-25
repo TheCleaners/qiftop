@@ -14,8 +14,8 @@
 # Verified in an alpine:latest container: abuild -r builds and signs the .apk,
 # it installs, and all artifacts land (binaries, libqiftop.so, check_qiftop,
 # both .desktop files + AppStream metainfo, completions, the inert systemd
-# unit, netdev group). Build passes -DQIFTOP_AUTO_PACKAGE=OFF (mandatory: the
-# agent target's POST_BUILD cpack hook otherwise fires mid-build).
+# unit, netdev group). Build passes -DQIFTOP_AUTO_PACKAGE=OFF (the
+# default: with it on, the agent target runs cpack mid-build).
 pkgname=qiftop
 pkgver=0.4.0
 pkgrel=0
@@ -25,8 +25,11 @@ arch="x86_64"
 license="GPL-2.0-or-later"
 depends="dbus hicolor-icon-theme"
 makedepends="
+	bpftool
+	clang
 	cmake
 	g++
+	libbpf-dev
 	libnetfilter_conntrack-dev
 	libnl3-dev
 	ncurses-dev

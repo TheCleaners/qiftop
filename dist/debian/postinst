@@ -42,9 +42,20 @@ if [ -n "${target_user}" ] && getent passwd "${target_user}" >/dev/null 2>&1; th
     fi
 fi
 
-if command -v systemctl >/dev/null 2>&1; then
+if [ -d /run/systemd/system ]; then
     systemctl daemon-reload || true
     systemctl reload dbus.service 2>/dev/null || true
+    # On upgrade, put the new version in place of a running (or enabled) one.
+    # reset-failed: a client may have made D-Bus start it half-way through the
+    # upgrade, often enough to hit systemd's start limit.
+    if [ "$1" = "configure" ] && [ -n "$2" ]; then
+        if [ -e /run/qiftop-agent.was-running ] \
+                || systemctl is-enabled --quiet qiftop-agent.service 2>/dev/null; then
+            systemctl reset-failed qiftop-agent.service 2>/dev/null || true
+            systemctl restart qiftop-agent.service || true
+        fi
+        rm -f /run/qiftop-agent.was-running
+    fi
 fi
 
 exit 0

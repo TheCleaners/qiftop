@@ -212,11 +212,17 @@ private:
     // inside a model reset.
     bool resortGroupsPreservingIndexes();
 
+    // The same, once, before the next repaint (which is a low-priority event).
+    // For rows coming and going: applying a filter is thousands of separate
+    // removals or insertions, and sorting after each stalls the window.
+    void queueResort();
+    bool m_resortQueued = false;
+
     // Rebuilds m_srcIndex from m_groups in one O(N) pass. Called after
     // every STRUCTURAL change (rebuild / sort / incremental insert /
     // incremental remove) — i.e. O(1) times per polling tick — so that
     // the per-row hot paths (mapFromSource, groupIndexForSourceRow,
-    // forwardSourceDataChanged) become O(1) hash lookups instead of
+    // forwardSourceDataChanged) become O(1) lookups instead of
     // O(N) linear scans across every group's srcRows. On a saturated
     // router (4096 flows) the old per-tick cost was O(rows²); now it's
     // O(rows). No-op in Flat mode (m_srcIndex stays empty there —
@@ -235,8 +241,11 @@ private:
     bool m_showGroupDetails = true;
     const QHash<qint32, qiftop::backend::ProcessDetails> *m_details = nullptr;
     // Reverse index: source row → (group index, child row in group).
-    // Empty in Flat mode. Rebuilt en masse by refreshSrcIndex().
-    QHash<int, QPair<int, int>> m_srcIndex;
+    // Empty in Flat mode. Rebuilt en masse by refreshSrcIndex(), once per run
+    // of removed rows when a filter is applied: hence an array, not a hash.
+    QList<QPair<int, int>> m_srcIndex;
+    [[nodiscard]] QPair<int, int> srcPos(int srcRow) const
+    { return m_srcIndex.value(srcRow, {-1, -1}); }
     int m_sortColumn = -1;     // -1 = no sort applied yet
     Qt::SortOrder m_sortOrder = Qt::AscendingOrder;
     // Header-click sort behaviour (see setSortWithinGroups). Default true:

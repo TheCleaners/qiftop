@@ -3,7 +3,13 @@
 
 #include <memory>
 
+#include <sys/stat.h>
+
+#include <QElapsedTimer>
+#include <QSet>
+
 #include "backend/BpfBirthResolver.h"
+#include "backend/PlatformInfo.h"
 #include "backend/linux/BirthContainerLookup.h"
 #include "backend/linux/BpfBirthReader.h"
 #include "backend/linux/ProcSnapshot.h"
@@ -34,6 +40,12 @@ public:
                   return procsnap::pidStartTime(pid).value_or(0);
               }))
     {
+        m_resolver->setStatusProbe(procsnap::readProcStatus);
+        struct stat st{};
+        if (::stat("/proc/self/ns/net", &st) == 0)
+            m_resolver->setHostScope(static_cast<quint32>(st.st_ino),
+                                     [this](const QHostAddress &a) { return isOurs(a); });
+
         // Feed each drained birth into the resolver. The reader thread owns the
         // call; BpfBirthResolver::onBirth is internally synchronised.
         if (captureContainers)
@@ -111,6 +123,22 @@ public:
     }
 
 private:
+    // Only called by the resolver, under its lock.
+    bool isOurs(const QHostAddress &a)
+    {
+        if (a.isLoopback())
+            return true;
+        if (!m_addrsAge.isValid() || m_addrsAge.hasExpired(kAddrsTtlMs)) {
+            m_addrs = platform::hostAddresses().local;
+            m_addrsAge.start();
+        }
+        return m_addrs.contains(a);
+    }
+
+    static constexpr int kAddrsTtlMs = 1000;
+    QSet<QHostAddress> m_addrs;
+    QElapsedTimer      m_addrsAge;
+
     // Declaration order matters for teardown: the reader is destroyed first
     // (reverse order) so its thread is joined before the resolver it feeds.
     std::unique_ptr<BpfBirthResolver> m_resolver;

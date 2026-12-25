@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <utility>
 
+#include "AgentLink.h"
 #include "dbus/Types.h"
 #include "util/Logging.h"
 
@@ -22,24 +23,29 @@ constexpr auto kIface   = "org.qiftop.NetworkAgent1.Interfaces";
 
 DBusNetworkMonitor::DBusNetworkMonitor(bool useSessionBus, QObject *parent)
     : NetworkMonitor(parent)
-    , m_useSessionBus(useSessionBus)
+    , m_link(AgentLink::get(useSessionBus))
 {
+    connect(m_link.get(), &AgentLink::reconnected, this, [this] {
+        if (!m_started) return;
+        m_ownerGone = false; // the hint's reply tells
+        subscribe();
+        requestState();
+    });
 }
 
 DBusNetworkMonitor::~DBusNetworkMonitor() { DBusNetworkMonitor::stop(); }
-
-static QDBusConnection bus(bool session)
-{
-    return session ? QDBusConnection::sessionBus() : QDBusConnection::systemBus();
-}
 
 void DBusNetworkMonitor::start()
 {
     if (m_started) return;
     m_started = true;
-    m_gotSignal = false;
+    subscribe();
+    requestState();
+}
 
-    auto conn = bus(m_useSessionBus);
+void DBusNetworkMonitor::subscribe()
+{
+    auto conn = m_link->bus();
     const bool ok = conn.connect(QString::fromLatin1(kService),
                                  QString::fromLatin1(kPath),
                                  QString::fromLatin1(kIface),
@@ -60,12 +66,18 @@ void DBusNetworkMonitor::start()
     if (!okCad) {
         qCWarning(lcVerbose) << "DBusNetworkMonitor: failed to subscribe to CadenceChanged";
     }
+    delete m_watcher;
     m_watcher = new QDBusServiceWatcher(QString::fromLatin1(kService), conn,
                                         QDBusServiceWatcher::WatchForOwnerChange, this);
     connect(m_watcher, &QDBusServiceWatcher::serviceOwnerChanged, this,
             [this](const QString &, const QString &, const QString &newOwner) {
                 onAgentOwnerChanged(!newOwner.isEmpty());
             });
+}
+
+void DBusNetworkMonitor::requestState()
+{
+    m_gotSignal = false;
     requestInitialSnapshot();
     if (m_desiredMs > 0)
         sendDesiredIntervalAsync(m_desiredMs);
@@ -76,7 +88,7 @@ void DBusNetworkMonitor::stop()
     if (!m_started) return;
     m_started = false;
     delete std::exchange(m_watcher, nullptr);
-    auto conn = bus(m_useSessionBus);
+    auto conn = m_link->bus();
     conn.disconnect(QString::fromLatin1(kService),
                     QString::fromLatin1(kPath),
                     QString::fromLatin1(kIface),
@@ -93,19 +105,18 @@ void DBusNetworkMonitor::onAgentOwnerChanged(bool present)
 {
     if (present) {
         // A new process: it knows nothing of our hint.
-        m_gotSignal = false;
-        requestInitialSnapshot();
-        if (m_desiredMs > 0)
-            sendDesiredIntervalAsync(m_desiredMs);
+        requestState();
     }
     m_ownerGone = !present;
+    if (!present && !m_available)
+        return; // said so already
     m_available = present;
     emit availableChanged(present);
 }
 
 void DBusNetworkMonitor::requestInitialSnapshot()
 {
-    auto conn = bus(m_useSessionBus);
+    auto conn = m_link->bus();
     auto call = QDBusMessage::createMethodCall(QString::fromLatin1(kService),
                                                QString::fromLatin1(kPath),
                                                QString::fromLatin1(kIface),
@@ -180,7 +191,12 @@ void DBusNetworkMonitor::setDesiredIntervalMs(int ms)
 
 void DBusNetworkMonitor::sendDesiredIntervalAsync(int ms)
 {
-    auto conn = bus(m_useSessionBus);
+    auto conn = m_link->bus();
+    if (!conn.isConnected()) { // a call would fail without the watcher noticing
+        setAvailable(false);
+        m_link->check();
+        return;
+    }
     auto call = QDBusMessage::createMethodCall(QString::fromLatin1(kService),
                                                QString::fromLatin1(kPath),
                                                QString::fromLatin1(kIface),
@@ -194,10 +210,14 @@ void DBusNetworkMonitor::sendDesiredIntervalAsync(int ms)
             [this](QDBusPendingCallWatcher *w) {
                 w->deleteLater();
                 const QDBusError::ErrorType err = w->error().type();
-                setAvailable(err != QDBusError::NoReply && err != QDBusError::Timeout
-                             && err != QDBusError::TimedOut
-                             // The bus itself went away; no watcher tells us.
-                             && err != QDBusError::Disconnected);
+                const bool answered = err != QDBusError::NoReply && err != QDBusError::Timeout
+                                   && err != QDBusError::TimedOut
+                                   && err != QDBusError::ServiceUnknown
+                                   // The bus itself went away; no watcher tells us.
+                                   && err != QDBusError::Disconnected;
+                setAvailable(answered);
+                if (!answered)
+                    m_link->check();
             });
 }
 

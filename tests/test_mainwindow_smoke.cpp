@@ -36,6 +36,7 @@
 #include <QFrame>
 #include <QHeaderView>
 #include <QLabel>
+#include <QClipboard>
 #include <QLineEdit>
 #include <QMenu>
 #include <QScrollBar>
@@ -46,6 +47,7 @@
 #include <QTest>
 #include <QTimer>
 #include <QListWidget>
+#include <QMenuBar>
 #include <QStackedWidget>
 #include <QTabWidget>
 #include <QToolButton>
@@ -55,6 +57,7 @@
 #include "ui/ConnectionModel.h"
 #include "ui/ConnectionTreeView.h"
 #include "ui/SettingsDialog.h"
+#include "ui/TrayManager.h"
 #include "ui/MainWindow.h"
 #include "fakes/FakeMonitors.h"
 
@@ -82,7 +85,7 @@ public:
     {
         m_origXdg     = qEnvironmentVariable("XDG_CONFIG_HOME");
         m_origXdgSet  = qEnvironmentVariableIsSet("XDG_CONFIG_HOME");
-        qputenv("XDG_CONFIG_HOME", QFile::encodeName(m_dir.path()));
+        qputenv("XDG_CONFIG_HOME", QFile::encodeName(dir().path()));
         // Force every persisted key back to its default on entry —
         // covers the case where QSettings cached its location from
         // an earlier test in the same process.
@@ -100,9 +103,15 @@ public:
         else
             qunsetenv("XDG_CONFIG_HOME");
     }
-    QString path() const { return m_dir.path(); }
+    QString path() const { return dir().path(); }
 private:
-    QTemporaryDir m_dir;
+    // One for the whole process: QSettings goes on writing to the first one, and
+    // would create it again after it had been removed.
+    static const QTemporaryDir &dir()
+    {
+        static const QTemporaryDir d;
+        return d;
+    }
     QString       m_origXdg;
     bool          m_origXdgSet = false;
 };
@@ -793,6 +802,28 @@ private slots:
         QVERIFY(!m->index(0, 0).data(ConnectionModel::IsStaleRole).toBool());
     }
 
+    // Right after installation the group membership isn't active yet.
+    void refusedByAgentSaysHowToGetAccess()
+    {
+        SettingsSandbox sandbox;
+        Settings settings;
+        FakeNetworkMonitor    netMon;
+        FakeConnectionMonitor connMon;
+        FakeDnsResolver       dns;
+        MainWindow w(&settings, &netMon, &connMon, &dns);
+        w.setAgentDenied(true);
+        w.setBackendInfo(false, QString(), QStringList{});
+        auto *hint = w.findChild<QLabel*>(QStringLiteral("connEmptyOverlay"));
+        QVERIFY(hint);
+        QVERIFY(hint->text().contains(QStringLiteral("Generate some traffic")));
+        connMon.emitPermissionDenied(QStringLiteral("Operation not permitted"));
+        const auto labels = w.findChildren<QLabel*>();
+        QVERIFY(std::ranges::any_of(labels, [](const QLabel *l) {
+            return l->text().contains(QStringLiteral("netdev"));
+        }));
+        QVERIFY(!hint->text().contains(QStringLiteral("Generate some traffic")));
+    }
+
     // #6 permissionDeniedBannerShowsAndIsNotClobbered. The banner has
     // an explicit precedence guard: a later (less severe)
     // accountingUnavailable must NOT overwrite an EPERM banner that's
@@ -823,13 +854,13 @@ private slots:
         connMon.emitPermissionDenied(QStringLiteral("Operation not permitted"));
         QTest::qWait(20);
         QVERIFY(banner->isVisible());
-        QVERIFY(label->text().contains(QStringLiteral("CAP_NET_ADMIN")));
+        QVERIFY(label->text().contains(QStringLiteral("Operation not permitted")));
 
         // A later accounting hint must NOT clobber the EPERM banner.
         connMon.emitAccountingUnavailable(QStringLiteral("acct off"));
         QTest::qWait(20);
         QVERIFY(banner->isVisible());
-        QVERIFY2(label->text().contains(QStringLiteral("CAP_NET_ADMIN")),
+        QVERIFY2(label->text().contains(QStringLiteral("Operation not permitted")),
                  "accountingUnavailable clobbered the EPERM banner");
 
         // It goes away once connections can be read.
@@ -1124,6 +1155,8 @@ private slots:
         QTest::qWait(30);
         QCOMPARE(netMon.lastDesiredMs,  250);
         QCOMPARE(connMon.lastDesiredMs, 250);
+        QCOMPARE(netMon.lastPollMs,  250); // what in-process monitors go by
+        QCOMPARE(connMon.lastPollMs, 250);
 
         settings.setPollIntervalMs(2000);
         QTest::qWait(30);
@@ -1941,6 +1974,223 @@ private slots:
         settings.setRateSmoothingMs(0);
         QTest::qWait(30);
         QVERIFY(!tick->isActive());
+    }
+
+    // Once the agent has paused, the tray must not keep showing the last rate.
+    void trayTooltipSaysWhenThereIsNoData()
+    {
+        SettingsSandbox sandbox;
+        Settings settings;
+        FakeNetworkMonitor    netMon;
+        FakeConnectionMonitor connMon;
+        FakeDnsResolver       dns;
+
+        MainWindow w(&settings, &netMon, &connMon, &dns);
+        auto *tray = w.findChild<TrayManager *>();
+        QVERIFY(tray);
+        InterfaceStats eth;
+        eth.name = QStringLiteral("eth0");
+        netMon.emitSnapshot({eth});
+        QVERIFY(tray->toolTip().contains(QStringLiteral("Total")));
+        w.notifyAgentCadence(5000);
+        QVERIFY(tray->toolTip().contains(QStringLiteral("Total")));
+        w.notifyAgentCadence(0);
+        QVERIFY(tray->toolTip().contains(QStringLiteral("paused")));
+        netMon.emitSnapshot({eth});
+        QVERIFY(tray->toolTip().contains(QStringLiteral("Total")));
+        emit netMon.availableChanged(false);
+        QVERIFY(tray->toolTip().contains(QStringLiteral("not responding")));
+    }
+
+    // Shortcuts of actions that are only in the menus work without the menu bar.
+    void menuShortcutsWorkWithHiddenMenuBar()
+    {
+        SettingsSandbox sandbox;
+        Settings settings;
+        FakeNetworkMonitor    netMon;
+        FakeConnectionMonitor connMon;
+        FakeDnsResolver       dns;
+
+        MainWindow w(&settings, &netMon, &connMon, &dns);
+        w.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&w));
+        w.activateWindow();
+        QVERIFY(QTest::qWaitForWindowActive(&w));
+        w.menuBar()->setVisible(false);
+        QTest::qWait(30);
+        QTest::keyClick(&w, Qt::Key_W, Qt::ControlModifier);
+        QTRY_VERIFY(!w.isVisible());
+    }
+
+    // Esc in the filter help closes it and leaves the filter alone.
+    void escClosesFilterHelpOnly()
+    {
+        SettingsSandbox sandbox;
+        Settings settings;
+        settings.setConnectionFilterExpr(QStringLiteral("tcp"));
+        FakeNetworkMonitor    netMon;
+        FakeConnectionMonitor connMon;
+        FakeDnsResolver       dns;
+
+        MainWindow w(&settings, &netMon, &connMon, &dns);
+        w.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&w));
+        w.findChild<QTabWidget *>(QStringLiteral("mainTabs"))->setCurrentIndex(1);
+        auto *edit = w.findChild<QLineEdit *>(QStringLiteral("connFilterEdit"));
+        QVERIFY(edit);
+        QCOMPARE(edit->text(), QStringLiteral("tcp"));
+        edit->setFocus();
+        for (QAction *a : edit->actions()) a->trigger();
+        QTRY_VERIFY(QApplication::activePopupWidget());
+        QWidget *popup = QApplication::activePopupWidget();
+        QVERIFY(popup->height() <= w.screen()->availableSize().height());
+        QVERIFY(popup->focusWidget());
+        QTest::keyClick(popup->focusWidget(), Qt::Key_Escape);
+        QTRY_VERIFY(!popup->isVisible());
+        QCOMPARE(edit->text(), QStringLiteral("tcp"));
+    }
+
+    // Flow takes the space the others leave, but never less than is readable.
+    void flowColumnStaysReadableInNarrowWindow()
+    {
+        SettingsSandbox sandbox;
+        Settings settings;
+        FakeNetworkMonitor    netMon;
+        FakeConnectionMonitor connMon;
+        FakeDnsResolver       dns;
+
+        MainWindow w(&settings, &netMon, &connMon, &dns);
+        w.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&w));
+        w.findChild<QTabWidget *>(QStringLiteral("mainTabs"))->setCurrentIndex(1);
+        auto *view = w.findChild<QTreeView *>(QStringLiteral("connView"));
+        const int flow = int(ConnectionModel::Column::Flow);
+        for (int width : {640, 1600, 640}) {
+            w.resize(width, 500);
+            QTRY_COMPARE(w.width(), width);
+            QCoreApplication::processEvents();
+            QVERIFY2(view->columnWidth(flow) >= 260, qPrintable(QString::number(view->columnWidth(flow))));
+            QCOMPARE(view->header()->length() <= view->viewport()->width(), width == 1600);
+        }
+    }
+
+    void hiddenMenuBarStaysHidden()
+    {
+        SettingsSandbox sandbox;
+        Settings settings;
+        FakeNetworkMonitor    netMon;
+        FakeConnectionMonitor connMon;
+        FakeDnsResolver       dns;
+        {
+            MainWindow w(&settings, &netMon, &connMon, &dns);
+            w.show();
+            QVERIFY(w.menuBar()->isVisible());
+            w.menuBar()->hide();
+            w.close();
+        }
+        MainWindow w(&settings, &netMon, &connMon, &dns);
+        w.show();
+        QVERIFY(!w.menuBar()->isVisible());
+    }
+
+    // QHeaderView::restoreState() can crash or hang on such a value.
+    void damagedHeaderStateIsIgnored()
+    {
+        SettingsSandbox sandbox;
+        Settings settings;
+        FakeNetworkMonitor    netMon;
+        FakeConnectionMonitor connMon;
+        FakeDnsResolver       dns;
+        const auto width = [&](int set) {
+            MainWindow w(&settings, &netMon, &connMon, &dns);
+            w.show();
+            auto *header = w.findChild<QTreeView *>()->header();
+            if (set > 0) header->resizeSection(int(ConnectionModel::Column::Iface), set);
+            const int now = header->sectionSize(int(ConnectionModel::Column::Iface));
+            w.close();
+            return now;
+        };
+        const int normal = width(0);
+        QCOMPARE(width(normal + 77), normal + 77);
+        QCOMPARE(width(0), normal + 77);
+
+        const auto key = QStringLiteral("ui/connections/headerState");
+        QByteArray state = QSettings().value(key).toByteArray();
+        QVERIFY(state.size() > 40);
+        state[state.size() / 2] = char(state[state.size() / 2] ^ 0x7f);
+        QSettings().setValue(key, state);
+        QCOMPARE(width(0), normal);
+    }
+
+    // Whatever the menu's last click toggled, it shows the setting.
+    void interfaceMenuShowsTheSetting()
+    {
+        SettingsSandbox sandbox;
+        Settings settings;
+        FakeNetworkMonitor    netMon;
+        FakeConnectionMonitor connMon;
+        FakeDnsResolver       dns;
+
+        MainWindow w(&settings, &netMon, &connMon, &dns);
+        InterfaceStats eth;
+        eth.name = QStringLiteral("eth0");
+        netMon.emitSnapshot({eth});
+        auto *menu = w.findChild<QToolButton *>(QStringLiteral("connIfaceFilterBtn"))->menu();
+        QAction *all = menu->actions().constFirst();
+        QAction *one = nullptr;
+        for (QAction *a : menu->actions())
+            if (a->text() == QLatin1String("eth0")) one = a;
+        QVERIFY(one);
+        emit menu->aboutToShow();
+        QVERIFY(all->isChecked() && !one->isChecked());
+        all->trigger();
+        emit menu->aboutToShow();
+        QVERIFY(all->isChecked() && !one->isChecked());
+        one->trigger();
+        emit menu->aboutToShow();
+        QVERIFY(!all->isChecked() && one->isChecked());
+    }
+
+    // Exports hold the rows the table shows.
+    void exportFollowsTheFilter()
+    {
+        SettingsSandbox sandbox;
+        Settings settings;
+        FakeNetworkMonitor    netMon;
+        FakeConnectionMonitor connMon;
+        FakeDnsResolver       dns;
+
+        MainWindow w(&settings, &netMon, &connMon, &dns);
+        QList<Connection> flows;
+        for (quint16 port : {80, 443}) {
+            Connection c;
+            c.proto  = L4Proto::Tcp;
+            c.local  = {QHostAddress(QStringLiteral("10.0.0.1")), 40000};
+            c.remote = {QHostAddress(QStringLiteral("192.0.2.7")), port};
+            flows << c;
+        }
+        connMon.emitSnapshot(flows);
+        settings.setConnectionFilterExpr(QStringLiteral("port=443"));
+        QAction *csv = nullptr;
+        for (QAction *a : w.findChildren<QAction *>())
+            if (a->objectName() == QLatin1String("copyConnsCsv")) csv = a;
+        QVERIFY(csv);
+        csv->trigger();
+        const QString text = QGuiApplication::clipboard()->text();
+        QCOMPARE(text.trimmed().count(QLatin1Char('\n')), 1); // header and one flow
+        QVERIFY(text.contains(QStringLiteral("443")));
+    }
+
+    // Preferences scroll instead of growing beyond the screen.
+    void settingsDialogFitsTheScreen()
+    {
+        SettingsSandbox sandbox;
+        Settings settings;
+        SettingsDialog dlg(&settings, QStringList{});
+        dlg.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&dlg));
+        QVERIFY(dlg.minimumSizeHint().height() < 420);
+        QVERIFY(dlg.height() <= dlg.screen()->availableSize().height());
     }
 
     // A smoothing step only moves displayed rates, so ConnectionModel must

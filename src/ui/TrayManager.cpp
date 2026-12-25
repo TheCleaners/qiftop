@@ -4,7 +4,9 @@
 #include "util/Units.h"
 
 #include <QAction>
+#include <QApplication>
 #include <QMenu>
+#include <QStyle>
 #include <QSystemTrayIcon>
 
 TrayManager::TrayManager(Settings *settings, QObject *parent)
@@ -13,8 +15,14 @@ TrayManager::TrayManager(Settings *settings, QObject *parent)
 {
 
     m_icon = new QSystemTrayIcon(this);
-    m_icon->setIcon(QIcon::fromTheme(QStringLiteral("network-transmit-receive"),
-                                     QIcon::fromTheme(QStringLiteral("network-wired"))));
+    // An icon theme may lack these; without any icon the tray entry would be
+    // invisible, and with it the hidden window lost.
+    QIcon icon = QIcon::fromTheme(QStringLiteral("network-transmit-receive"),
+                                  QIcon::fromTheme(QStringLiteral("network-wired"),
+                                                   QApplication::windowIcon()));
+    if (icon.isNull())
+        icon = QApplication::style()->standardIcon(QStyle::SP_ComputerIcon);
+    m_icon->setIcon(icon);
     m_icon->setToolTip(tr("qiftop — waiting for network statistics…"));
 
     m_menu = new QMenu;
@@ -71,12 +79,26 @@ void TrayManager::onActivated(int reason)
 
 void TrayManager::onStatsUpdated(const QList<InterfaceStats> &stats, qint64 sampleMs)
 {
+    m_notice.clear();
     m_rates.updateStats(stats, sampleMs);
     rebuildTooltip();
 }
 
+void TrayManager::setNotice(const QString &notice)
+{
+    m_notice = notice;
+    rebuildTooltip();
+}
+
+QString TrayManager::toolTip() const { return m_icon->toolTip(); }
+
 void TrayManager::rebuildTooltip()
 {
+    if (!m_notice.isEmpty()) {
+        // The last rates would pass for current ones.
+        m_icon->setToolTip(QStringLiteral("qiftop — ") + m_notice);
+        return;
+    }
     const auto total = m_rates.totals();
     QStringList lines{tr("Total: ↓ %1   ↑ %2")
                           .arg(util::formatByteRate(total.rxRate),

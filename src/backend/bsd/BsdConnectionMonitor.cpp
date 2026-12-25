@@ -14,8 +14,8 @@ BsdConnectionMonitor::BsdConnectionMonitor(QObject *parent)
 
     connect(m_worker, &BsdConnectionWorker::connectionsUpdated,
             this,     &ConnectionMonitor::connectionsUpdated);
-    connect(m_worker, &BsdConnectionWorker::accountingUnavailable,
-            this,     &ConnectionMonitor::accountingUnavailable);
+    connect(m_worker, &BsdConnectionWorker::permissionDenied,
+            this,     &ConnectionMonitor::permissionDenied);
 }
 
 BsdConnectionMonitor::~BsdConnectionMonitor()
@@ -50,15 +50,16 @@ void BsdConnectionMonitor::setPollIntervalMs(int ms)
 QStringList BsdConnectionMonitor::capabilities() const
 {
     // Structural + attribution tokens the BSD capture path actually
-    // delivers. process-attribution-wire is unconditional (BsdSocketResolver
-    // attributes a PID on every BSD); container-attribution-wire is
+    // delivers. BsdSocketResolver knows FreeBSD and NetBSD; container-attribution-wire is
     // FreeBSD-only (jail tagging) — there is no container model on the other
     // BSDs, so don't advertise a token we can't back up.
     QStringList caps{
         QStringLiteral("iana-proto"),
         QStringLiteral("direction-on-wire"),
-        QStringLiteral("process-attribution-wire"),
     };
+#if defined(__FreeBSD__) || defined(__NetBSD__)
+    caps << QStringLiteral("process-attribution-wire");
+#endif
 #ifdef __FreeBSD__
     caps << QStringLiteral("container-attribution-wire");
 #endif

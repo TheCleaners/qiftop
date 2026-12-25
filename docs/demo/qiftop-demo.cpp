@@ -33,6 +33,7 @@
 #include <cmath>
 #include <vector>
 
+#include "DemoUsers.h"
 #include "config/Settings.h"
 #include "ui/MainWindow.h"
 
@@ -208,7 +209,7 @@ int main(int argc, char *argv[])
     MainWindow win(&settings, &netMon, &connMon, &dns);
     // Pretend we're talking to a full-featured agent so the Process /
     // Container columns un-gate (applySettingsToUi AND-gates pref ∧ wire cap).
-    win.setBackendInfo(true, QStringLiteral("0.7"), QStringList{
+    win.setBackendInfo(true, QStringLiteral("0.8"), QStringList{
         QStringLiteral("iana-proto"), QStringLiteral("direction-on-wire"),
         QStringLiteral("tcp-state"), QStringLiteral("ifindex"),
         QStringLiteral("process-attribution-wire"),

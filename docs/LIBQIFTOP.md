@@ -57,7 +57,7 @@ a daemon). `qiftop` (GUI) and `qiftop-agent` both link it.
   `ConnectionAggregator::applyAttributionPatch()` applies a deep-pass
   refinement (wire it to the monitor's `connectionsAttributionRefined`) so
   process/container/chain/reason update in place without disturbing rates.
-* **Filter** — `qiftop::filter` (the `proto:tcp and rate_total>1M`
+* **Filter** — `qiftop::filter` (the `proto:tcp and rate>1M`
   mini-language) evaluates against a `Context` built from a `Connection`,
   so any consumer can filter without re-implementing the grammar.
 * **Format** — `util::Exporter` serialises any `Exportable` (the models, or
@@ -84,6 +84,13 @@ QObject::connect(agg, &InterfaceAggregator::rowsChanged, &app, [agg]{
 mon->start();
 ```
 
+Call `setDesiredIntervalMs()` every few seconds as the examples do, or the
+agent stops polling after a minute. Connect `ConnectionMonitor::permissionDenied`
+as well: an agent that may not read the connection table sends empty lists.
+UDP flows are combined by peer (port 0) unless you call
+`ConnectionAggregator::setUdpAggregateByPeer(false)`, and for ICMP `Endpoint::port`
+is the echo id (`l4proto::hasPorts()` tells).
+
 Build against it with either:
 
 ```cmake
@@ -91,7 +98,8 @@ find_package(qiftop REQUIRED)
 target_link_libraries(my_tool PRIVATE qiftop::qiftop)
 ```
 
-or `pkg-config --cflags --libs qiftop`.
+or `pkg-config --cflags --libs qiftop`. The headers need C++20: CMake sets it
+through the target, with pkg-config add `-std=c++20` yourself.
 
 ## Target use cases
 
@@ -112,7 +120,7 @@ Shipped examples live under [`examples/`](../examples) (standalone
 4. **Top-talkers CLI** — `examples/top-talkers`: a headless `iftop -t`-style
    printer over the aggregator + IEC rate formatter.
 5. **Alerting daemon** (planned) — evaluate the filter mini-language against
-   the stream; fire on `rate_total>X`, a new container talking out, etc. See
+   the stream; fire on `rate>X`, a new container talking out, etc. See
    the v0.3 alerting design.
 6. **Language bindings** — Python / Rust over a future stable C ABI
    (`extern "C"` shim) wrapping the DTOs + aggregators. Deferred, but the
@@ -125,7 +133,7 @@ Shipped examples live under [`examples/`](../examples) (standalone
 ## Stability
 
 Pre-1.0 the ABI is **unstable** — the CMake `find_package` config requires
-an *exact* version match, and the SONAME is `libqiftop.so.0`. The durable
+an *exact* version match (`find_package(qiftop 0.4.0)`, not `0.4`), and the SONAME is `libqiftop.so.0`. The durable
 cross-process contract is the **DBus wire format** (`org.qiftop.NetworkAgent1`,
 see `AGENTS.md §4`), not the C++ ABI. Treat the C++ API as "recompile your
 consumer against each qiftop release" until 1.0.

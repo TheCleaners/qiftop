@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Headless still-frame capture of qiftop-demo. Self-contained cleanup.
 set -uo pipefail
-cd /home/ines/src/qt6tst
+cd "$(dirname "$0")/../.."
 
 STYLE="${1:-FUSION}"   # FUSION (built-in dark) or a QT_STYLE_OVERRIDE name
 OUT="${2:-/tmp/demo-frame.png}"

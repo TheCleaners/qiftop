@@ -1,10 +1,14 @@
 #include "PrivilegeEscalator.h"
 #include "Logging.h"
+#include "backend/PlatformInfo.h"
 
 #include <QCoreApplication>
+#include <QDir>
+#include <QFileInfo>
 #include <QProcess>
 #include <QProcessEnvironment>
 #include <QSet>
+#include <QSettings>
 #include <QStandardPaths>
 
 namespace util {
@@ -19,7 +23,7 @@ QSet<QByteArray> PrivilegeEscalator::envAllowlist()
     static const QSet<QByteArray> kAllow = {
         // Display server / windowing
         "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY",
-        "XDG_SESSION_TYPE", "XDG_RUNTIME_DIR", "XDG_CURRENT_DESKTOP",
+        "XDG_SESSION_TYPE", "XDG_RUNTIME_DIR",
         // Session DBus (per-user; root child uses it for tray / notifications)
         "DBUS_SESSION_BUS_ADDRESS",
         // Locale
@@ -27,18 +31,12 @@ QSet<QByteArray> PrivilegeEscalator::envAllowlist()
         "LC_ALL", "LC_CTYPE", "LC_NUMERIC", "LC_TIME", "LC_COLLATE",
         "LC_MONETARY", "LC_MESSAGES", "LC_PAPER", "LC_NAME", "LC_ADDRESS",
         "LC_TELEPHONE", "LC_MEASUREMENT", "LC_IDENTIFICATION",
-        // Working directory. HOME is forwarded so Qt finds the user's
-        // theme/font config; we do NOT forward PATH (see sessionEnv()): a
-        // user-controlled PATH in the root child would arm any future
-        // relative-path QProcess/findExecutable into a privilege-escalation
-        // primitive. The child's PATH is forced to a safe default below.
-        "HOME", "PWD",
-        // Theme integration. These are read by Qt directly; QT_PLUGIN_PATH /
-        // QT_QPA_PLATFORM_PLUGIN_PATH are deliberately NOT in this list
-        // because they let an attacker inject a Qt plugin into the root
-        // process. Qt's built-in defaults find the system plugins fine.
-        "QT_STYLE_OVERRIDE", "QT_QPA_PLATFORMTHEME", "QT_SCALE_FACTOR",
-        "QT_AUTO_SCREEN_SCALE_FACTOR",
+        "QT_SCALE_FACTOR", "QT_AUTO_SCREEN_SCALE_FACTOR",
+        // Not HOME, XDG_CONFIG_HOME, XDG_CURRENT_DESKTOP, QT_QPA_PLATFORMTHEME
+        // or QT_STYLE_OVERRIDE: with them, Qt loads desktop integration (GTK,
+        // style engines) that takes the names of further libraries to load from
+        // the user's configuration. The child gets root's home, and the path of
+        // our own settings file in QIFTOP_SETTINGS_FILE.
     };
     return kAllow;
 }
@@ -57,15 +55,17 @@ QProcessEnvironment PrivilegeEscalator::filterEnv(const QProcessEnvironment &in)
     return out;
 }
 
-namespace {
-
 // Returns env vars to forward to the privileged child, formatted as
 // "KEY=VALUE" lines for `env`-style argv injection (see runPkexec).
-QStringList sessionEnv()
+QStringList PrivilegeEscalator::sessionEnv()
 {
     const QProcessEnvironment filtered =
-        PrivilegeEscalator::filterEnv(QProcessEnvironment::systemEnvironment());
+        filterEnv(QProcessEnvironment::systemEnvironment());
     QStringList out;
+    // Where X looks without XAUTHORITY; the child's home is another one.
+    const QString cookies = QDir::homePath() + QStringLiteral("/.Xauthority");
+    if (!filtered.contains(QStringLiteral("XAUTHORITY")) && QFileInfo::exists(cookies))
+        out << QStringLiteral("XAUTHORITY=%1").arg(cookies);
     const auto keys = filtered.keys();
     for (const QString &k : keys)
         out << QStringLiteral("%1=%2").arg(k, filtered.value(k));
@@ -74,7 +74,10 @@ QStringList sessionEnv()
     // process would resolve through user-controlled directories first
     // (LPE primitive). This overrides whatever PATH pkexec / sudo would
     // default to, which historically has varied between distros.
-    out << QStringLiteral("PATH=/usr/sbin:/usr/bin:/sbin:/bin");
+    out << QStringLiteral("PATH=%1")
+               .arg(helperSearchPaths().join(QLatin1Char(':')));
+    out << QStringLiteral("HOME=%1").arg(qiftop::platform::rootHome());
+    out << QStringLiteral("QIFTOP_SETTINGS_FILE=%1").arg(QSettings().fileName());
     // The handoff socket path is added explicitly. The auth nonce is NOT
     // passed on argv (would be world-readable via /proc/<pid>/cmdline) —
     // it lives in a 0600 file whose path is given via QIFTOP_HANDOFF_NONCE_FILE.
@@ -87,14 +90,18 @@ QStringList sessionEnv()
     return out;
 }
 
+namespace {
+
 // Helpers drop or replace the environment, so what the child needs (display,
-// handoff socket, ...) goes through `env`, for every helper alike.
+// handoff socket, ...) goes through `env`, for every helper alike; `-i` because
+// some keep more of the user's environment than we want to have in there.
 QStringList withSessionEnv(const QString &program, const QStringList &args)
 {
-    return QStringList{QStringLiteral("env")} << sessionEnv() << program << args;
+    return QStringList{QStringLiteral("env"), QStringLiteral("-i")} << PrivilegeEscalator::sessionEnv() << program << args;
 }
 
-// Build a QProcessEnvironment containing only the allowlisted variables.
+// Build a QProcessEnvironment containing only the allowlisted variables, and
+// what helpers that run as the user need to look right and find their settings.
 // Used to scrub the env of helpers (kdesu, gksudo, lxqt-sudo, beesu,
 // x-terminal-emulator+sudo) that inherit the parent's QProcess env by
 // default — sudo's `env_reset` saves us in some cases but several of these
@@ -102,11 +109,15 @@ QStringList withSessionEnv(const QString &program, const QStringList &args)
 // site-locally.
 QProcessEnvironment scrubbedHelperEnv()
 {
-    auto env = PrivilegeEscalator::filterEnv(QProcessEnvironment::systemEnvironment());
+    const auto own = QProcessEnvironment::systemEnvironment();
+    auto env = PrivilegeEscalator::filterEnv(own);
+    for (const char *name : {"HOME", "XDG_CURRENT_DESKTOP"})
+        if (const QString key = QString::fromLatin1(name); own.contains(key))
+            env.insert(key, own.value(key));
     // Same PATH-hardening rationale as sessionEnv(): never let a
     // user-controlled PATH steer our QProcess child to a fake pkexec / sudo.
     env.insert(QStringLiteral("PATH"),
-               QStringLiteral("/usr/sbin:/usr/bin:/sbin:/bin"));
+               PrivilegeEscalator::helperSearchPaths().join(QLatin1Char(':')));
     return env;
 }
 
@@ -138,6 +149,17 @@ bool launchAttached(const QString &program,
         p->deleteLater();
         return false;
     }
+    // ~QProcess() kills the child and waits for it, 30 seconds if it is root's
+    // and doesn't care.
+    QObject::connect(QCoreApplication::instance(), &QCoreApplication::aboutToQuit, p,
+                     [p, program] {
+                         // Closes an open prompt. Once past it, pkexec is root's
+                         // and unaffected; the other helpers remain the user's,
+                         // and would take the new window with them.
+                         if (program.endsWith(QLatin1String("/pkexec")))
+                             p->terminate();
+                         p->setParent(nullptr);
+                     });
     QObject::connect(p, &QProcess::finished, p, [p, verbose, onExit](int code, QProcess::ExitStatus st) {
         if (verbose)
             qCInfo(lcVerbose) << "helper exited code=" << code << "status=" << int(st);
@@ -155,7 +177,13 @@ QStringList PrivilegeEscalator::helperSearchPaths()
     // Must stay in lock-step with the PATH forced into the privileged
     // child (sessionEnv() / scrubbedHelperEnv() above).
     return {QStringLiteral("/usr/sbin"), QStringLiteral("/usr/bin"),
-            QStringLiteral("/sbin"), QStringLiteral("/bin")};
+            QStringLiteral("/sbin"), QStringLiteral("/bin"),
+#if defined(Q_OS_BSD4) && !defined(Q_OS_DARWIN)
+            // Where packages go; only root can write there.
+            QStringLiteral("/usr/pkg/sbin"), QStringLiteral("/usr/pkg/bin"),
+            QStringLiteral("/usr/local/sbin"), QStringLiteral("/usr/local/bin"),
+#endif
+    };
 }
 
 QString PrivilegeEscalator::findHelper(const QString &name)

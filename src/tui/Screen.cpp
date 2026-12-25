@@ -6,6 +6,8 @@
 #include <cwchar>
 #include <langinfo.h>
 #include <string>
+#include <termios.h>
+#include <unistd.h>
 
 // ncurses last: it defines lower-case macros (erase, move, refresh, timeout…)
 // that would clash with Qt/STL identifiers if included before them.
@@ -81,6 +83,12 @@ void Screen::init()
     }
     initscr();
     cbreak();
+    // Ctrl+S would stop the output, and with it the whole program.
+    if (termios tio{}; tcgetattr(STDIN_FILENO, &tio) == 0) {
+        tio.c_iflag &= ~static_cast<tcflag_t>(IXON);
+        tcsetattr(STDIN_FILENO, TCSANOW, &tio);
+        def_prog_mode();
+    }
     noecho();
     nodelay(stdscr, TRUE);
     keypad(stdscr, TRUE);

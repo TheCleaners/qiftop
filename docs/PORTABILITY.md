@@ -27,7 +27,7 @@
 | `backend/dbus/` | Client-side DBus proxy monitors | 🟡 Portable wherever Qt DBus and a suitable bus are available. |
 | `backend/PlatformInfo` | Local address / uid-name / group helpers with `Q_OS_*` guards | 🟡 Compiles with fallbacks; richer data on Unix/Linux. |
 | `backend/linux/` | libnl-3, libnetfilter_conntrack, sock_diag, cgroup and netns attribution | 🔴 Linux-only. |
-| `backend/bsd/` | getifaddrs(3) AF_LINK per-interface counters + libpcap/BPF per-flow capture + per-OS sysctl process attribution + FreeBSD jail attribution (NetBSD/FreeBSD/OpenBSD/DragonFly/macOS) | 🟡 Interface + per-flow + process attribution work on NetBSD 11 and FreeBSD 14/15 (last checked live on 15.2); FreeBSD flows from jails are tagged as containers. |
+| `backend/bsd/` | getifaddrs(3) AF_LINK per-interface counters + libpcap/BPF per-flow capture + per-OS sysctl process attribution + FreeBSD jail attribution (NetBSD/FreeBSD/OpenBSD/DragonFly/macOS) | 🟡 Interface + per-flow + process attribution work on NetBSD 11 and FreeBSD 14/15 (last checked live on FreeBSD 15.2 and NetBSD 11.1); FreeBSD flows from jails are tagged as containers. |
 | `agent/` | DBus daemon wrapping the abstract monitors/resolver | 🟡 Service logic is mostly Qt Core/DBus; production data sources and install model are Linux. |
 | `dist/systemd/`, `dist/dbus/`, `dist/debian/`, RPM/Pages repo rules | systemd, system DBus policy, Debian/Fedora packaging | 🔴 Linux-distro-specific. |
 
@@ -73,8 +73,8 @@ would need.
 
 | Need | API | Status |
 |------|-----|--------|
-| Per-interface counters | `getifaddrs()` AF_LINK `struct if_data` (or `sysctl net.link.generic.ifdata.*`) | ✅ Implemented in `backend/bsd` (`BsdNetworkWorker`); verified on NetBSD 11. |
-| Per-flow counters | libpcap/BPF + userspace 5-tuple flow table (the iftop model). Alternatives: `pfctl -ss`, **libpfctl** (FreeBSD 13+), NetBSD `npf` | ✅ Implemented in `backend/bsd` (`BsdConnectionWorker`); verified on NetBSD 11. |
+| Per-interface counters | `getifaddrs()` AF_LINK `struct if_data` (or `sysctl net.link.generic.ifdata.*`) | ✅ Implemented in `backend/bsd` (`BsdNetworkWorker`); verified on NetBSD 11.1. |
+| Per-flow counters | libpcap/BPF + userspace 5-tuple flow table (the iftop model). Alternatives: `pfctl -ss`, **libpfctl** (FreeBSD 13+), NetBSD `npf` | ✅ Implemented in `backend/bsd` (`BsdConnectionWorker`); verified on NetBSD 11.1. |
 | Local addresses | `getifaddrs()` | ✅ Folded into the interface snapshot (AF_INET/AF_INET6 CIDRs). |
 | Ephemeral port range | `sysctl net.inet.ip.portrange.first/last` | ✅ Read by `BsdConnectionWorker` for direction inference. |
 | Socket → PID | `KERN_FILE2` ⋈ `net.inet.*.pcblist` ⋈ `KERN_PROC2` (the sockstat join; pure sysctl, no kvm) | ✅ Implemented in `backend/bsd` (`BsdSocketResolver`); flows carry comm/pid/uid on NetBSD. |
@@ -412,7 +412,7 @@ on `pcap_get_selectable_fd` so capture is event-driven, not polled. Gotchas:
   snapshot (top-N by bytes, 4096) per AGENTS §8a rule 8. Prune by a last-seen
   TTL each tick.
 * Capture needs read access to `/dev/bpf*` — root on the BSDs. Degrade to a
-  one-shot `accountingUnavailable` signal when no handle opens.
+  one-shot `permissionDenied` signal when no handle opens.
 
 ### 7.7 Process attribution — per-OS socket→PID (sysctl, no kvm)
 

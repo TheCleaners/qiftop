@@ -170,6 +170,8 @@ private slots:
         QVERIFY(matches(QStringLiteral("bytes_in>1M"),  ctx));   // 1000000
         // 'bytes' sums in+out
         QVERIFY(matches(QStringLiteral("bytes>=2Mi"), ctx));
+        // The names the documentation used to give for the sums.
+        QVERIFY(matches(QStringLiteral("bytes_total>=2Mi and rate_total=0 and pkts_total=0"), ctx));
     }
 
     void rateFields()
@@ -394,6 +396,37 @@ private slots:
         QVERIFY(parse(terms.join(QStringLiteral(" or "))).error.contains(QStringLiteral("too many")));
     }
 
+    // What can't match is an error rather than an empty list.
+    void valuesOfFixedSets()
+    {
+        Connection c;
+        c.proto  = L4Proto::Tcp;
+        c.local  = {QHostAddress(QStringLiteral("10.0.0.1")), 5000};
+        c.remote = {QHostAddress(QStringLiteral("10.0.0.2")), 443};
+        c.direction = Direction::Outbound;
+        const Context ctx{c, {}, {}, 0, 0};
+        for (const char *yes : {"family:v4", "family=IPv4", "family!=ipv6", "direction:out",
+                                "direction=outbound", "direction!=in", "direction~^o",
+                                "proto=6", "proto:tc", "proto!=UDPLite", "reason:res",
+                                "reason!=nosocket"})
+            QVERIFY2(matches(QString::fromLatin1(yes), ctx), yes);
+        for (const char *bad : {"family:ipx", "direction=up", "rate~1", "dport~4",
+                                "reason=forwaded", "reason:forwaded", "proto=tpc", "proto=tc"})
+            QVERIFY2(!parse(QString::fromLatin1(bad)).error.isEmpty(), bad);
+    }
+
+    void regexOnPort()
+    {
+        Connection c;
+        c.proto  = L4Proto::Tcp;
+        c.local  = {QHostAddress(QStringLiteral("10.0.0.1")), 51000};
+        c.remote = {QHostAddress(QStringLiteral("10.0.0.2")), 8080};
+        Context ctx{c, 0, 0, {}, {}};
+        QVERIFY(matches(QStringLiteral("port~80"), ctx));
+        QVERIFY(matches(QStringLiteral("port~^51"), ctx));
+        QVERIFY(!matches(QStringLiteral("port~^80$"), ctx));
+    }
+
     void ipv6WithoutQuotes()
     {
         Connection c;
@@ -405,6 +438,9 @@ private slots:
         for (const char *yes : {"src=2001:db8::1", "dst=::1", "dst:::1", "2001:db8::", "::1",
                                 "host:db8 and dport:443", "(src=2001:db8::1)",
                                 "src=2001:db8::1 and dst=::1", "not dst=::2"})
+            QVERIFY2(matches(QString::fromLatin1(yes), ctx), yes);
+        for (const char *yes : {"host:2001:db8::1", "src:2001:db8::", "dst:::1 and src:2001:",
+                                "not host:fe80::1", "::1&&proto:tcp", "fe80::9||proto:tcp"})
             QVERIFY2(matches(QString::fromLatin1(yes), ctx), yes);
         QVERIFY(!matches(QStringLiteral("src=2001:db8::2"), ctx));
         QVERIFY(!parse(QStringLiteral("nosuch:value")).error.isEmpty());
@@ -437,6 +473,30 @@ private slots:
         t.start();
         QVERIFY(!qiftop::filter::matches(r.expr, ctx));
         QVERIFY2(t.elapsed() < 500, qPrintable(QString::number(t.elapsed())));
+    }
+
+    void hostNameTerms_data()
+    {
+        QTest::addColumn<QString>("expr");
+        QTest::addColumn<QString>("name");
+        QTest::newRow("empty")      << QString() << QString();
+        QTest::newRow("name")       << QStringLiteral("host:blob.example.test") << QStringLiteral("blob.example.test");
+        QTest::newRow("src")        << QStringLiteral("src:example.test") << QStringLiteral("example.test");
+        QTest::newRow("dst")        << QStringLiteral("dst=example.test") << QStringLiteral("example.test");
+        QTest::newRow("nested")     << QStringLiteral("tcp and not (port=1 or host=Myhost)") << QStringLiteral("Myhost");
+        QTest::newRow("name regex") << QStringLiteral("host ~ amazonaws") << QStringLiteral("amazonaws");
+        QTest::newRow("v4")         << QStringLiteral("host=10.0.0.1") << QString();
+        QTest::newRow("v4 regex")   << QStringLiteral("host ~ \"^10\\.\\d+\"") << QString();
+        QTest::newRow("scoped v6")  << QStringLiteral("host=fe80::1%wlan0") << QString();
+        QTest::newRow("process")    << QStringLiteral("comm:nginx") << QString();
+    }
+    void hostNameTerms()
+    {
+        QFETCH(QString, expr);
+        QFETCH(QString, name);
+        const auto r = parse(expr);
+        QVERIFY2(r.error.isEmpty(), qPrintable(r.error));
+        QCOMPARE(qiftop::filter::hostNameTerm(r.expr), name);
     }
 
     void unknownOwnerIsNotRoot()

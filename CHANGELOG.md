@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-25
+
 ### Added
 - **Plain-word filters**: `firefox`, `10.0.0.` or `443` searches addresses,
   names, ports, interface, process and container.
@@ -17,18 +19,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the right rates, direction and `ping` process. Incoming pings are one row per
   sender (unless grouping by peer is off).
 - `nqiftop`'s filter and file name prompts accept non-ASCII characters.
-- **eBPF socket-birth attribution.** The
-  birth+conntrack attribution hybrid that the measure-first investigation
-  greenlit (`bench/integration/bpf-eval/`): capturing a flow's owning PID at
-  `connect()`/`accept()`/first-UDP-send — before short-lived processes exit —
-  recovers the attribution conntrack+sock_diag misses (measured: short-flow
-  attribution 0→100%, UDP 19→99%, at <1% of a core). This change lands the
-  transport-neutral, fully unit-tested core: a bounded, TTL'd, PID-reuse-guarded
-  `BirthCache` keyed on the direction-agnostic 5-tuple, and a `BpfBirthResolver`
-  that sits first in the resolver chain (sock_diag fallback) and is inert until
-  the eBPF program loads — so a kernel without BPF/BTF degrades cleanly to the
-  existing conntrack-only attribution. The CO-RE program and its loader are
-  wired in on Linux; the agent advertises `birth-attribution` when active.
+- **eBPF socket-birth attribution (Linux).** The agent records which process
+  opens a connection at that moment, so connections of processes that exit
+  right away are named too (measured: short TCP connections from 0 to 100%, UDP
+  from 19 to 99%, at under 1% of a core). It needs a kernel with BTF; elsewhere
+  attribution works as before. The agent advertises `birth-attribution` when
+  it is active.
   It covers TCP in both directions and UDP over IPv4 and IPv6, including
   unconnected `sendto()`; keeps a flow's process for as long as the flow is
   listed; reports the container of a process that has already exited; and uses
@@ -40,7 +36,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   attributed too, and incoming connections on a shared port are no longer
   credited to another connection's process.
 - **Runtime attribution-eagerness controls in the GUI & TUI.** The agent's
-  runtime eagerness override (added earlier in this cycle) now has a front end:
+  runtime eagerness override (below) has a front end:
   the GUI gains an "Attribution:" toolbar dropdown (Default / Off / Balanced /
   Eager) and the TUI an `e` key that cycles the same values. The choice is
   persisted and re-asserted on the existing agent heartbeat so it survives the
@@ -68,7 +64,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   **container** flow whose socket lives in a not-yet-scanned namespace
   attributes in ~one scan instead of waiting up to a full periodic cycle.
   Additive over `NetworkAgent1`: advertises the `attribution-async-refinement`
-  capability token (Version stays **0.7**). Runtime `eagerness=off` quiesces the
+  capability token. Runtime `eagerness=off` quiesces the
   deep pass; `balanced`/`eager` tune its batch/coalesce budgets.
 - **Runtime attribution-eagerness override (DBus).** Clients can now dial the
   agent's attribution eagerness up or down *at runtime* — no more editing
@@ -83,10 +79,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   rejects when full. Config `eagerness=off` stays an uncancellable kill switch —
   a runtime hint can't re-enable attribution the config turned off. On every
   effective-mode change the live resolver is re-tuned in place (no teardown).
-  Additive over `NetworkAgent1` (no `NetworkAgent2`): bumps the agent `Version`
-  to **0.7** and advertises the `attribution-eagerness-hints` capability token.
-  This PR ships the agent surface + the `DBusConnectionMonitor` client plumbing;
-  GUI/TUI visual controls land separately.
+  Additive over `NetworkAgent1` (no `NetworkAgent2`): advertises the
+  `attribution-eagerness-hints` capability token.
 - GUI: bandwidth gauge on the Interfaces tab — a row-spanning bar scaled to
   the busiest physical link, for parity with the nqiftop interface bars. New
   `Show bandwidth gauge on Interfaces tab` setting (Display), **on by
@@ -98,10 +92,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **`src`, `dst`, `sport` and `dport` filters follow the displayed direction**:
   the source is whoever opened the connection. For incoming connections they
   used to be the other way round.
-- **`nqiftop` rejects invalid options** (exit status 2), and options given on
-  the command line are no longer saved.
+- **`qiftop` and `nqiftop` reject invalid options** (exit status 2), and
+  `nqiftop` no longer saves options given on the command line.
 - **The package repositories carry stable releases only.**
 - The agent's systemd unit is more tightly sandboxed.
+- Building no longer makes `.deb`s by itself (`-DQIFTOP_AUTO_PACKAGE=ON` does).
 - **Less CPU.** The agent uses about 40% less on a typical desktop: it looks
   through a process's open files only when a listed connection needs an owner.
   The GUI's Connections tab no longer measures every row on each update, which
@@ -111,6 +106,44 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   expression is kept (`"^10\.0\."`).
 
 ### Fixed
+- **Short connections count.** What a connection moved before it was first listed
+  is part of its rate. Traffic of many short ones, such as DNS lookups, used to
+  be missing from rates and `check_qiftop`.
+- **Rates of combined UDP and ping rows** no longer count a connection twice now and
+  then, or old traffic as new when more than 4096 connections are listed.
+- `check_qiftop --filter` with a process or local port measures UDP correctly:
+  flows to the same server were combined first, so a check could stay OK or
+  count another process's traffic. It answers UNKNOWN when the kernel doesn't
+  count traffic, and UNKNOWN results no longer report a rate of 0. The
+  Prometheus exporter's UDP rates per process are fixed the same way.
+- The GUI says so when the agent refuses access because you aren't in the
+  `netdev` group yet, instead of only offering to restart as administrator.
+- Filters: `host:2001:db8::1` works like `host=2001:db8::1`. `family` and
+  `direction` also take `ipv6`, `outbound` and the like, `proto` also numbers,
+  and misspelled values of these and `reason` are reported instead of matching
+  nothing.
+- Process names containing `%1` or `%2` are shown as they are.
+- `agent.conf`: a quote in a `#` comment no longer hides the lines after it.
+- `nqiftop` says so when the terminal can't show it (`TERM=dumb`), and its
+  column headers are readable in terminals that draw bold black as grey.
+- Example programs: `--help`, errors for unknown options, a message when the
+  agent is missing or may not read connections, one line per UDP flow, and no
+  terminal control characters from process names.
+- `QIFTOP_SYSTEMD_UNIT_DIR` sets where the agent's systemd unit is installed.
+- **"Relaunch as administrator" no longer loads libraries chosen by the user's
+  desktop configuration** (such as `gtk-modules`) into the root process. The
+  root window reads your qiftop settings but uses a plain look unless you have
+  picked a qiftop theme. It also can't be started twice, closing qiftop no
+  longer hangs for 30 seconds while the root window is open, and it works on
+  machines with many interfaces.
+- Programs that were suspended, or blocked by Ctrl+S in the terminal, reconnect
+  to the agent instead of staying frozen; `nqiftop` ignores Ctrl+S.
+- A damaged settings file can no longer crash the GUI at startup.
+- BSD: missing capture rights are reported as such, with the button to relaunch;
+  privilege helpers installed from packages are found; `fe80::1` on the loopback
+  interface isn't mistaken for the router; NetBSD: a possible endless loop.
+  FreeBSD and OpenBSD report dropped outgoing packets. OpenBSD and DragonFly no
+  longer show an empty process column.
 - **Rates.** Computed from when the counters were read, not from when a message
   arrived, so a delayed message no longer shows as a spike. The first reading
   after a start or a pause shows no rate instead of a wrong one.
@@ -123,6 +156,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Wrong process.** A program listening on all addresses is no longer credited
   with connections routed through this machine or belonging to a container, and
   a connection accepted by one process and handed to another shows the latter.
+- **Containers on hosts mixing cgroup v1 and v2** are recognised.
 - **Hosts with more than about 20,000 TCP connections** no longer lose the
   process of some of them.
 - **`poll.base_interval_ms`** applies from the start, not only after the first
@@ -143,20 +177,42 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   row while the list re-sorts; the terminal is restored after a crash; long
   help and detail panels scroll; it can be ended while the terminal is blocked.
 - **GUI.** Colours and details stay readable on light themes; group totals line
-  up with their flows; long interface details no longer wrap. Grouped view keeps selection and expansion when groups come and go, and when
-  a connection's process becomes known; the Interfaces selection survives new
+  up with their flows; long interface details no longer wrap. Grouped view keeps
+  selection and expansion when groups come and go, and when a connection's
+  process becomes known, and filtering it is quick with thousands of
+  connections; the Interfaces selection survives new
   interfaces; the Menu key opens the menu of the current row; the permission
   notice goes away once connections can be read; long details scroll; names with
   control characters can't garble the display;
   the filter bar no longer disappears into the toolbar's overflow menu;
   `--help` and `--version` work without a display; with `--tray` but no tray
-  the window appears minimized.
+  the window appears minimized. The tray tooltip says when it is paused instead
+  of repeating the last rate, and the window comes back maximized if it was.
+  "Poll interval" works without the agent too; Ctrl+W closes the window when
+  there is no tray, and it, Ctrl+Q and F1 work with the menu bar hidden;
+  windows and help fit small screens; Esc closes the filter help without
+  clearing the filter; exports hold the rows shown, as in `nqiftop`; restarting
+  as administrator shows the window even if the first one was started with
+  `--tray`. Gauges show on every row with KDE's Breeze style, and text on them
+  is readable in every theme; the Flow column keeps a readable width in narrow
+  windows; hiding a peer adds to the filter instead of replacing it; a hidden
+  menu bar stays hidden; the window title includes the filter.
+- **Unit and container names** are shown in full, not cut to 12 characters.
+- **`nqiftop`'s group details** count only the flows the filter shows.
+- **Filter names in the documentation.** The sums are `rate`, `bytes` and `pkts`;
+  the documented `rate_total` etc. are accepted as well.
 - **Tools.** `check_qiftop` and the examples keep the agent awake, wait for a
-  real rate, and reject invalid options; the Prometheus exporter reports
+  real rate, and reject invalid options; `check_qiftop` answers UNKNOWN to empty
+  values and to host names in a filter, which it can't look up; the
+  Prometheus exporter reports
   `qiftop_up 0` instead of repeating old rates, refuses a bad `--bind`, and
   can't be locked out by idle clients. `--once` gives up after 10 s without an
   agent, and closed connections aren't exported.
-- **Upgrading the RPM restarts the agent**, as the Debian package already did.
+- **Packages.** The `.deb`s install on Debian 13 and Ubuntu 26.04 too. Upgrading
+  replaces a running agent, and removing the package undoes `systemctl enable`.
+  Fedora's hardening flags are used for the RPMs.
+- **Building from source** works on Ubuntu when `bpftool` doesn't match the
+  running kernel, and `cmake --install` keeps an existing `agent.conf`.
 - **IPv6 flows on SELinux systems (Fedora).** SELinux denied the agent unit's
   `nft` helper because of the unit's own `NoNewPrivileges`, so the rule that
   enables IPv6 connection tracking was silently never installed. Those two
@@ -737,6 +793,9 @@ privileged DBus daemon).
 - CI also ran packaging QA (`lintian`, `desktop-file-validate`, and a Docker
   smoke install).
 
+[0.4.0]: https://github.com/TheCleaners/qiftop/compare/v0.3.2...v0.4.0
+[0.3.2]: https://github.com/TheCleaners/qiftop/compare/v0.3.1...v0.3.2
+[0.3.1]: https://github.com/TheCleaners/qiftop/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/TheCleaners/qiftop/compare/v0.2.5...v0.3.0
 [0.2.5]: https://github.com/TheCleaners/qiftop/compare/v0.2.4...v0.2.5
 [0.2.4]: https://github.com/TheCleaners/qiftop/compare/v0.2.3...v0.2.4

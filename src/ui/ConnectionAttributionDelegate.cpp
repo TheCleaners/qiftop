@@ -1,6 +1,7 @@
 #include "ConnectionAttributionDelegate.h"
 
 #include "ConnectionModel.h"
+#include "Contrast.h"
 
 #include <QAbstractItemModel>
 #include <QAbstractItemView>
@@ -53,13 +54,13 @@ void ConnectionAttributionDelegate::paint(QPainter *painter,
 {
     // Paint the row-spanning gauge backdrop (no-op when the gauge is
     // disabled or the row isn't ready).
-    paintGaugeBackground(painter, option, index);
+    const bool ownBg = paintGaugeBackground(painter, option, index);
 
     QStyleOptionViewItem opt(option);
     initStyleOption(&opt, index);
     // Suppress the default style's redundant background — the gauge
     // backdrop already painted it.
-    opt.backgroundBrush = Qt::NoBrush;
+    const QColor under = adaptToBackground(opt, index, ownBg);
 
     const auto col = static_cast<ConnectionModel::Column>(index.column());
     if (col != ConnectionModel::Column::Process
@@ -134,7 +135,7 @@ void ConnectionAttributionDelegate::paint(QPainter *painter,
             primaryText = index.data(Qt::DisplayRole).toString();
         } else {
             italicWhenUnattributed = false;
-            const QString display = !name.isEmpty() ? name : id.left(12);
+            const QString display = !name.isEmpty() ? name : id;
             primaryText = runtime.isEmpty()
                               ? display
                               : QStringLiteral("%1:%2").arg(runtime, display);
@@ -159,7 +160,10 @@ void ConnectionAttributionDelegate::paint(QPainter *painter,
     painter->setFont(primaryFont);
     // The model colours the reason label (forwarded, orphaned, ...) and stale rows.
     const QVariant fg = index.data(Qt::ForegroundRole);
-    painter->setPen(!selected && fg.isValid() ? qvariant_cast<QColor>(fg)
+    const QColor own = !fg.isValid() ? QColor()
+                     : under.isValid() ? qiftop::ui::readable(qvariant_cast<QColor>(fg), under)
+                                       : qvariant_cast<QColor>(fg);
+    painter->setPen(!selected && own.isValid() ? own
                     : attributed              ? primary
                                               : annotation);
     painter->drawText(r.adjusted(0, 0, -annoWidth, 0),

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QMainWindow>
+#include <QPointer>
 
 #include "backend/SampleClock.h"
 #include "backend/ConnectionMonitor.h"
@@ -61,6 +62,10 @@ public:
                         const QString     &version,
                         const QStringList &caps);
 
+    // The agent runs but refused this user, so the permission notice says how
+    // to get access instead of what the in-process fallback lacks.
+    void setAgentDenied(bool denied) { m_agentDenied = denied; }
+
     // Returns the backend metadata captured by setBackendInfo(). Used by the
     // Help → About dialog. `usingAgent`/`agentVersion` are agent-transport
     // labels (empty/false in-process); `backendCapabilities` is the active
@@ -116,8 +121,9 @@ private:
     // window is hidden to tray (PERF-L2). Safe to call repeatedly.
     void refreshAgentHeartbeat();
     void refreshSmoothingTick();
-    void runExport(class Exportable *src, ExportFormat fmt,
-                   ExportSink sink, const QString &baseName);
+    // The rows `proxy` shows of `src`.
+    void runExport(class Exportable *src, const class QAbstractProxyModel *proxy,
+                   ExportFormat fmt, ExportSink sink, const QString &baseName);
 
     void rebuildConnIfaceFilterMenu(const QList<InterfaceStats> &stats);
     void applyConnIfaceFilterToProxy();
@@ -159,6 +165,7 @@ private:
 
     enum class BannerKind { None, Accounting, Permission };
     void showBanner(BannerKind kind, const QString &text);
+    void updateEmptyHint();
 
 protected:
     void closeEvent(QCloseEvent *event) override;
@@ -182,12 +189,14 @@ protected:
     // (agent proxy OR in-process backend) and is what the attribution-column
     // gate keys off — see applySettingsToUi().
     bool        m_usingAgent = false;
+    bool        m_agentDenied = false;
     QString     m_agentVersion;
     QStringList m_backendCaps;
 
     // Last GUI colour theme applied via applySettingsToUi(); guards against
     // re-forcing the style (and its flicker) on unrelated settings changes.
     QString     m_appliedThemeName;
+    int         m_appliedPollMs = 0; // last interval given to the monitors
 
     // Interfaces tab
     NetworkModel         *m_netModel       = nullptr;
@@ -233,7 +242,9 @@ protected:
     QString                m_savedFilterExpr;          // as in Settings
     bool                   m_filterErrorShown = false; // in the status bar
     // What the interface menu was last built from: names, checked names.
-    QPair<QStringList, QStringList> m_ifaceMenuSignature;
+    QStringList m_ifaceMenuNames;
+    bool m_relaunching = false; // a privilege helper is running
+    QPointer<util::HandoffServer> m_pendingHandoff;
     class QFrame          *m_filterHelpPopup           = nullptr;
     QTimer                *m_connFilterDebounce        = nullptr;
     QWidget               *m_connTab                   = nullptr; // for tab-change detection

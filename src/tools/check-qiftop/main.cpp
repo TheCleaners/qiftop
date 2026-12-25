@@ -195,6 +195,10 @@ QString argValue(const QStringList &args, int &i, QString *error)
         return {};
     }
     ++i;
+    // An unset macro in the monitoring system's configuration. Without this, the
+    // check would quietly cover everything.
+    if (args.at(i).trimmed().isEmpty())
+        *error = QStringLiteral("empty value for %1").arg(args.at(i - 1));
     return args.at(i);
 }
 
@@ -290,6 +294,7 @@ void printHelp()
         "  --critical RATE    critical at this rate\n"
         "  --iface NAME       check one interface (default: all flows)\n"
         "  --filter EXPR      check the flows matching a qiftop filter\n"
+        "                     (addresses only, host names are not looked up)\n"
         "  --metric NAME      rate_total (default), rate_in or rate_out\n"
         "  --interval-ms MS   sampling interval (default 1000)\n"
         "  --timeout SECS     give up after this long (default 5)\n"
@@ -320,8 +325,10 @@ QString pingAgent(const Options &opts, const char *path, const char *iface)
 
 int main(int argc, char **argv)
 {
-    QCoreApplication app(argc, argv);
+    // First: Qt may complain about the locale while it starts, and the first line
+    // of output is the plugin's result.
     qInstallMessageHandler([](QtMsgType, const QMessageLogContext &, const QString &) {});
+    QCoreApplication app(argc, argv);
 
     for (const QString &arg : app.arguments().mid(1)) {
         if (arg == QStringLiteral("--help") || arg == QStringLiteral("-h")) {
@@ -361,7 +368,16 @@ int main(int argc, char **argv)
                             QStringLiteral("invalid filter at column %1: %2")
                                 .arg(filter.errorPos + 1)
                                 .arg(filter.error),
-                            opts.part, 0.0, opts.warning, opts.critical, true);
+                            opts.part, 0.0, opts.warning, opts.critical, false);
+            return Unknown;
+        }
+
+        // It would never match, and the check would always be OK.
+        if (const QString name = qiftop::filter::hostNameTerm(filter.expr); !name.isEmpty()) {
+            printNagiosLine(Unknown,
+                            QStringLiteral("host names are not looked up; use an address instead of '%1'")
+                                .arg(name),
+                            opts.part, 0.0, opts.warning, opts.critical, false);
             return Unknown;
         }
 
@@ -374,6 +390,8 @@ int main(int argc, char **argv)
         auto *monitor = new DBusConnectionMonitor(opts.sessionBus, &app);
         auto *agg = new ConnectionAggregator(&app);
         agg->setPollIntervalMs(opts.intervalMs);
+        // Combined rows have no client port and only one of the processes.
+        agg->setUdpAggregateByPeer(false);
         QObject::connect(monitor, &ConnectionMonitor::connectionsUpdated,
                          agg, &ConnectionAggregator::updateConnections);
 
@@ -384,13 +402,19 @@ int main(int argc, char **argv)
         const auto finish = [&](int code, const QString &message, double value) {
             if (finished) return;
             finished = true;
-            printNagiosLine(code, message, opts.part, value, opts.warning, opts.critical, true);
+            // No data: a value of 0 would look like a measurement in graphs.
+            printNagiosLine(code, message, opts.part, value, opts.warning, opts.critical,
+                            code != Unknown);
             app.exit(code);
         };
 
         QObject::connect(monitor, &ConnectionMonitor::permissionDenied, &app,
                          [&](const QString &detail) {
             finish(Unknown, QStringLiteral("permission denied: %1").arg(detail), 0.0);
+        });
+        QObject::connect(monitor, &ConnectionMonitor::accountingUnavailable, &app,
+                         [&](const QString &detail) {
+            finish(Unknown, QStringLiteral("traffic is not counted: %1").arg(detail), 0.0);
         });
         QObject::connect(monitor, &ConnectionMonitor::connectionsUpdated, &app, [&] {
             if (finished || !agg->hasRates())
@@ -436,7 +460,9 @@ int main(int argc, char **argv)
     const auto finish = [&](int code, const QString &message, double value) {
         if (finished) return;
         finished = true;
-        printNagiosLine(code, message, opts.part, value, opts.warning, opts.critical, true);
+        // No data: a value of 0 would look like a measurement in graphs.
+        printNagiosLine(code, message, opts.part, value, opts.warning, opts.critical,
+                        code != Unknown);
         app.exit(code);
     };
     QObject::connect(monitor, &NetworkMonitor::statsUpdated, &app, [&] {

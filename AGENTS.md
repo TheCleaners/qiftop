@@ -72,6 +72,7 @@ src/
 │   │       ├── birth_events.h                              # shared wire struct (BPF ↔ userspace)
 │   │       └── vmlinux_min.h                               # minimal CO-RE type subset (no BTF at build)
 │   ├── dbus/                       # libqiftop DBus source proxies for consumers
+│   │   ├── AgentLink.{h,cpp}                               # their shared, replaceable bus connection
 │   │   ├── DBusNetworkMonitor.{h,cpp}
 │   │   └── DBusConnectionMonitor.{h,cpp}
 │   └── null/NullProcessResolver.h  # no-op resolver fallback
@@ -218,7 +219,11 @@ snapshot was sent; attribution runs in between). Monitors hand it on as the
 `sampleMs` argument of `statsUpdated` / `connectionsUpdated`, and the
 aggregators compute rates from it through `SampleClock`. A `Get*()` reply has
 no stamp, so it arrives as `kUnknownAge`: shown, but never a rate baseline
-(`hasRates()` stays false until two stamped snapshots exist). This is
+(`hasRates()` stays false until two stamped snapshots exist). A flow that wasn't
+in the previous snapshot counts from zero (short flows are never listed twice),
+unless it may be an old one: after a full (4096) or empty list, or when row keys
+changed (`ConnectionAggregator::m_newRowsUnknown`). A flow that was listed
+under another key (direction or ends judged differently) keeps its baseline. This is
 the canonical timestamp for downstream rate computation (libqiftop
 history, Prometheus exporter, alerts): it's immune to wall-clock
 jumps and to DBus delivery jitter. It is NOT comparable across agent
@@ -226,6 +231,7 @@ restarts.
 
 `Get*()` never answers with pre-pause data: while the cached snapshot is stale
 the reply is held (up to 500 ms, `FreshReply`) for the poll the call triggers.
+A snapshot that arrives after the pause began doesn't count as fresh.
 `PermissionDenied` is repeated on every `GetConnections()` while the agent
 still can't read connections, so a client that starts late hears it too.
 
@@ -451,9 +457,9 @@ How each transport fills it:
 * **In-process BSD** — `BsdNetworkMonitor` advertises the same interface
   tokens. `BsdConnectionMonitor` DOES attribute (via `BsdSocketResolver`), so
   it advertises `iana-proto`, `direction-on-wire` (SYN-observed), and
-  `process-attribution-wire` — plus `container-attribution-wire` on FreeBSD
-  (jailed flows tagged `runtime:jail`, `#ifdef __FreeBSD__`). So the
-  attribution columns light up on BSD in-process, no agent required.
+  on FreeBSD and NetBSD `process-attribution-wire` — plus
+  `container-attribution-wire` on FreeBSD (jailed flows tagged `runtime:jail`).
+  So the attribution columns light up there in-process, no agent required.
 
 A backend only ever advertises a token for data it genuinely produces — be
 conservative; claiming a token whose field stays empty is a bug, not a
@@ -667,6 +673,10 @@ the default policy and a matching `<allow>` to the privileged stanza.
 * **Losing the agent.** `DBusNetworkMonitor` emits `availableChanged(false)`
   when the bus name goes away AND when the agent keeps its name but stops
   answering (the heartbeat's `SetDesiredIntervalMs` call has a 5 s timeout).
+  The clients use their own bus connection (`AgentLink`), not `systemBus()`: a
+  program that doesn't process messages for a while can lose its connection for
+  good, so when the bus itself doesn't answer either, it is replaced, trying until
+  the bus is back.
   The frontends then say so and stop showing the last rates as if they were
   live. Pinned by `test_agent_lost`.
 * **Client heartbeat is gated on UI visibility (PERF-L2).** The GUI's
@@ -928,7 +938,7 @@ are an integration-tier follow-up, not part of the pure `bench/` set.
 | `test_tui_format`          | Pure TUI formatting/sorting/grouping/detail helpers (`TuiFormat.h`, `Expansion.h`) over aggregator rows — no ncurses event loop. Includes the dynamic column model (`columnsFor(View, OptionalColumns, GroupBy)` appends the capability-gated Process/Container columns and drops the grouped-by one), `cellsForConnection` / `groupHeaderCells` consuming the active column list, the By-Process "(forwarded)" bucket (Forwarded flows split from "(unattributed)", same rule as the GUI's `ConnectionGroupProxy`), the `comm [pid]` / attribution-reason / `runtime:name` cell text, stable `ColumnId` sort-field tokens + legacy-index migration, `fieldRows` (the `f` overlay model), `orderedGroupIndices` (the group-display-order policy behind nqiftop's `sortWithinGroups`: frozen first-appearance vs classic aggregate order + stable tiebreak), `wrapToWidth` (word-wrap + hard-break for the modal dialogs' wrapped value column), `groupDetailRows` (the Enter-on-header group-info window: bulk fields + aggregates, plus exe/cmdline/cwd once on-demand details arrive), and the grouped-redundancy parity guard (`groupedChildRowDropsRedundantColumn`: the Process column is hidden when grouped By Process and the Container column when grouped By Container — the TUI analogue of the GUI hiding the redundant attribution column — while the OTHER stays present, and the group header still carries the grouped attribute). |
 | `test_tui_theme`           | Built-in `nqiftop` themes, case-insensitive lookup, fallback, and direction colour/attribute separation. |
 | `test_tui_keys`            | `KeyDecoder` (`src/tui/KeyDecoder.h`): CSI/SS3 sequences incl. modifiers and function-key variants, unknown sequences swallowed whole, sequences split across reads, a lone ESC delivered on flush; UTF-8 characters reported above the `KEY_*` range (`text()` turns a key into what it types). |
-| `test_gui_theme`           | `readable()` (`src/ui/Contrast.h`) reaches 4.5:1 on every built-in theme. GUI colour-theme model (`src/ui/GuiTheme.h`): `builtinGuiThemes()` ships System-first (the only `followSystem`) plus the named set; `guiThemeIndexByName` is case-insensitive and returns -1 for unknown; named themes carry a valid, non-default palette and distinct flow accents; System ships invalid accents (delegate keeps its auto defaults); Dark/Light differ in Base luminance. Headless QtGui (no window). |
+| `test_gui_theme`           | `readable()` (`src/ui/Contrast.h`) reaches 4.5:1 on every built-in theme, also on the gauge bars (`gaugeIsReadable`). GUI colour-theme model (`src/ui/GuiTheme.h`): `builtinGuiThemes()` ships System-first (the only `followSystem`) plus the named set; `guiThemeIndexByName` is case-insensitive and returns -1 for unknown; named themes carry a valid, non-default palette and distinct flow accents; System ships invalid accents (delegate keeps its auto defaults); Dark/Light differ in Base luminance. Headless QtGui (no window). |
 | `test_settings_migration`  | `Settings` legacy-key migration logic; chip-colour + v0.2 attribution view settings (view mode, process/container column toggles, chain-in-tooltip) round-trip + out-of-range view-mode clamp; GUI theme name defaults to "System" and round-trips; runtime attribution-eagerness pref defaults empty (no hint) and round-trips (incl. clearing back to empty) |
 | `test_autostart`           | XDG autostart file lifecycle (`util/Autostart`)                   |
 | `test_exporter`            | JSON quint64-as-string, qint64 numeric, CSV formula-injection     |
@@ -938,7 +948,8 @@ are an integration-tier follow-up, not part of the pure `bench/` set.
 | `test_proxies`             | `ConnectionFilterProxy` + `InterfaceFilterProxy` visibility rules |
 | `test_agent_config`        | `qiftop::agent::loadIdleConfig` (defaults, schedule, clamp, tolerance) |
 | `test_agent_integration`   | Spawns real `qiftop-agent --session`, drives Version/Capabilities/GetInterfaces/SetDesiredIntervalMs end-to-end |
-| `test_agent_lost`          | A real agent is stopped (SIGSTOP), continued, killed and restarted: `availableChanged` follows. Shares a `RESOURCE_LOCK` with `test_agent_integration`, since both own the agent's bus name. |
+| `test_agent_lost`          | A real agent is stopped (SIGSTOP), continued, killed and restarted: `availableChanged` follows. A client that stalls while a busy agent keeps sending recovers (`clientRecoversFromAStall`). Shares a `RESOURCE_LOCK` with `test_agent_integration`, since both own the agent's bus name. |
+| `test_check_qiftop`        | The monitoring plugin against a made-up agent on the session bus: UDP flows to one peer are filtered one by one, UNKNOWN results carry no measurement, and disabled flow accounting is UNKNOWN rather than OK at 0. |
 | `test_units`               | `util::formatBytes` / `formatByteRate` IEC unit boundaries + precision |
 | `test_priv_escalator`      | `PrivilegeEscalator::envAllowlist` / `filterEnv` — security-critical env-var filtering for the root child |
 | `test_dbus_types`          | `ConnectionDto` wire round-trip: IANA proto mapping, direction field, out-of-range direction clamp; v0.4 attribution round-trip + defaults; v0.5 `reason` round-trip + out-of-range clamp to NoLocalSocket. |
@@ -947,9 +958,9 @@ are an integration-tier follow-up, not part of the pure `bench/` set.
 | `test_composite_resolver`  | `qiftop::backend::CompositeResolver` — empty composite is a no-op; first-non-nullopt fan-out for resolvePid / enrichPid / resolveContainerForPid; capability tokens are unioned and de-duplicated in first-seen order; `resolveContainerChainForPid` deliberately bypasses the base-class single-wrap fallback so chain-capable children get to provide the real OUTER→INNER ancestry; initialize() probes EVERY child (not short-circuited); `requestDeepScan()` fans out to every child. Uses a programmable FakeResolver — no Qt Widgets, no DBus. |
 | `test_proc_details`        | `readProcessDetails` (Linux on-demand RPC backend) — invalid/missing PID returns `valid=false` without crashing; self-PID round-trips pid/uid/cmdline/exe; `/proc/<pid>/stat` field-22 starttime parser is non-zero; alternate procRoot parameter is honoured (fixtureability seam). |
 | `test_mainwindow_smoke`    | Offscreen widget smoke coverage for MainWindow construction, sorting/filtering/grouping, settings propagation, attribution capability gates, stale rows, DNS rerendering, pause/resume, heartbeats, and tooltip escaping. Includes both sides of the transport-neutral cap gate: `processColumnHiddenWithoutWireCapability` (no token ⇒ hidden) and `attributionColumnsShowOnInProcessBackendWithCaps` (in-process backend, `usingAgent=false`, advertising the tokens ⇒ shown); plus `eagernessComboGatedOnCapability` (the runtime attribution-eagerness toolbar combo is hidden without `attribution-eagerness-hints`, shown + synced to the persisted choice with it); `hiddenWindowStopsSmoothingTick` (the sub-poll rate-tween timer stops while hidden to tray, resumes on show) and `smoothingStepReportsRateRolesOnly` (a smoothing step emits `dataChanged` with `ConnectionModel::rateRoles()` — never role-less, which would make `ConnectionGroupProxy` regroup every row each tick; `DisplayRole` stays in so rate filters still re-evaluate); `pollUpdateDoesNotMeasureRows` (`ConnectionTreeView`: a poll's `dataChanged` must not lay out every row's text, which cost up to 70% of a core); selection of interfaces kept when one appears; the Menu key; names with control characters. |
-| `test_backend_capabilities` | Transport-neutral `NetworkMonitor::capabilities()` / `ConnectionMonitor::capabilities()` contract: the `mergeCapabilities` union helper (dedup + first-seen order); the shared `attributionWireTokens` resolver-caps→`*-attribution-wire` mapping (process/container/chain, chain-wire a strict superset needing BOTH tokens); the DBus proxies (agent's merged list rides on `DBusNetworkMonitor`, `DBusConnectionMonitor` empty, union == agent list); in-process Linux `NetlinkMonitor` (`ifindex`/`oper-state`/`link-errors`) and `ConntrackMonitor` — structural `iana-proto`/`tcp-state` always, plus `*-attribution-wire` tokens derived from an INJECTED resolver (test-only ctor seam): inert resolver ⇒ structural only, full resolver ⇒ all three wire tokens, process-only ⇒ just `process-attribution-wire`, and the in-process union lights attribution via the resolver; never `direction-on-wire`/`attribution-reason` in-process; the agent's `createAgentConnectionMonitor()` wires NO resolver (structural tokens only — the agent attributes once, in `ConnectionsService`); plus compile-guarded BSD assertions (`#ifdef BACKEND_BSD`) that `BsdConnectionMonitor` advertises `process-attribution-wire` + FreeBSD-only `container-attribution-wire`. |
+| `test_backend_capabilities` | Transport-neutral `NetworkMonitor::capabilities()` / `ConnectionMonitor::capabilities()` contract: the `mergeCapabilities` union helper (dedup + first-seen order); the shared `attributionWireTokens` resolver-caps→`*-attribution-wire` mapping (process/container/chain, chain-wire a strict superset needing BOTH tokens); the DBus proxies (agent's merged list rides on `DBusNetworkMonitor`, `DBusConnectionMonitor` empty, union == agent list); in-process Linux `NetlinkMonitor` (`ifindex`/`oper-state`/`link-errors`) and `ConntrackMonitor` — structural `iana-proto`/`tcp-state` always, plus `*-attribution-wire` tokens derived from an INJECTED resolver (test-only ctor seam): inert resolver ⇒ structural only, full resolver ⇒ all three wire tokens, process-only ⇒ just `process-attribution-wire`, and the in-process union lights attribution via the resolver; never `direction-on-wire`/`attribution-reason` in-process; the agent's `createAgentConnectionMonitor()` wires NO resolver (structural tokens only — the agent attributes once, in `ConnectionsService`); plus compile-guarded BSD assertions (`#ifdef BACKEND_BSD`) that `BsdConnectionMonitor` advertises `process-attribution-wire` (FreeBSD, NetBSD) + FreeBSD-only `container-attribution-wire`. |
 | `test_group_proxy`         | `ConnectionGroupProxy` — Flat mode is strictly pass-through (no parents, no children, 1:1 source mapping → preserves v0.1 view geometry); ByInterface builds expected group/child counts including the "(unattributed)" bucket; ByContainer keys include `runtime` so the same id under docker vs. podman never collapses; ByProcess puts routed/NAT flows (`reason` Forwarded — no local process by design) in their own "(forwarded)" group so "(unattributed)" only holds flows that could have had an owner (`byProcessSplitsForwardedFromUnattributed`); SUM aggregation for RxRateRole/TxRateRole/SortRole; mode switching emits modelReset and rebuilds; `sort()` forwards to source in Flat mode and rearranges m_groups + child srcRows in grouped modes (the v0.2-UIUX-C2 regression: header click was a no-op before). **sortWithinGroups** (default true): a header click sorts only each group's children and leaves the group order at first-appearance order; toggling to classic (false) re-orders the groups by aggregated value (and back freezes at the current arrangement) — both via the persistent-index-preserving resort. Uses a tiny stub source model — no real ConnectionModel needed. A flow that changes group is one `rowsMoved`, so it stays selected (`regroupedFlowKeepsItsIndex`, checked with `QAbstractItemModelTester`). |
-| `test_filter`              | Filter mini-language parser + evaluator (every field/op). v0.4: `pid`, `uid`, `comm`, `runtime`, `container` (multi-haystack across runtime/id/name), `chain_has` (matches any ancestor in `containerChain`). `pid=0` selects unattributed flows by design. v0.5: `reason` (resolved/forwarded/orphaned/nosocket). Chains of up to 1000 terms, unquoted IPv6 addresses, backslashes in quoted regexes, runaway regexes stopped, `uid` never matching an unknown owner. |
+| `test_filter`              | Filter mini-language parser + evaluator (every field/op). v0.4: `pid`, `uid`, `comm`, `runtime`, `container` (multi-haystack across runtime/id/name), `chain_has` (matches any ancestor in `containerChain`). `pid=0` selects unattributed flows by design. v0.5: `reason` (resolved/forwarded/orphaned/nosocket). Chains of up to 1000 terms, unquoted IPv6 addresses, backslashes in quoted regexes, runaway regexes stopped, `uid` never matching an unknown owner; `hostNameTerm()`, with which `check_qiftop` refuses host names it can't look up. |
 | `test_process_resolver_null` | `qiftop::backend::NullResolver` — pid=0, empty optionals, empty capability list. Smoke test for the universal fallback. |
 | `test_resolver_factory`    | `qiftop::backend::createDefaultProcessResolver` — env-gated composite construction; `InterfacesService::capabilities()` aggregation: `process-attribution-wire` / `container-attribution-wire` / `container-chain-wire` mirror tokens emitted iff the underlying resolver advertises the producer-side token; `container-chain-wire` requires BOTH `container-attribution` AND `container-chain`. |
 | `test_sockdiag_parse`      | `qiftop::backend::sockDiagParse` — netlink dump message parsing edge cases (IPv4/IPv6, multi-message dumps, truncated tail); plus the local 2-tuple key ambiguity guard (a local key with two distinct inodes must not yield a confident PID); `parseSocketLinkBytes` (the allocation-free fd-walk parser) agrees with `parseSocketLink` on every case; device-bound sockets get per-interface device-scoped local keys while the plain wildcard key stays ambiguous (`dumpChunkIndexesDeviceBoundSocketsPerInterface`), and `lookupLocalInode` (data-driven) prefers the socket bound to the flow's interface, falls back to the plain rules otherwise, and never overrides an ambiguous key; `parsePingTable` reads `/proc/net/icmp{,6}`; `TCPDIAG_GETSOCK` replies; `parseSockstat`; wildcard keys turned into a namespace's addresses. Pure parser, no socket. |
@@ -958,12 +969,12 @@ are an integration-tier follow-up, not part of the pure `bench/` set.
 | `test_services`            | `ConnectionsService` / `InterfacesService` driven in-process via the fake monitors (no real D-Bus bus): snapshot cap (4099→4096 top-by-bytes), dropped-flow skip, process/container/chain attribution, server-side direction; interface-stat caching. v0.4 §5 deep pass: a `FakeDeepWorker` proves weak (NoLocalSocket) flows are enqueued, `AttributionChanged` patches `m_last` on refine (with the real post-direction key), stale/unknown-key and no-new-info updates are dropped, and a runtime `off` hint suppresses enqueue; plus the `attribution-async-refinement` token gate. |
 | `test_deep_queue`          | `DeepAttributionQueue` discipline: dedup by key (latest generation wins, attempts carried forward), priority-by-bytes dequeue (top talkers first), hard-cap drops the quietest, `clear`, and zero-capacity keeps/admits nothing. Pure. |
 | `test_birth_cache`         | `BirthCache` (eBPF birth+conntrack hybrid): insert/find by the direction-AGNOSTIC 5-tuple `BirthKey` (matches a conntrack flow whose direction/ifIndex differ from the birth); proto-sensitive miss; TTL expiry; `prune` reaps expired; clear-on-overflow at the cap; re-inserting the same key updates in place without overflow; `touch` restarting the TTL; overflow dropping unmatched births first; `remove`. Pure data structure — no kernel, births injected. |
-| `test_bpf_birth_resolver`  | `BpfBirthResolver`: inert until `setLoaded(true)` (empty caps, resolvePid=0 → clean conntrack-only chain on unsupported kernels); resolves a cached birth + enriches comm/uid from birth (no `/proc`); rejects a recycled PID via the injected starttime probe (forgetting the pid but keeping the direction); **serves a GONE pid** (`live==0` → the short-lived process exited but its captured attribution is historically correct — the primary hybrid case); cache miss → 0; TTL expiry via injected clock; `enrichPid` applies the same reuse guard (serves a gone pid, drops a recycled one so the next resolver in the chain answers — `enrichRejectsRecycledPid`); UDP vs TCP tuple isolation; and the production chain shape via `CompositeResolver` (for TCP the sock_diag-like stub answers first and the birth when the socket is gone; for UDP the birth first; caps union includes `birth-attribution`); a pid that went to a second short-lived process names nobody for the first one's flows; births surviving a pause; a listed flow outliving the TTL; the unconnected-UDP wildcard fallback incl. cross-netns ambiguity; direction from TCP births only; the birth's container chain served only once the pid is gone. No kernel/BPF. |
+| `test_bpf_birth_resolver`  | `BpfBirthResolver`: inert until `setLoaded(true)` (empty caps, resolvePid=0 → clean conntrack-only chain on unsupported kernels); resolves a cached birth + enriches comm/uid from birth (no `/proc`); rejects a recycled PID via the injected starttime probe (forgetting the pid but keeping the direction); **serves a GONE pid** (`live==0` → the short-lived process exited but its captured attribution is historically correct — the primary hybrid case); cache miss → 0; TTL expiry via injected clock; `enrichPid` applies the same reuse guard (serves a gone pid, drops a recycled one so the next resolver in the chain answers — `enrichRejectsRecycledPid`) and follows a live process through exec and privilege drops (`enrichFollowsALiveProcess`); UDP vs TCP tuple isolation; and the production chain shape via `CompositeResolver` (for TCP the sock_diag-like stub answers first and the birth when the socket is gone; for UDP the birth first; caps union includes `birth-attribution`); a pid that went to a second short-lived process names nobody for the first one's flows; births surviving a pause; a listed flow outliving the TTL; the unconnected-UDP wildcard fallback incl. cross-netns ambiguity; births matching only flows of their own namespace (`birthsOnlyMatchFlowsOfTheirOwnNamespace`); direction from TCP births only; the birth's container chain served only once the pid is gone. No kernel/BPF. |
 | `test_bsd_flow_owner`      | BSD flow ownership (`backend/bsd/BsdFlowOwner.h`, pure, runs everywhere): lookup order connected → bound address → wildcard, IPv4 flows of dual-stack sockets; a connected socket is never matched by port alone; a port shared by several processes names nobody; the owner outlives the process, isn't displaced by a listener, and is cleared for a reused 5-tuple. |
 | `test_packet_parser`       | BSD capture parsing (`backend/bsd/PacketParser.h`, pure, runs everywhere): link types, stacked VLAN tags, truncated frames, IPv6 extension headers, fragments credited to their flow, embedded link-local index, ping ids, protocols without ports; and `CaptureChoice`, which counts a packet seen on several interfaces once. |
 | `test_birth_decode`        | `decodeBirth` (`backend/linux/BirthDecode.h`): the pure eBPF-wire-event → `BirthKey`/`BirthRecord` decoder. v4/v6 network-order bytes → `QHostAddress`; v4-mapped v6 (`::ffff:a.b.c.d`) → plain IPv4 matching the conntrack flow's `BirthKey`, while `::`, `::1` and near-misses stay IPv6; host-order ports; IANA proto → `L4Proto`; direction byte → `Direction`; `start_boottime_ns` → `/proc` field-22 clock ticks tracking `sysconf(_SC_CLK_TCK)` (100/250/1000, and 0 → 0); `ts_ns` → mono ms; comm NUL-bounded + never over-reads a full-16 unterminated comm. Hand-built events, no kernel/libbpf. |
 | `test_deep_worker`         | `ResolverDeepWorker` (v0.4 §5): retries weakly-attributed flows on a fast coalescing timer and emits exactly one `refined()` once a fake resolver finally attributes the flow (reason → Resolved), drains afterward; ages out an unresolvable flow at `deepMaxAttempts` without emitting; an inactive worker ignores enqueue; with `deepDemandNetnsScan` on it nudges the resolver's `requestDeepScan()` for flows that resist, and never does so when the flag is off. Drives a real event loop. |
-| `test_cgroup_parse`        | `classifyPathChain` + `classifyPath` synthetic-path coverage of every supported regex (docker systemd + cgroupfs + legacy, containerd, cri-o, podman rootful/rootless, lxd/lxc, nspawn, k3d nested chain, naked k8s cgroupfs/systemd drivers, /user.slice exclusion). Tier-1 regex-shape protection. |
+| `test_cgroup_parse`        | `classifyPathChain` + `classifyPath` synthetic-path coverage of every supported regex (docker systemd + cgroupfs + legacy, containerd, cri-o, podman rootful/rootless, lxd/lxc, nspawn, k3d nested chain, naked k8s cgroupfs/systemd drivers, /user.slice exclusion), and containers named only on the v1 lines of a hybrid v1/v2 host. Tier-1 regex-shape protection. |
 | `test_cgroup_real_fixtures` | Data-driven: 18 real-world `/proc/<pid>/cgroup` fixtures harvested from upstream docs (Docker, containerd CRI, K8s burstable/guaranteed, CRI-O, Podman rootless/rootful, LXD systemd, LXC, systemd-nspawn machinectl/template, host init/session/system-service scopes, /user.slice manager + app under user@<uid>.service). Adding a runtime = drop a fixture + add one table row. |
 | `test_proc_snapshot`       | `qiftop::backend::procsnap::pidStartTime` — `/proc/<pid>/stat` field-22 parser robustness (commands with spaces / parens / nested quotes, overflow, trailing newline), live self-PID round-trip, missing PID returns nullopt; `StartTimeMemoScope` lifecycle (inactive by default, caches hits + "pid gone", nests without replacing the outer memo, torn down at scope exit). |
 | `attribution_docker` (Tier-2) | Live end-to-end: `runners/run-docker.sh` brings up an alpine container, drives container→host TCP flow, `qiftop-attribution-probe` asks the production resolver chain to attribute the flow back to `runtime=docker` + the right CID prefix. Gated by `QIFTOP_BUILD_ATTRIBUTION_INTEGRATION=ON` (default OFF). |
@@ -1200,8 +1211,8 @@ now encodes/works around):
   walks the `Networks` map first, then falls back to the top-level field.
   The devbox's older docker populated the top-level field, so this only
   surfaced in the VM.
-* **`qiftop-agent` has a `POST_BUILD` cpack hook that regenerates ALL the
-  `.deb`s** (`QIFTOP_AUTO_PACKAGE`), so every packaged binary must already be
+* **`qiftop-agent` has an optional `POST_BUILD` cpack hook that regenerates ALL
+  the `.deb`s** (`QIFTOP_AUTO_PACKAGE`, off by default), so every packaged binary must already be
   linked when it fires. `CMakeLists.txt` therefore makes the agent depend on
   `qiftop`, `nqiftop` and `check_qiftop` while the hook is enabled; without
   that, clean parallel builds fail with `file INSTALL cannot find …`. **A new
@@ -1297,6 +1308,12 @@ can be dropped with `vagrant destroy default`.
   refuses to hide the last visible column. `applySettingsToUi()` still
   force-toggles `RxMax` / `TxMax` based on the throughput-gauge
   setting — those two columns are gauge-dependent, not user-controlled.
+* **Text on a gauge or tint must stay readable.** Fills come from `gaugeFill()`,
+  and delegates call `RowGaugeDelegate::adaptToBackground()` after
+  `initStyleOption()`: it adapts the text colours and clears the `Alternate`
+  feature, with which Breeze would paint over the gauge.
+* **The Flow column stretches, but not below 260 px**
+  (`ConnectionTreeView::setStretchColumn`); then the view scrolls sideways.
 * **The row-spanning bandwidth gauge is shared across frontends.**
   `RowGaugeDelegate` paints both the Connections view AND the Interfaces
   view; it reads two transport-neutral roles defined ONCE in
@@ -1332,7 +1349,8 @@ can be dropped with `vagrant destroy default`.
   `m_connProxy->mapToSource(filter)`) and skip group rows via
   `m_connGroupProxy->isGroupIndex(view)`. Child indexes carry a stable
   group id, not the group's row, so they survive groups coming and going, and
-  live re-sorting is limited to once per 250 ms. Adding a new grouping mode
+  live re-sorting is limited to once per 250 ms, and rows coming or going cause
+  one re-sort before the next repaint (`queueResort()`). Adding a new grouping mode
   = extend the `Settings::ConnectionViewMode` enum + `groupKeyFor()`
   + `groupLabelFor()`; the rest is automatic. **Header-click sort
   behaviour is gated by `Settings::sortWithinGroups`** (default true):
@@ -1348,7 +1366,9 @@ can be dropped with `vagrant destroy default`.
   addresses, names, ports, interface, process and container. The GUI's filter
   bar sits above the Connections table, not in the toolbar.
 * **Other people's text** (process, container and host names, command lines) goes
-  through `util::printable()` before it is shown: `ConnectionModel` cleans each
+  through `util::printable()` before it is shown, and into one
+  `.arg(name, other)` call, since `.arg(name).arg(other)` replaces a `%1` inside
+  the name: `ConnectionModel` cleans each
   snapshot, `QtDnsResolver` each name, the TUI each cell.
 * **`dataChanged` roles matter.** `ConnectionModel` reports a poll with
   `updateRoles()` and a smoothing step with `rateRoles()`; only role-less
@@ -1458,22 +1478,30 @@ can be dropped with `vagrant destroy default`.
   `scrubbedHelperEnv()` so that kdesu / gksudo / lxqt-sudo / beesu can't
   pass through hostile env vars either. **`PATH` is deliberately NOT on
   the allowlist** — both `sessionEnv()` and `scrubbedHelperEnv()` force
-  `PATH=/usr/sbin:/usr/bin:/sbin:/bin` to keep the privileged child safe
+  `PATH=/usr/sbin:/usr/bin:/sbin:/bin` (on the BSDs also the root-owned
+  `/usr/pkg` and `/usr/local` directories) to keep the privileged child safe
   from any future relative-path exec resolving through a user-controlled
   directory (LPE primitive). Pinned by `test_priv_escalator`.
-* **Settings persistence under elevation.** Because `sessionEnv()`
-  forwards `HOME` (so the elevated child finds the user's theme/font
-  config), and because `sudo -E` / some `su`/`pkexec` setups also
-  preserve `HOME`, a privileged qiftop/nqiftop process resolves
-  `QSettings` to the *invoking* user's `~/.config` — writing there would
-  litter their home with **root-owned** `.conf` files (a recurring
-  papercut). `qiftop::platform::settingsWriteWouldEscalate()` returns
-  true when `geteuid()==0` and the config dir's nearest existing ancestor
-  is owned by a non-root user; both the GUI `Settings` (`m_persist`
-  gate on `store()` + the legacy migration) and the TUI
-  `TuiApp::saveSettings()` then **load but never write** settings. Normal
-  unprivileged runs persist exactly as before. Pinned by
+* **The root child gets root's `HOME`, not the user's**, and none of
+  `XDG_CURRENT_DESKTOP`, `QT_QPA_PLATFORMTHEME`, `QT_STYLE_OVERRIDE`. With them
+  Qt loads desktop integration such as GTK, which loads whatever libraries the
+  user's configuration names (`gtk-modules`) — as root. The helpers run the
+  child through `env -i`, so nothing they keep themselves gets through either.
+  The child therefore looks plain unless a qiftop theme is chosen.
+* **Settings persistence under elevation.** The relaunched child reads the
+  user's settings through `QIFTOP_SETTINGS_FILE`; use
+  `qiftop::platform::openSettings()` in the GUI, never `QSettings s;`. `sudo -E`
+  and some `su` setups preserve `HOME`, so a root process may also resolve
+  `QSettings` to the *invoking* user's `~/.config`, and writing there would
+  leave root-owned files. `settingsWriteWouldEscalate()` is true in both cases;
+  the GUI (`Settings::m_persist`, `writeUiState()`) and
+  `TuiApp::saveSettings()` then **load but never write**. Pinned by
   `test_settings_migration::unprivileged_persistence_unaffected`.
+* **Relaunching.** One attempt at a time (`MainWindow::m_relaunching`). The
+  helper's `QProcess` is left behind on quit, because its destructor would wait
+  30 s for a root child that can't be killed.
+* **Saved header states carry a checksum** (`…/headerStateSum`), since
+  `QHeaderView::restoreState()` can crash or hang on damaged data.
 * **Handoff IPC hardening.** `HandoffServer` (parent ↔ privileged child
   IPC) enforces several invariants worth keeping intact:
     - Socket lives under `$XDG_RUNTIME_DIR` (mode 0700, kernel-managed)
@@ -1531,6 +1559,19 @@ can be dropped with `vagrant destroy default`.
   block in `CMakeLists.txt` that sets `debug_package %{nil}` +
   `__strip /bin/true` to neutralise rpmbuild's brp-strip / debuginfo
   split. Both jobs must pass `-DCPACK_STRIP_FILES=${strip_files}`.
+* **One `.deb` set for Ubuntu 24.04+ and Debian 13+.** Built on 24.04, whose
+  library packages carry a `t64` suffix that others don't have:
+  `dist/debian/shlibdeps.sh` (put in place of `dpkg-shlibdeps` by
+  `cpack-config.cmake`) makes each such dependency `libXt64 | libX`. Don't name
+  Qt packages in `CPACK_DEBIAN_*_DEPENDS` by hand. The release job installs the
+  result on all three.
+* **Maintainer scripts** (`dist/debian/{preinst,postinst,prerm,postrm}`,
+  `dist/rpm/*-agent.sh`): an upgrade replaces a running or enabled agent, a
+  stopped one stays stopped, removal undoes `systemctl enable`. On upgrade both
+  package managers run the OLD package's post-removal script, so whatever an
+  upgrade needs belongs in the new package's post-install script.
+* **A final tag needs its CHANGELOG section and metainfo `<release>` entry**; the
+  release workflow stops without them.
 * **Release packages must include eBPF birth attribution (§8b).** The build
   silently disables it when `clang`/`bpftool`/`libbpf` are missing, so both
   release jobs install the toolchain as a hard requirement and then fail
@@ -1683,8 +1724,16 @@ has none. This is augmenting, not a capture replacement.
 * **Unconnected UDP uses a wildcard key.** At `sendto()` time an unbound socket
   has no source address, so the birth's local end is `0.0.0.0` / `::`. The
   resolver tries the exact 5-tuple, then `wildcardBirthKeyOf(flow)` (UDP only).
-  The event carries the socket's netns inode: if two namespaces claim the same
-  wildcard key it becomes ambiguous and attributes nobody.
+* **A birth only matches flows of its own side.** The event carries the socket's
+  netns inode, and `BirthKey::foreign` says whether that is another namespace
+  than the agent's (`setHostScope`). A flow whose local address is this host's
+  (or loopback) only matches births from here; any other flow only matches
+  foreign ones, plus exact births of ours on an address we have lost since.
+  Otherwise a packet we forward would be credited to a local process sending
+  from the same port, and a container's `127.0.0.1` births to our own. Two
+  foreign namespaces claiming one wildcard key make it ambiguous, which
+  attributes nobody. Known gap: a VM's flow can still match a container's
+  wildcard birth with the same port and peer.
 * **Birth lifetime.** The TTL (`BirthCache::kDefaultTtlMs`, 150 s) must exceed
   conntrack's 120 s linger for closed flows, and restarts whenever a listed
   flow matches, so a flow doesn't lose its process while still on screen. At
@@ -1715,9 +1764,10 @@ has none. This is augmenting, not a capture replacement.
   `(pid, comm)` is the historically-correct owner and nothing live can be
   confused with it. (A reusing process emits its own birth keyed by its tuple,
   overwriting — it never silently steals the attribution.) `enrichPid` applies
-  the SAME guard to the comm/uid it captured (stored with the birth's
-  starttime): `enrichPid` asks birth first, so a stale entry would override
-  every later resolver's answer for the pid's new owner.
+  the SAME guard: `enrichPid` asks birth first, so a stale entry would override
+  every later resolver's answer for the pid's new owner. While the process
+  lives, comm/uid are read from `/proc` (exec and privilege drops change them)
+  and remembered; the values from birth serve processes gone before that.
 
 ---
 

@@ -51,10 +51,29 @@ public:
     {
     }
 
+    // Our own network namespace, and which addresses are ours (loopback
+    // included). Flows of this host then only match births from this
+    // namespace, and flows of others only births from elsewhere; without it a
+    // packet we merely forward could be credited to a local process that sent
+    // from the same port. Call before the first birth. Unset: no distinction.
+    void setHostScope(quint32 netns, std::function<bool(const QHostAddress &)> isOurs)
+    {
+        m_ownNetns = isOurs ? netns : 0;
+        m_isOurs   = std::move(isOurs);
+    }
+
+    // Reads a live process's current name and user (/proc/<pid>/status); false
+    // if that fails. Without it the values from birth are used throughout.
+    void setStatusProbe(std::function<bool(qint32 pid, QString &comm, quint32 &uid)> probe)
+    {
+        m_statusProbe = std::move(probe);
+    }
+
     // Feed a captured birth (called by the ring-buffer reader thread, or a
     // test). Thread-safe: serialised with resolvePid via the same mutex.
-    void onBirth(const BirthKey &key, const BirthRecord &rec)
+    void onBirth(BirthKey key, const BirthRecord &rec)
     {
+        key.foreign = m_ownNetns != 0 && rec.netns != 0 && rec.netns != m_ownNetns;
         std::scoped_lock lock(m_mu);
         const qint64 now = m_clockMs();
         m_cache.insert(key, rec, now);
@@ -153,15 +172,15 @@ public:
         return rec->pid;
     }
 
-    // We captured comm + uid at birth; surface them without a /proc read. exe /
-    // cmdline / cwd stay lazy (a later resolver or GetProcessDetails fills
-    // them) — birth's value is the PID itself, before the process exits.
+    // comm + uid. A process may change both after connecting (exec, dropping
+    // privileges), so while it lives they are read afresh, and remembered for
+    // when it is gone; the values from birth serve processes that exited before
+    // anyone asked. exe / cmdline / cwd stay lazy (GetProcessDetails).
     //
     // Same PID-reuse guard as resolvePid (AGENTS.md §8a rule 2): this resolver
     // is FIRST in the composite, so a stale entry here would override every
-    // later resolver's correct answer. Serve the captured comm/uid while the
-    // pid is gone (the short-lived case birth exists for) or still the same
-    // process; drop it once a DIFFERENT live process holds the pid.
+    // later resolver's correct answer. Drop it once a DIFFERENT live process
+    // holds the pid.
     [[nodiscard]] std::optional<ProcessInfo> enrichPid(qint32 pid) override
     {
         if (!m_loaded || pid <= 0)
@@ -184,6 +203,17 @@ public:
                     it != m_enrichByPid.end() && it->startTime == en.startTime)
                     m_enrichByPid.erase(it);
                 return std::nullopt;
+            }
+            QString comm;
+            quint32 uid = en.info.uid;
+            if (live != 0 && m_statusProbe && m_statusProbe(pid, comm, uid)
+                && !comm.isEmpty()) {
+                en.info.comm = comm;
+                en.info.uid  = uid;
+                std::scoped_lock lock(m_mu);
+                if (auto it = m_enrichByPid.find(pid);
+                    it != m_enrichByPid.end() && it->startTime == en.startTime)
+                    it->info = en.info;
             }
         }
         return en.info;
@@ -257,12 +287,20 @@ private:
     std::optional<BirthRecord> findAndTouch(const Connection &flow, BirthKey &key)
     {
         const qint64 now = m_clockMs();
-        key = birthKeyOf(flow);
-        auto rec = m_cache.find(key, now);
-        if (!rec && flow.proto == L4Proto::Udp) {
-            key = wildcardBirthKeyOf(flow);
-            rec = m_cache.find(key, now);
-        }
+        const bool foreign = m_ownNetns != 0 && !m_isOurs(flow.socketLocal().address);
+        std::optional<BirthRecord> rec;
+        const auto lookUp = [&](BirthKey k, bool isForeign) {
+            if (rec) return;
+            k.foreign = isForeign;
+            key = k;
+            rec = m_cache.find(k, now);
+        };
+        lookUp(birthKeyOf(flow), foreign);
+        // A socket of ours that was bound to an address we have lost since.
+        if (foreign)
+            lookUp(birthKeyOf(flow), false);
+        if (flow.proto == L4Proto::Udp)
+            lookUp(wildcardBirthKeyOf(flow), foreign);
         if (rec && !rec->ambiguous)
             m_cache.touch(key, now);
         return rec;
@@ -273,13 +311,16 @@ private:
     mutable std::mutex                 m_mu;
     BirthCache                         m_cache;
     struct EnrichEntry {
-        ProcessInfo info;          // comm/uid captured at birth
+        ProcessInfo info;          // comm/uid, last known
         quint64     startTime = 0; // the process's starttime at birth (reuse guard)
         QList<ContainerInfo> containerChain; // scope at birth, outer → inner
     };
-    QHash<qint32, EnrichEntry>         m_enrichByPid; // pid → comm/uid from birth
+    QHash<qint32, EnrichEntry>         m_enrichByPid; // pid → comm/uid
     std::function<quint64(qint32)>     m_startTimeProbe;
+    std::function<bool(qint32, QString &, quint32 &)> m_statusProbe;
     std::function<qint64()>            m_clockMs;
+    quint32                            m_ownNetns = 0;
+    std::function<bool(const QHostAddress &)> m_isOurs;
     bool                               m_loaded = false;
     int                                m_sincePrune = 0;
 };

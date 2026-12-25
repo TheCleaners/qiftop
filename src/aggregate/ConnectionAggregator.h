@@ -7,6 +7,7 @@
 #include <QObject>
 #include <QSet>
 
+#include <optional>
 #include <unordered_map>
 
 #include "backend/SampleClock.h"
@@ -152,6 +153,10 @@ private:
     qint64                     m_lastElapsedMs = 0;
     qiftop::backend::SampleClock m_clock;
     bool                       m_hasRates = false;
+    // The agent and the in-process backend list at most this many flows.
+    static constexpr qsizetype kSnapshotCap = 4096;
+    // Snapshots for which a new row isn't known to be a new flow.
+    int                        m_newRowsUnknown = 0;
 
     struct Counters {
         quint64 rxBytes = 0, txBytes = 0, rxPackets = 0, txPackets = 0;
@@ -159,6 +164,7 @@ private:
     // A combined row: everything its members have added so far.
     struct UdpAggState {
         Counters   total;
+        Counters   old;            // of `total`: moved before the previous snapshot
         qint64     lastSeenMs = 0;
         quint64    tick = 0;       // snapshot `snapshot` belongs to
         Connection snapshot;       // the row's, taken from its lead member
@@ -168,6 +174,10 @@ private:
     };
     struct UdpAggMember {
         Counters     now, before;  // `before`: in the previous snapshot
+        // For a member that wasn't in the previous snapshot (isNew): what it had
+        // moved by then, and whether that is certain.
+        Counters     old;
+        bool         isNew = true, oldKnown = false;
         quint64      tick = 0;
         qint64       lastSeenMs = 0;
         UdpAggState *row = nullptr;
@@ -175,12 +185,20 @@ private:
     struct FlowKeyHash {
         size_t operator()(const FlowKey &k) const noexcept { return qHash(k); }
     };
+    // What this flow had moved when it was last listed under another key: its
+    // direction, or which end is local, was judged differently then.
+    [[nodiscard]] std::optional<Counters> countersUnderOtherKey(const FlowKey &k) const;
+    [[nodiscard]] int staleRetentionMs(L4Proto proto) const
+    {
+        return proto == L4Proto::Udp ? m_staleRetentionMsUdp : m_staleRetentionMs;
+    }
     QList<Connection> combineByPeer(const QList<Connection> &connections, qint64 nowMs);
 
     // Members are one flat table, not one per row: a server's row usually has
     // a single member, and there can be thousands of rows.
     std::unordered_map<FlowKey, UdpAggState, FlowKeyHash> m_udpAgg; // stable addresses
     QHash<FlowKey, UdpAggMember> m_udpMembers;
+    QHash<FlowKey, Counters>     m_combined; // this snapshot's combined rows: `old`
     quint64    m_tick = 0;
     qsizetype  m_nextNameCheck = 0;
 

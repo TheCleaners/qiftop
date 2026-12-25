@@ -39,6 +39,15 @@ class TestTuiFormat : public QObject {
     Q_OBJECT
 
 private slots:
+    // Any user can name a process like that.
+    void placeholdersInNamesStay()
+    {
+        Connection c;
+        c.process.pid  = 5000008;
+        c.process.comm = QStringLiteral("%1%n%2");
+        QCOMPARE(groupLabelFor(GroupBy::Process, c), QStringLiteral("%1%n%2 [5000008]"));
+    }
+
     void columnsMatchView()
     {
         // Connections: [flow][RX rate][TX rate][RX total][TX total].
@@ -434,7 +443,7 @@ private slots:
         QVERIFY(!asc[1].value.contains(QStringLiteral("asc")));
 
         // Mandatory columns read "fixed"; the overlay column set's optional
-        // columns read [x]/[ ] (available) or "unavailable" (cap missing).
+        // columns read x or blank (available; the screen adds the brackets) or "unavailable" (cap missing).
         QList<Column> overlay = overlayColumnsFor(View::Connections);
         for (Column &c : overlay) {                 // annotate as TuiApp does
             if (c.id == ColumnId::Process)   { c.available = true;  c.visible = true; }
@@ -442,9 +451,9 @@ private slots:
         }
         const QList<SettingRow> rows = fieldRows(overlay, ColumnId::RxRate, true);
         QVERIFY(rows[0].value.startsWith(QStringLiteral("fixed")));      // Flow
-        // Process available + visible → "[x]".
+        // Process available + visible → "x".
         const int procIdx = visualIndexForColumn(overlay, ColumnId::Process);
-        QVERIFY(rows[procIdx].value.contains(QStringLiteral("[x]")));
+        QCOMPARE(rows[procIdx].value.trimmed(), QStringLiteral("x"));
         // Container unavailable (cap missing) → "unavailable".
         const int contIdx = visualIndexForColumn(overlay, ColumnId::Container);
         QCOMPARE(rows[contIdx].value, QStringLiteral("unavailable"));

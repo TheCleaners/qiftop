@@ -11,6 +11,7 @@
 
 #include <netinet/in.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstring>
 #include <span>
@@ -55,7 +56,9 @@ std::vector<char> suckMib(int *name, u_int namelen)
         // open files) leaves buf empty → old stays nullptr → infinite loop.
         if (rc == 0 && (old != nullptr || sz == 0))
             break;
-        buf.resize(sz);
+        // On ENOMEM the kernel reports what it copied, not what it has.
+        buf.resize(rc == -1 ? std::max(sz, 2 * buf.size()) : sz);
+        sz = buf.size();
     }
     buf.resize(sz);
     return buf;

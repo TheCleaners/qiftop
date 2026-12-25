@@ -1,4 +1,4 @@
-.TH NQIFTOP 1 "2026-12-24" "qiftop 0.4.0" "User Commands"
+.TH NQIFTOP 1 "2026-12-25" "qiftop 0.4.0" "User Commands"
 .SH NAME
 nqiftop \- ncurses real\-time network traffic monitor (qiftop)
 .SH SYNOPSIS
@@ -150,9 +150,9 @@ Pause / resume the display. When paused, the visible snapshot is frozen.
 .B w
 Export the current view to a timestamped CSV file in the current working
 directory:
-.IR qiftop\-interfaces\-YYYYMMDD\-HHMMSS.csv
+.IR qiftop\-interfaces\-YYYYMMDD\-HHMMSS\-mmm.csv
 or
-.IR qiftop\-connections\-YYYYMMDD\-HHMMSS.csv .
+.IR qiftop\-connections\-YYYYMMDD\-HHMMSS\-mmm.csv .
 .TP
 .B W
 The same, asking for the file name.
@@ -192,15 +192,21 @@ The Connections filter is a boolean expression language shared with the
 GUI. Combine predicates with
 .BR and ", " or ", " not
 and parentheses. A plain word matches any connection whose addresses, host
-names, interface, process or container contain it.
+names, interface, process or container contain it, or one of whose ports it is.
 .PP
 .B String fields:
 .IR proto ", " src ", " dst ", " host ", " iface ", " family ", " direction ", "
-.IR comm ", " runtime ", " container ", " chain_has .
+.IR comm ", " runtime ", " container ", " chain_has ", " reason
+(resolved, forwarded, orphaned, nosocket).
+.I family
+is v4 or v6,
+.I direction
+is in, out or unknown.
 .br
 .B Numeric fields:
-.IR sport ", " dport ", " port ", " bytes_in / out / total ", "
-.IR pkts_in / out / total ", " rate_in / out / total ", " pid ", " uid .
+.IR sport ", " dport ", " port ", " pid ", " uid ", "
+.IR bytes ", " bytes_in ", " bytes_out ", " pkts ", " pkts_in ", " pkts_out ", "
+.IR rate ", " rate_in ", " rate_out .
 .PP
 .B Operators:
 .RB ` : '
@@ -208,7 +214,8 @@ names, interface, process or container contain it.
 .RB ` = ' " / " ` != '
 (exact / negated),
 .RB ` ~ '
-(regex),
+(regex, for text fields and
+.IR port ),
 .RB ` < ' " " ` <= ' " " ` > ' " " ` >= '
 (numeric).
 Numeric values accept IEC/SI byte suffixes
@@ -219,7 +226,7 @@ Numeric values accept IEC/SI byte suffixes
 .RS 4
 .nf
 proto:tcp and port=443
-rate_total > 1Mi
+rate > 1Mi
 host ~ amazonaws and not dport:53
 runtime:docker and bytes_out > 100Ki
 pid=0
@@ -237,9 +244,9 @@ When set and not empty, no colours are used.
 Per\-user nqiftop settings, separate from the GUI's
 .IR qiftop.conf .
 .TP
-.I ./qiftop-interfaces-YYYYMMDD-HHMMSS.csv
+.I ./qiftop-interfaces-YYYYMMDD-HHMMSS-mmm.csv
 .TQ
-.I ./qiftop-connections-YYYYMMDD-HHMMSS.csv
+.I ./qiftop-connections-YYYYMMDD-HHMMSS-mmm.csv
 CSV exports written by
 .BR w .
 .SH SEE ALSO

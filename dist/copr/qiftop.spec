@@ -28,6 +28,10 @@ BuildRequires:  qt6-qtbase-devel
 BuildRequires:  libnl3-devel
 BuildRequires:  libnetfilter_conntrack-devel
 BuildRequires:  ncurses-devel
+# eBPF attribution of short-lived processes; silently left out without these
+BuildRequires:  clang
+BuildRequires:  bpftool
+BuildRequires:  libbpf-devel
 
 Requires:       qiftop-libs%{?_isa} = %{version}-%{release}
 Recommends:     qiftop-agent = %{version}-%{release}
@@ -206,6 +210,9 @@ fi
 
 
 %changelog
+* Fri Dec 25 2026 qiftop maintainers <noreply@example.com> - 0.4.0-1
+- eBPF socket-birth attribution, more protocols, plain-word filters, lower CPU
+  use, and many fixes to rates, totals and attribution.
 * Fri Jun 12 2026 qiftop maintainers <noreply@example.com> - 0.3.0-1
 - BSD client support (FreeBSD/NetBSD), attribution reason taxonomy
   (forwarded/orphaned/nosocket, contract Version 0.6), v4-mapped IPv6

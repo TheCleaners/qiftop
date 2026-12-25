@@ -1,4 +1,5 @@
 #include "ConnectionModel.h"
+#include "Contrast.h"
 #include "GaugeRoles.h"
 #include "util/Printable.h"
 #include "util/Units.h"
@@ -177,7 +178,7 @@ QVariant ConnectionModel::data(const QModelIndex &index, int role) const
                 const QString name = c.process.comm.isEmpty()
                                          ? QStringLiteral("pid %1").arg(c.process.pid)
                                          : c.process.comm;
-                return QStringLiteral("%1  [%2]").arg(name).arg(c.process.pid);
+                return QStringLiteral("%1  [%2]").arg(name, QString::number(c.process.pid));
             }
             // No local process: explain why rather than a bare dash, so a
             // router/NAT host's forwarded flows aren't mistaken for a bug.
@@ -192,7 +193,7 @@ QVariant ConnectionModel::data(const QModelIndex &index, int role) const
             const auto &ci = c.container;
             if (ci.runtime.isEmpty() && ci.name.isEmpty() && ci.id.isEmpty())
                 return containerUnknown(c) ? QStringLiteral("—") : QStringLiteral("(host)");
-            const QString display = !ci.name.isEmpty() ? ci.name : ci.id.left(12);
+            const QString display = !ci.name.isEmpty() ? ci.name : ci.id;
             const QString primary = ci.runtime.isEmpty()
                                         ? display
                                         : QStringLiteral("%1:%2").arg(ci.runtime, display);
@@ -217,8 +218,9 @@ QVariant ConnectionModel::data(const QModelIndex &index, int role) const
         case Column::Process:
             // By name, then pid; flows without a process sort after all names.
             return c.process.pid > 0
-                       ? QStringLiteral("%1\u0001%2").arg(c.process.comm.toLower())
-                             .arg(c.process.pid, 10, 10, QLatin1Char('0'))
+                       ? QStringLiteral("%1\u0001%2").arg(
+                             c.process.comm.toLower(),
+                             QStringLiteral("%1").arg(c.process.pid, 10, 10, QLatin1Char('0')))
                        : QStringLiteral("\uffff%1").arg(static_cast<int>(c.reason));
         case Column::Container: {
             const auto &ci = c.container;
@@ -270,7 +272,7 @@ QVariant ConnectionModel::data(const QModelIndex &index, int role) const
         QStringList out;
         out.reserve(c.containerChain.size());
         for (const auto &ci : c.containerChain) {
-            const QString display = !ci.name.isEmpty() ? ci.name : ci.id.left(12);
+            const QString display = !ci.name.isEmpty() ? ci.name : ci.id;
             out << (ci.runtime.isEmpty()
                         ? display
                         : QStringLiteral("%1:%2").arg(ci.runtime, display));
@@ -307,10 +309,9 @@ QVariant ConnectionModel::data(const QModelIndex &index, int role) const
                 return QStringLiteral("Unattributed flow");
             }
             return QStringLiteral("<qt>pid: %1<br>comm: %2<br>uid: %3<br><br>Right-click → Details for cmdline / exe / cwd</qt>")
-                .arg(c.process.pid)
-                .arg(c.process.comm.isEmpty() ? QStringLiteral("?")
-                                              : esc(c.process.comm))
-                .arg(c.process.uid);
+                .arg(QString::number(c.process.pid),
+                     c.process.comm.isEmpty() ? QStringLiteral("?") : esc(c.process.comm),
+                     QString::number(c.process.uid));
         case Column::Container: {
             if (c.container.runtime.isEmpty() && c.container.id.isEmpty()
                 && c.container.name.isEmpty()) {
@@ -326,7 +327,7 @@ QVariant ConnectionModel::data(const QModelIndex &index, int role) const
                 s += QStringLiteral("<br><br>Nesting (outer → inner):");
                 for (const auto &ci : c.containerChain) {
                     const QString disp = !ci.name.isEmpty() ? ci.name
-                                                            : ci.id.left(12);
+                                                            : ci.id;
                     s += QStringLiteral("<br>&nbsp;&nbsp;• %1:%2")
                              .arg(ci.runtime.isEmpty() ? QStringLiteral("?") : esc(ci.runtime),
                                   esc(disp));
@@ -354,17 +355,19 @@ QVariant ConnectionModel::data(const QModelIndex &index, int role) const
     case qiftop::ui::GaugeDarkColorRole: {
         if (!m_gaugeEnabled)
             return {};
-        const QColor base = QApplication::palette().color(QPalette::Base);
-        const bool   dark = base.lightness() < 128;
+        const QPalette pal  = QApplication::palette();
+        const QColor   base = pal.color(QPalette::Base);
+        const bool     dark = base.lightness() < 128;
+        QColor hue = dark ? QColor(90, 90, 90) : QColor(190, 190, 190);
         if (m_tintRowByDirection) {
             if (c.reason == AttributionReason::Forwarded)
-                return dark ? QColor(130, 110, 40) : QColor(235, 215, 130);
-            if (c.direction == Direction::Outbound)
-                return dark ? QColor(60, 130, 60) : QColor(170, 220, 170);
-            if (c.direction == Direction::Inbound)
-                return dark ? QColor(140, 60, 60) : QColor(240, 180, 180);
+                hue = dark ? QColor(130, 110, 40) : QColor(235, 215, 130);
+            else if (c.direction == Direction::Outbound)
+                hue = dark ? QColor(60, 130, 60) : QColor(170, 220, 170);
+            else if (c.direction == Direction::Inbound)
+                hue = dark ? QColor(140, 60, 60) : QColor(240, 180, 180);
         }
-        return dark ? QColor(90, 90, 90) : QColor(190, 190, 190);
+        return qiftop::ui::gaugeFill(hue, base, pal.color(QPalette::Text));
     }
 
     case Qt::FontRole: {

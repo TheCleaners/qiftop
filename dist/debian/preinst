@@ -1,0 +1,12 @@
+#!/bin/sh
+# preinst for qiftop-agent
+set -e
+
+# Remember that the agent was running, so that postinst starts the new one.
+# Versions before 0.4 stop it from their postrm, which runs in between.
+if [ "$1" = "upgrade" ] && [ -d /run/systemd/system ] \
+        && systemctl is-active --quiet qiftop-agent.service; then
+    touch /run/qiftop-agent.was-running
+fi
+
+exit 0

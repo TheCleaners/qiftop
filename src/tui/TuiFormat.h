@@ -398,7 +398,7 @@ inline QString processCellText(const Connection &c)
         const QString name = c.process.comm.isEmpty()
                                  ? QStringLiteral("pid %1").arg(c.process.pid)
                                  : c.process.comm;
-        return QStringLiteral("%1 [%2]").arg(name).arg(c.process.pid);
+        return QStringLiteral("%1 [%2]").arg(name, QString::number(c.process.pid));
     }
     switch (c.reason) {
     case AttributionReason::Forwarded:     return QStringLiteral("\u2014 forwarded \u2014");
@@ -421,7 +421,7 @@ inline QString containerCellText(const Connection &c)
                    ? QStringLiteral("\u2014")
                    : QStringLiteral("(host)");
     }
-    const QString display = !ci.name.isEmpty() ? ci.name : ci.id.left(12);
+    const QString display = !ci.name.isEmpty() ? ci.name : ci.id;
     QString primary = ci.runtime.isEmpty()
                           ? display
                           : QStringLiteral("%1:%2").arg(ci.runtime, display);
@@ -601,8 +601,8 @@ inline QList<SettingRow> connectionDetailRows(const aggregate::ConnectionAggrega
     rows << SettingRow{QStringLiteral("Direction"), dir, {}};
     rows << SettingRow{QStringLiteral("Interface"),
                        QStringLiteral("%1 (ifindex %2)")
-                           .arg(c.iface.isEmpty() ? QStringLiteral("\u2014") : c.iface)
-                           .arg(c.ifIndex), {}};
+                           .arg(c.iface.isEmpty() ? QStringLiteral("\u2014") : c.iface,
+                                QString::number(c.ifIndex)), {}};
     const QString tcp = tcpStateToString(c.tcpState);
     if (!tcp.isEmpty())
         rows << SettingRow{QStringLiteral("TCP state"), tcp, {}};
@@ -611,8 +611,8 @@ inline QList<SettingRow> connectionDetailRows(const aggregate::ConnectionAggrega
     rows << SettingRow{QStringLiteral("Process"),
                        c.process.valid()
                            ? QStringLiteral("%1 [%2] uid %3")
-                                 .arg(c.process.comm.isEmpty() ? QStringLiteral("?") : c.process.comm)
-                                 .arg(c.process.pid).arg(c.process.uid)
+                                 .arg(c.process.comm.isEmpty() ? QStringLiteral("?") : c.process.comm,
+                                      QString::number(c.process.pid), QString::number(c.process.uid))
                            : unattributedLabel(c.reason), {}};
     appendProcessDetailRows(rows, pd);   // exe/cmdline/cwd once fetched
     if (c.container.valid())
@@ -843,8 +843,8 @@ inline QString groupLabelFor(GroupBy g, const Connection &c)
                        ? QStringLiteral("(forwarded)")
                        : QStringLiteral("(unattributed)");
         return QStringLiteral("%1 [%2]")
-            .arg(c.process.comm.isEmpty() ? QStringLiteral("?") : c.process.comm)
-            .arg(c.process.pid);
+            .arg(c.process.comm.isEmpty() ? QStringLiteral("?") : c.process.comm,
+                 QString::number(c.process.pid));
     case GroupBy::Container:
         if (!c.container.valid())
             return QStringLiteral("(no container)");
@@ -874,8 +874,8 @@ inline QList<SettingRow> groupDetailRows(GroupBy mode, const Connection &rep,
     case GroupBy::Interface:
         rows << SettingRow{QStringLiteral("Interface"),
                            QStringLiteral("%1 (ifindex %2)")
-                               .arg(rep.iface.isEmpty() ? QStringLiteral("(unattributed)") : rep.iface)
-                               .arg(rep.ifIndex), {}};
+                               .arg(rep.iface.isEmpty() ? QStringLiteral("(unattributed)") : rep.iface,
+                                    QString::number(rep.ifIndex)), {}};
         break;
     case GroupBy::Process:
         if (rep.process.valid()) {
@@ -1053,7 +1053,7 @@ inline QList<SettingRow> fieldRows(const QList<Column> &cols, ColumnId sortField
                 : QStringLiteral("process-attribution-wire");
             help  = QStringLiteral("Requires the agent's %1 capability.").arg(token);
         } else {
-            value = (c.visible ? QStringLiteral("[x]") : QStringLiteral("[ ]")) + marker;
+            value = (c.visible ? QStringLiteral("x") : QStringLiteral(" ")) + marker;
             help  = QStringLiteral("Space shows/hides %1; Enter sorts; r reverses.")
                         .arg(c.title);
         }

@@ -28,8 +28,22 @@ public:
         QObject::connect(&m_timeout, &QTimer::timeout, this, [this] { flush(); });
     }
 
-    void setStale() { m_fresh = false; }
-    void setFresh() { m_fresh = true; flush(); }
+    // A poll that was still running when polling paused delivers afterwards;
+    // that snapshot must not pass for a fresh one hours later.
+    void setPaused(bool paused)
+    {
+        m_paused = paused;
+        if (paused) m_fresh = false;
+    }
+    void setFresh()
+    {
+        if (m_paused) return;
+        m_fresh = true;
+        flush();
+    }
+
+    [[nodiscard]] bool isFresh() const { return m_fresh; }
+    [[nodiscard]] bool isPaused() const { return m_paused; }
 
     // True when the reply was deferred; the slot's return value is then unused.
     [[nodiscard]] bool defer(const QDBusContext &ctx)
@@ -56,6 +70,7 @@ private:
     QList<std::pair<QDBusConnection, QDBusMessage>> m_waiting;
     QTimer m_timeout;
     bool   m_fresh = false;
+    bool   m_paused = false;
 };
 
 } // namespace qiftop::agent

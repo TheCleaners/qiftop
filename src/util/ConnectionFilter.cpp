@@ -2,6 +2,7 @@
 
 #include <QHostAddress>
 
+#include <algorithm>
 #include <cmath>
 
 namespace qiftop::filter {
@@ -67,12 +68,15 @@ const QHash<QString, FieldInfo> &fieldTable()
         { QStringLiteral("bytes_in"),  {Field::BytesIn,   true}  },
         { QStringLiteral("bytes_out"), {Field::BytesOut,  true}  },
         { QStringLiteral("bytes"),     {Field::Bytes,     true}  },
+        { QStringLiteral("bytes_total"), {Field::Bytes, true} },
         { QStringLiteral("pkts_in"),   {Field::PktsIn,    true}  },
         { QStringLiteral("pkts_out"),  {Field::PktsOut,   true}  },
         { QStringLiteral("pkts"),      {Field::Pkts,      true}  },
+        { QStringLiteral("pkts_total"), {Field::Pkts, true} },
         { QStringLiteral("rate_in"),   {Field::RateIn,    true}  },
         { QStringLiteral("rate_out"),  {Field::RateOut,   true}  },
         { QStringLiteral("rate"),      {Field::Rate,      true}  },
+        { QStringLiteral("rate_total"), {Field::Rate, true} },
         // v0.4 attribution
         { QStringLiteral("pid"),       {Field::Pid,       true}  },
         { QStringLiteral("uid"),       {Field::Uid,       true}  },
@@ -104,6 +108,58 @@ QString directionName(Direction d)
     case Direction::Unknown:  break;
     }
     return QStringLiteral("?");
+}
+
+// Fields with a fixed set of values: what may be typed, and what it means. A
+// value that can't match anything is an error, not an empty list.
+const QHash<QString, QString> &valueNames(Field f)
+{
+    static const QHash<QString, QString> none;
+    static const QHash<QString, QString> family{
+        {QStringLiteral("v4"), QStringLiteral("v4")}, {QStringLiteral("ipv4"), QStringLiteral("v4")},
+        {QStringLiteral("4"),  QStringLiteral("v4")}, {QStringLiteral("v6"),   QStringLiteral("v6")},
+        {QStringLiteral("ipv6"), QStringLiteral("v6")}, {QStringLiteral("6"),  QStringLiteral("v6")}};
+    static const QHash<QString, QString> direction{
+        {QStringLiteral("in"),  QStringLiteral("in")},  {QStringLiteral("inbound"),  QStringLiteral("in")},
+        {QStringLiteral("incoming"), QStringLiteral("in")},
+        {QStringLiteral("out"), QStringLiteral("out")}, {QStringLiteral("outbound"), QStringLiteral("out")},
+        {QStringLiteral("outgoing"), QStringLiteral("out")},
+        {QStringLiteral("?"),   QStringLiteral("?")},   {QStringLiteral("unknown"),  QStringLiteral("?")}};
+    static const auto proto = [] {
+        QHash<QString, QString> names{{QStringLiteral("?"), QStringLiteral("?")}};
+        for (const auto &i : l4proto::kAll) {
+            const QString name = protoName(i.proto);
+            names.insert(name, name);
+            names.insert(QString::number(i.iana), name);
+        }
+        return names;
+    }();
+    static const auto reason = [] {
+        QHash<QString, QString> names;
+        for (const auto r : {AttributionReason::Resolved, AttributionReason::Forwarded,
+                             AttributionReason::Orphaned, AttributionReason::NoLocalSocket}) {
+            const QString name = attributionReasonToString(r);
+            names.insert(name, name);
+        }
+        return names;
+    }();
+    switch (f) {
+    case Field::Family:    return family;
+    case Field::Direction: return direction;
+    case Field::Proto:     return proto;
+    case Field::Reason:    return reason;
+    default:               return none;
+    }
+}
+
+QString valueList(Field f)
+{
+    if (f == Field::Direction) return QStringLiteral("in, out, unknown");
+    QStringList values = valueNames(f).values();
+    values.removeDuplicates();
+    values.removeAll(QStringLiteral("?"));
+    values.sort();
+    return values.join(QStringLiteral(", "));
 }
 
 QString familyName(const Connection &c)
@@ -403,13 +459,14 @@ public:
         return next();
     }
 
-    Token next()
+    // `afterField`: dst:::1 has an operator there, though it could be an address.
+    Token next(bool afterField = false)
     {
         skipWs();
         if (m_pos >= m_src.size()) return {TokType::End, {}, m_pos};
         const int start = m_pos;
         const QChar ch = m_src[m_pos];
-        if (looksLikeIPv6())
+        if (!afterField && looksLikeIPv6())
             return {TokType::Ident, takeUntil(QStringLiteral("()<>=!~&|")), start};
 
         if (ch == QLatin1Char('(')) { ++m_pos; return {TokType::LParen, QStringLiteral("("), start}; }
@@ -495,7 +552,7 @@ private:
             const QChar c = m_src[i];
             if (c == QLatin1Char(':'))
                 ++colons;
-            else if (c == QLatin1Char('%') || c.isSpace() || c == QLatin1Char(')'))
+            else if (c.isSpace() || QStringLiteral("%)&|").contains(c))
                 break;
             else if (!QStringLiteral("0123456789abcdefABCDEF.").contains(c))
                 return false;
@@ -649,7 +706,7 @@ private:
             fail(QStringLiteral("unknown field '%1'").arg(word.text), fpos);
             return {};
         }
-        advance();
+        m_cur = m_lex.next(/*afterField=*/true);
         if (m_cur.type != TokType::Op) {
             fail(QStringLiteral("expected operator after field '%1'").arg(fname), m_cur.pos);
             return {};
@@ -679,7 +736,22 @@ private:
         p.field     = it->f;
         p.op        = op;
         p.textValue = val;
-        if (it->isNumeric) {
+        if (const auto &names = valueNames(it->f); !names.isEmpty() && op != Op::Regex) {
+            const QString typed = val.toLower();
+            const auto known = names.constFind(typed);
+            const bool part = op == Op::Contains
+                && std::ranges::any_of(names, [&](const QString &n) { return n.contains(typed); });
+            if (known == names.cend() && !part) {
+                fail(QStringLiteral("%1 is one of: %2").arg(fname, valueList(it->f)), valPos);
+                return {};
+            }
+            if (known != names.cend()) p.textValue = *known;
+        }
+        if (op == Op::Regex && it->isNumeric && it->f != Field::Port) {
+            fail(QStringLiteral("field '%1' is a number, ~ is for text").arg(fname), opPos);
+            return {};
+        }
+        if (op != Op::Regex && it->isNumeric) {
             const double n = parseNumeric(val);
             if (std::isnan(n)) {
                 fail(QStringLiteral("expected numeric value for field '%1'").arg(fname), valPos);
@@ -716,6 +788,28 @@ ParseResult parse(const QString &input)
     return p.parse();
 }
 
+QString hostNameTerm(const ExprPtr &expr)
+{
+    if (!expr) return {};
+    if (const auto *n = std::get_if<Not>(&expr->node)) return hostNameTerm(n->child);
+    const auto either = [](const ExprPtr &a, const ExprPtr &b) {
+        const QString first = hostNameTerm(a);
+        return first.isEmpty() ? hostNameTerm(b) : first;
+    };
+    if (const auto *n = std::get_if<And>(&expr->node)) return either(n->lhs, n->rhs);
+    if (const auto *n = std::get_if<Or>(&expr->node))  return either(n->lhs, n->rhs);
+
+    const auto &p = std::get<Predicate>(expr->node);
+    if (p.field != Field::Host && p.field != Field::Src && p.field != Field::Dst) return {};
+    // Addresses have no letters after f, but may end in an interface (%eth0),
+    // and patterns have escapes (\\d).
+    static const QRegularExpression ignored(QStringLiteral("%.*|\\\\."));
+    static const QRegularExpression letter(QStringLiteral("[g-z]"),
+                                           QRegularExpression::CaseInsensitiveOption);
+    QString rest = p.textValue;
+    return rest.remove(ignored).contains(letter) ? p.textValue : QString();
+}
+
 bool matches(const ExprPtr &expr, const Context &ctx)
 {
     return evalExpr(expr, ctx);
@@ -735,11 +829,11 @@ QString helpHtml()
         "<table cellpadding='2'>"
         "<tr><td><code>:</code></td><td>substring (text) / equals (numeric)</td></tr>"
         "<tr><td><code>=</code> / <code>!=</code></td><td>exact match / negation (case-insensitive)</td></tr>"
-        "<tr><td><code>~</code></td><td>regex (case-insensitive)</td></tr>"
+        "<tr><td><code>~</code></td><td>regex (case-insensitive; text fields and <code>port</code>)</td></tr>"
         "<tr><td><code>&lt; &lt;= &gt; &gt;=</code></td><td>numeric compare</td></tr>"
         "</table>"
         "<p><b>Text fields:</b> <code>proto</code>, <code>src</code>, <code>dst</code>,"
-        " <code>host</code>, <code>iface</code>, <code>family</code>,"
+        " <code>host</code>, <code>iface</code>, <code>family</code> (v4, v6),"
         " <code>direction</code>, <code>comm</code>, <code>runtime</code>,"
         " <code>container</code>, <code>chain_has</code>, <code>reason</code></p>"
         "<p><b>Numeric fields:</b> <code>sport</code>, <code>dport</code>, <code>port</code>,"

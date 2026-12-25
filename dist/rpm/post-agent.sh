@@ -28,9 +28,15 @@ if [ -n "${target_user}" ] && getent passwd "${target_user}" >/dev/null 2>&1; th
     fi
 fi
 
-# Pick up the freshly-installed unit + DBus policy.
+# Pick up the freshly-installed unit + DBus policy. On upgrade, restart a
+# running agent, or the old one keeps going until the next reboot. Here and not
+# in %postun: on upgrade rpm runs the OLD package's %postun, and those before
+# 0.4 don't restart anything.
 if command -v systemctl >/dev/null 2>&1; then
     systemctl daemon-reload >/dev/null 2>&1 || true
+    if [ "$1" -ge 2 ] 2>/dev/null; then
+        systemctl try-restart qiftop-agent.service >/dev/null 2>&1 || true
+    fi
 fi
 
 exit 0

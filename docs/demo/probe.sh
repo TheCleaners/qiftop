@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Coordinate probe: open the View dropdown and capture, to find click targets.
 set -uo pipefail
-cd /home/ines/src/qt6tst
+cd "$(dirname "$0")/../.."
 W=1280; H=748
 OBHOME="$(mktemp -d)"
 mkdir -p "$OBHOME/.themes" "$OBHOME/.config/openbox"

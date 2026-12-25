@@ -328,21 +328,41 @@ classifyPath(const QString &path, CgroupHint hint = CgroupHint::Auto)
     return chain.last();
 }
 
-// Convenience: combine extractPath + classifyPathChain on raw file
-// contents. Returns the full outer→inner chain.
+// Classify raw /proc/<pid>/cgroup contents; returns the full outer→inner chain.
+//
+// The v2 line comes first, but it doesn't always know: on "hybrid" hosts it
+// can hold "/" or the runtime's own service while the container is only on the
+// v1 lines, and some v1 controllers are left at "/". So any line that names a
+// container wins, and a plain systemd unit is used when none does.
 [[nodiscard]] inline QList<ContainerInfo>
 classifyProcCgroupChain(QStringView contents,
                         CgroupHint hint = CgroupHint::Auto)
 {
-    return classifyPathChain(extractPath(contents), hint);
+    const auto isContainer = [](const QList<ContainerInfo> &chain) {
+        return !chain.isEmpty() && chain.last().runtime != QLatin1String("systemd");
+    };
+    QString seen = extractPath(contents);
+    auto best = classifyPathChain(seen, hint);
+    if (isContainer(best)) return best;
+    for (const auto &line : contents.split(u'\n', Qt::SkipEmptyParts)) {
+        const auto first = line.indexOf(u':');
+        const auto second = first < 0 ? -1 : line.indexOf(u':', first + 1);
+        if (second < 0 || line.mid(second + 1) == seen) continue;
+        seen = line.mid(second + 1).toString();
+        auto chain = classifyPathChain(seen, hint);
+        if (isContainer(chain)) return chain;
+        if (best.isEmpty()) best = std::move(chain);
+    }
+    return best;
 }
 
-// Convenience: combine extractPath + classifyPath (innermost only) on
-// raw file contents.
+// The innermost scope only.
 [[nodiscard]] inline std::optional<ContainerInfo>
 classifyProcCgroup(QStringView contents, CgroupHint hint = CgroupHint::Auto)
 {
-    return classifyPath(extractPath(contents), hint);
+    const auto chain = classifyProcCgroupChain(contents, hint);
+    if (chain.isEmpty()) return std::nullopt;
+    return chain.last();
 }
 
 } // namespace qiftop::backend::cgroup

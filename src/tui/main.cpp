@@ -248,6 +248,8 @@ int main(int argc, char *argv[])
     parser.addOption(themeOpt);
     parser.addOption(viewOpt);
     parser.addOption(groupOpt);
+    if (!parser.parse(app.arguments()))
+        return usageError(parser.errorText());
     parser.process(app);
 
     // Declared before everything but the application, so it goes second to last.
@@ -291,6 +293,11 @@ int main(int argc, char *argv[])
                               .arg(parser.value(groupOpt)));
     if (!::isatty(STDIN_FILENO) || !::isatty(STDOUT_FILENO))
         return usageError(QStringLiteral("needs a terminal"));
+    if (qgetenv("TERM") == "dumb") { // no way to place the cursor
+        std::fputs("nqiftop: not a full-screen terminal (TERM=dumb)\n", stderr);
+        return 1;
+    }
+
     const bool sessionBus = parser.isSet(sessionOpt);
 
     qRegisterMetaType<InterfaceStats>();

@@ -50,6 +50,7 @@
 #include <QPointer>
 #include <QPushButton>
 #include <QScrollArea>
+#include <QScrollBar>
 #include <QSettings>
 #include <QSortFilterProxyModel>
 #include <QStandardPaths>
@@ -108,7 +109,8 @@ MainWindow::MainWindow(Settings          *settings,
     // or the panel hasn't noticed us yet. Retry availability for up to ~30s.
     m_tray = new TrayManager(m_settings, this);
     connect(m_tray, &TrayManager::showWindowRequested, this, [this] {
-        showNormal();
+        setWindowState(windowState() & ~Qt::WindowMinimized); // stays maximized
+        show();
         raise();
         activateWindow();
     });
@@ -201,7 +203,7 @@ MainWindow::~MainWindow() = default;
 void MainWindow::setupUi()
 {
     setWindowTitle(tr("qiftop — Network Monitor"));
-    resize(1180, 680);
+    resize(QSize(1180, 680).boundedTo(screen()->availableSize() - QSize(0, 40)));
 
     // --- Interfaces tab ---
     m_netModel = new NetworkModel(this);
@@ -327,7 +329,9 @@ void MainWindow::setupUi()
     // view then takes the per-row max of all columns' sizeHints, and
     // only the Flow column reports a multi-line height.
     m_connView->setUniformRowHeights(false);
-    m_connView->setWordWrap(true);
+    // Only Flow wraps, and does so itself; the others would break names at a
+    // hyphen and then shorten them to "br-...".
+    m_connView->setWordWrap(false);
     // Flat-mode defaults — match v0.1's QTableView geometry exactly so
     // the RowGaugeDelegate / ConnectionFlowDelegate keep painting at
     // the same coordinates. The mode-switch path in applySettingsToUi()
@@ -337,8 +341,8 @@ void MainWindow::setupUi()
     m_connView->setIndentation(0);
     m_connView->setExpandsOnDoubleClick(false);
     m_connView->header()->setStretchLastSection(false);
-    m_connView->header()->setSectionResizeMode(
-        static_cast<int>(ConnectionModel::Column::Flow), QHeaderView::Stretch);
+    static_cast<ConnectionTreeView *>(m_connView)->setStretchColumn(
+        static_cast<int>(ConnectionModel::Column::Flow), 260);
     // Starting widths; the user's own are restored in readUiState().
     for (const auto &[col, width] : {std::pair{ConnectionModel::Column::Iface, 120},
                                      {ConnectionModel::Column::RxRate, 90},
@@ -433,17 +437,9 @@ void MainWindow::setupUi()
     m_connEmptyOverlay->setObjectName(QStringLiteral("connEmptyOverlay"));
     m_connEmptyOverlay->setAlignment(Qt::AlignCenter);
     m_connEmptyOverlay->setWordWrap(true);
-    m_connEmptyOverlay->setText(tr(
-        "<p style='color: palette(placeholderText); font-size: large;'>"
-        "<b>No active flows</b></p>"
-        "<p style='color: palette(placeholderText);'>"
-        "Generate some traffic — for example "
-        "<code>ping 1.1.1.1</code> or open a web page — and rows will "
-        "appear here.</p>"
-        "<p style='color: palette(placeholderText);'>"
-        "If you expected flows but see none, check the filter expression "
-        "(Ctrl+F) and the active protocol / interface filters.</p>"));
     m_connEmptyOverlay->setTextFormat(Qt::RichText);
+    updateEmptyHint();
+    m_connEmptyOverlay->setForegroundRole(QPalette::PlaceholderText);
     m_connEmptyOverlay->setContextMenuPolicy(Qt::NoContextMenu);
     m_connEmptyOverlay->setAttribute(Qt::WA_TransparentForMouseEvents);
     m_connEmptyOverlay->hide();
@@ -546,27 +542,28 @@ void MainWindow::setupMenuAndToolbar()
                                         tr("&Connections as JSON"), this);
     m_copyConnsCsvAct     = new QAction(QIcon::fromTheme(QStringLiteral("edit-copy")),
                                         tr("Co&nnections as CSV"),  this);
+    m_copyConnsCsvAct->setObjectName(QStringLiteral("copyConnsCsv"));
     // Wire up export / copy actions via lambdas — each call site differs
     // only by (model, format, sink, basename), so a single helper keeps
     // the slot machinery footprint down.
     using EF = ExportFormat;
     using ES = ExportSink;
     connect(m_exportIfacesJsonAct, &QAction::triggered, this, [this] {
-        runExport(m_netModel,  EF::Json, ES::File,      QStringLiteral("interfaces"));  });
+        runExport(m_netModel, m_netProxy,  EF::Json, ES::File,      QStringLiteral("interfaces"));  });
     connect(m_exportIfacesCsvAct,  &QAction::triggered, this, [this] {
-        runExport(m_netModel,  EF::Csv,  ES::File,      QStringLiteral("interfaces"));  });
+        runExport(m_netModel, m_netProxy,  EF::Csv,  ES::File,      QStringLiteral("interfaces"));  });
     connect(m_exportConnsJsonAct,  &QAction::triggered, this, [this] {
-        runExport(m_connModel, EF::Json, ES::File,      QStringLiteral("connections")); });
+        runExport(m_connModel, m_connProxy, EF::Json, ES::File,      QStringLiteral("connections")); });
     connect(m_exportConnsCsvAct,   &QAction::triggered, this, [this] {
-        runExport(m_connModel, EF::Csv,  ES::File,      QStringLiteral("connections")); });
+        runExport(m_connModel, m_connProxy, EF::Csv,  ES::File,      QStringLiteral("connections")); });
     connect(m_copyIfacesJsonAct,   &QAction::triggered, this, [this] {
-        runExport(m_netModel,  EF::Json, ES::Clipboard, QStringLiteral("interfaces"));  });
+        runExport(m_netModel, m_netProxy,  EF::Json, ES::Clipboard, QStringLiteral("interfaces"));  });
     connect(m_copyIfacesCsvAct,    &QAction::triggered, this, [this] {
-        runExport(m_netModel,  EF::Csv,  ES::Clipboard, QStringLiteral("interfaces"));  });
+        runExport(m_netModel, m_netProxy,  EF::Csv,  ES::Clipboard, QStringLiteral("interfaces"));  });
     connect(m_copyConnsJsonAct,    &QAction::triggered, this, [this] {
-        runExport(m_connModel, EF::Json, ES::Clipboard, QStringLiteral("connections")); });
+        runExport(m_connModel, m_connProxy, EF::Json, ES::Clipboard, QStringLiteral("connections")); });
     connect(m_copyConnsCsvAct,     &QAction::triggered, this, [this] {
-        runExport(m_connModel, EF::Csv,  ES::Clipboard, QStringLiteral("connections")); });
+        runExport(m_connModel, m_connProxy, EF::Csv,  ES::Clipboard, QStringLiteral("connections")); });
 
     // --- Menus ---
     auto *fileMenu = menuBar()->addMenu(tr("&File"));
@@ -588,25 +585,19 @@ void MainWindow::setupMenuAndToolbar()
     copyMenu->addAction(m_copyConnsCsvAct);
 
     fileMenu->addSeparator();
-    // "Close" — hides the main window to the tray. Only meaningful (and
-    // only visible) when closeToTray is on AND the tray is actually
-    // available. Visibility is refreshed in applySettingsToUi().
+    // Hides the window to the tray, or closes it when that is off or there is
+    // no tray. applySettingsToUi() words it accordingly.
     m_closeAction = fileMenu->addAction(
         QIcon::fromTheme(QStringLiteral("window-close")),
-        tr("&Close to tray"));
+        tr("&Close"));
     m_closeAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+W")));
-    m_closeAction->setShortcutContext(Qt::ApplicationShortcut);
-    m_closeAction->setToolTip(tr("Hide the main window to the system tray"));
     connect(m_closeAction, &QAction::triggered, this, &QWidget::close);
-    m_closeAction->setVisible(false);
 
     m_quitAction = fileMenu->addAction(QIcon::fromTheme(QStringLiteral("application-exit")),
                                        tr("&Quit"), this, &MainWindow::quitFromTray);
     // Use Ctrl+Q explicitly (which happens to match QKeySequence::Quit on
     // Linux/Win; macOS users still get Cmd+Q from system-wide menu key
-    // equivalents). Application-scoped so the shortcut keeps firing
-    // when the menu bar or toolbar is hidden — actions parented to a
-    // hidden QMenuBar otherwise drop out of Qt's shortcut routing.
+    // equivalents).
     m_quitAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+Q")));
     m_quitAction->setShortcutContext(Qt::ApplicationShortcut);
 
@@ -668,6 +659,12 @@ void MainWindow::setupMenuAndToolbar()
     // Connections tab is active). Contents are rebuilt on every stats
     // tick by rebuildConnIfaceFilterMenu().
     m_connIfaceFilterMenu = new QMenu(tr("Show connections on"), this);
+    connect(m_connIfaceFilterMenu, &QMenu::aboutToShow, this, [this] {
+        const QStringList shown = m_settings->connectionVisibleIfaces();
+        for (QAction *a : m_connIfaceFilterMenu->actions())
+            a->setChecked(a->data().isValid() ? shown.contains(a->data().toString())
+                                              : shown.isEmpty()); // "All interfaces"
+    });
 
     toolbar->addSeparator();
     m_connIfaceFilterBtn = new QToolButton(toolbar);
@@ -774,7 +771,8 @@ void MainWindow::setupMenuAndToolbar()
     m_connFilterEdit->setToolTip(tr("Filter expression — click ? for syntax"));
     QAction *helpAct = m_connFilterEdit->addAction(
         QIcon::fromTheme(QStringLiteral("help-contextual"),
-                         QIcon::fromTheme(QStringLiteral("help-about"))),
+                         QIcon::fromTheme(QStringLiteral("help-about"),
+                                          style()->standardIcon(QStyle::SP_MessageBoxQuestion))),
         QLineEdit::TrailingPosition);
     helpAct->setToolTip(tr("Filter syntax help"));
     connect(helpAct, &QAction::triggered, this, &MainWindow::showFilterHelp);
@@ -857,6 +855,10 @@ void MainWindow::setupMenuAndToolbar()
         QIcon::fromTheme(QStringLiteral("help-about")),
         tr("&About qiftop…"), this, &MainWindow::showAboutDialog);
     helpMenu->addAction(tr("About &Qt…"), qApp, &QApplication::aboutQt);
+
+    // Actions that are only in the menus lose their shortcuts while the menu
+    // bar is hidden; belonging to the window as well keeps them working.
+    addActions({m_closeAction, m_quitAction, m_settingsAction, shortcutsAct});
 }
 
 void MainWindow::applySettingsToUi()
@@ -902,12 +904,16 @@ void MainWindow::applySettingsToUi()
     m_connModel->setThroughputWindowMs(m_settings->throughputWindowSecs() * 1000);
     m_connModel->setRateSmoothingMs(m_settings->rateSmoothingMs());
     m_connModel->setPollIntervalMs(m_settings->pollIntervalMs());
+    // In-process monitors poll at exactly this interval; with the agent it is
+    // a request, see refreshAgentHeartbeat().
+    if (const int ms = m_settings->pollIntervalMs(); ms != m_appliedPollMs) {
+        m_appliedPollMs = ms;
+        if (m_netMonitor)  m_netMonitor->setPollIntervalMs(ms);
+        if (m_connMonitor) m_connMonitor->setPollIntervalMs(ms);
+    }
     if (m_closeAction) {
-        // "Close to tray" file-menu entry only makes sense when the
-        // setting is on AND a tray host is actually available; otherwise
-        // triggering it would just block forever waiting for the tray.
-        const bool trayOk = m_tray && m_tray->isAvailable();
-        m_closeAction->setVisible(m_settings->closeToTray() && trayOk);
+        const bool toTray = m_settings->closeToTray() && m_tray && m_tray->isAvailable();
+        m_closeAction->setText(toTray ? tr("&Close to tray") : tr("&Close"));
     }
     if (m_connView) {
         const bool showMax = m_settings->throughputGaugeEnabled();
@@ -1041,7 +1047,7 @@ void MainWindow::applySettingsToUi()
         const QString persisted = m_settings->connectionFilterExpr();
         if (m_savedFilterExpr != persisted) {
             m_savedFilterExpr = persisted;
-            const QSignalBlocker block(m_connFilterEdit);
+            // No signal blocker: the clear button appears on textChanged.
             m_connFilterEdit->setText(persisted);
             applyConnFilterExpr();
         }
@@ -1086,6 +1092,7 @@ void MainWindow::applyConnFilterExpr()
     if (!m_connFilterEdit || !m_connProxy) return;
     const QString text = m_connFilterEdit->text();
     const QString err  = m_connProxy->setFilterExpression(text);
+    updateWindowTitle();
 
     // Visual feedback: red tint + tooltip with the parser error when the
     // expression doesn't parse. Otherwise show the syntax help on hover.
@@ -1120,6 +1127,37 @@ void MainWindow::applyConnFilterExpr()
     }
 }
 
+namespace {
+
+// Rich text of the given width that scrolls when there isn't room for it.
+QScrollArea *textArea(const QString &html, int width, QWidget *parent)
+{
+    class Area final : public QScrollArea {
+    public:
+        using QScrollArea::QScrollArea;
+        [[nodiscard]] QSize sizeHint() const override
+        {
+            const int w = widget()->maximumWidth();
+            return {w + verticalScrollBar()->sizeHint().width(),
+                    widget()->heightForWidth(w) + 2 * frameWidth()};
+        }
+    };
+    auto *label = new QLabel(html);
+    label->setTextFormat(Qt::RichText);
+    label->setTextInteractionFlags(Qt::TextBrowserInteraction);
+    label->setWordWrap(true);
+    label->setMaximumWidth(width);
+    label->setAlignment(Qt::AlignTop | Qt::AlignLeft);
+    auto *area = new Area(parent);
+    area->setFrameShape(QFrame::NoFrame);
+    area->setWidgetResizable(true);
+    area->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    area->setWidget(label);
+    return area;
+}
+
+} // namespace
+
 void MainWindow::showFilterHelp()
 {
     // Build a real popup (Qt::Popup window flag) once and reuse. Unlike
@@ -1133,23 +1171,24 @@ void MainWindow::showFilterHelp()
         frame->setAttribute(Qt::WA_DeleteOnClose, false);
         auto *lay = new QVBoxLayout(frame);
         lay->setContentsMargins(10, 8, 10, 8);
-        auto *label = new QLabel(qiftop::filter::helpHtml(), frame);
-        label->setTextFormat(Qt::RichText);
-        label->setTextInteractionFlags(Qt::TextBrowserInteraction);
-        label->setWordWrap(true);
-        label->setMaximumWidth(560);
-        lay->addWidget(label);
+        auto *text = textArea(qiftop::filter::helpHtml(), 560, frame);
+        lay->addWidget(text);
+        // Without the focus, Esc would go to the filter bar and clear it.
+        text->setFocus();
+        auto *esc = new QShortcut(QKeySequence(Qt::Key_Escape), frame);
+        connect(esc, &QShortcut::activated, frame, &QWidget::hide);
         m_filterHelpPopup = frame;
     }
-    m_filterHelpPopup->adjustSize();
-    // Anchor under the line edit's right edge so it doesn't cover what
-    // the user is typing.
-    if (m_connFilterEdit) {
-        const QPoint anchor = m_connFilterEdit->mapToGlobal(
-            QPoint(m_connFilterEdit->width() - m_filterHelpPopup->width(),
-                   m_connFilterEdit->height() + 4));
-        m_filterHelpPopup->move(anchor);
-    }
+    // Under the line edit's right edge, so that it doesn't cover what the user
+    // is typing, but on the screen.
+    const QRect room = screen()->availableGeometry();
+    m_filterHelpPopup->resize(m_filterHelpPopup->sizeHint().boundedTo(room.size()));
+    QPoint pos = m_connFilterEdit->mapToGlobal(
+        QPoint(m_connFilterEdit->width() - m_filterHelpPopup->width(),
+               m_connFilterEdit->height() + 4));
+    pos.setX(std::max(room.left(), std::min(pos.x(), room.right() + 1 - m_filterHelpPopup->width())));
+    pos.setY(std::max(room.top(), std::min(pos.y(), room.bottom() + 1 - m_filterHelpPopup->height())));
+    m_filterHelpPopup->move(pos);
     m_filterHelpPopup->show();
     m_filterHelpPopup->raise();
 }
@@ -1249,16 +1288,21 @@ void MainWindow::showShortcutsDialog()
         "<tr><td colspan=2>The filter bar accepts a small expression "
         "language — click the <b>?</b> button next to it for the full "
         "syntax (fields like <tt>host</tt>, <tt>proto</tt>, "
-        "<tt>rate_total</tt>; operators <tt>:</tt> <tt>=</tt> <tt>~</tt> "
+        "<tt>rate</tt>; operators <tt>:</tt> <tt>=</tt> <tt>~</tt> "
         "<tt>&lt;</tt> <tt>&gt;</tt>; combinators <tt>and</tt> / "
         "<tt>or</tt> / <tt>not</tt>).</td></tr>"
         "</table>");
 
-    QMessageBox box(QMessageBox::NoIcon, tr("Keyboard Shortcuts"), body,
-                    QMessageBox::Close, this);
-    box.setTextFormat(Qt::RichText);
-    box.setTextInteractionFlags(Qt::TextBrowserInteraction);
-    box.exec();
+    QDialog dlg(this);
+    dlg.setObjectName(QStringLiteral("shortcutsDialog"));
+    dlg.setWindowTitle(tr("Keyboard Shortcuts"));
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close, &dlg);
+    connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    auto *lay = new QVBoxLayout(&dlg);
+    lay->addWidget(textArea(body, 600, &dlg), 1);
+    lay->addWidget(buttons);
+    dlg.resize(dlg.sizeHint().boundedTo(screen()->availableSize() - QSize(40, 80)));
+    dlg.exec();
 }
 
 void MainWindow::applyConnIfaceFilterToProxy()
@@ -1296,20 +1340,15 @@ void MainWindow::rebuildConnIfaceFilterMenu(const QList<InterfaceStats> &stats)
     }
     std::sort(names.begin(), names.end());
 
-    const QStringList   visibleList = m_settings->connectionVisibleIfaces();
-    const QSet<QString> visible(visibleList.begin(), visibleList.end());
-
     // Same entries as last time, or the user is in it: leave it alone.
-    const QPair signature{names, visibleList};
-    if (signature == m_ifaceMenuSignature || m_connIfaceFilterMenu->isVisible())
+    if (names == m_ifaceMenuNames || m_connIfaceFilterMenu->isVisible())
         return;
-    m_ifaceMenuSignature = signature;
+    m_ifaceMenuNames = names;
 
     m_connIfaceFilterMenu->clear();
 
     auto *allAct = m_connIfaceFilterMenu->addAction(tr("All interfaces"));
     allAct->setCheckable(true);
-    allAct->setChecked(visible.isEmpty());
     connect(allAct, &QAction::triggered, this, [this] {
         m_settings->setConnectionVisibleIfaces({});
     });
@@ -1318,7 +1357,7 @@ void MainWindow::rebuildConnIfaceFilterMenu(const QList<InterfaceStats> &stats)
     auto addItem = [&](const QString &display, const QString &value) {
         auto *act = m_connIfaceFilterMenu->addAction(display);
         act->setCheckable(true);
-        act->setChecked(!visible.isEmpty() && visible.contains(value));
+        act->setData(value);
         connect(act, &QAction::triggered, this, [this, value](bool checked) {
             QStringList cur = m_settings->connectionVisibleIfaces();
             QSet<QString> set(cur.begin(), cur.end());
@@ -1397,12 +1436,34 @@ void MainWindow::openSettingsDialog()
     dlg.exec();
 }
 
-void MainWindow::runExport(Exportable *src, ExportFormat fmt,
+namespace {
+
+// The rows a table shows, in its order, whatever its filters hide.
+class DisplayedRows final : public Exportable {
+public:
+    DisplayedRows(const Exportable *src, const QAbstractProxyModel *proxy) : m_src(src)
+    {
+        for (int row = 0; row < proxy->rowCount(); ++row)
+            m_rows << proxy->mapToSource(proxy->index(row, 0)).row();
+    }
+    [[nodiscard]] QStringList  exportHeaders() const override { return m_src->exportHeaders(); }
+    [[nodiscard]] int          exportRowCount() const override { return int(m_rows.size()); }
+    [[nodiscard]] QVariantList exportRow(int row) const override
+    { return m_src->exportRow(m_rows.at(row)); }
+
+private:
+    const Exportable *m_src;
+    QList<int>        m_rows;
+};
+
+} // namespace
+
+void MainWindow::runExport(Exportable *src, const QAbstractProxyModel *proxy, ExportFormat fmt,
                            ExportSink sink, const QString &baseName)
 {
     const QByteArray data = (fmt == ExportFormat::Json)
-        ? util::exporter::toJson(*src)
-        : util::exporter::toCsv(*src);
+        ? util::exporter::toJson(DisplayedRows(src, proxy))
+        : util::exporter::toCsv(DisplayedRows(src, proxy));
 
     if (sink == ExportSink::Clipboard) {
         QGuiApplication::clipboard()->setText(QString::fromUtf8(data));
@@ -1445,6 +1506,8 @@ namespace {
 constexpr auto kUiGeometry         = "ui/geometry";
 constexpr auto kUiWindowState      = "ui/windowState";
 constexpr auto kUiCurrentTab       = "ui/currentTab";
+constexpr auto kUiChecksumSuffix   = QLatin1String("Sum");
+constexpr auto kUiMenuBarVisible   = "ui/menuBarVisible";
 constexpr auto kUiNetSortColumn    = "ui/interfaces/sortColumn";
 constexpr auto kUiNetSortOrder     = "ui/interfaces/sortOrder";
 constexpr auto kUiConnSortColumn   = "ui/connections/sortColumn";
@@ -1455,7 +1518,14 @@ constexpr auto kUiConnHeaderState  = "ui/connections/headerState";
 
 void MainWindow::readUiState()
 {
-    QSettings s;
+    QSettings s = qiftop::platform::openSettings();
+
+    // Qt can crash or hang on a damaged header state.
+    const auto stored = [&s](const char *key) {
+        const QByteArray state = s.value(key).toByteArray();
+        const QVariant   sum   = s.value(QLatin1String(key) + kUiChecksumSuffix);
+        return !sum.isValid() || sum.toUInt() == qChecksum(state) ? state : QByteArray();
+    };
 
     if (const QByteArray geom = s.value(kUiGeometry).toByteArray(); !geom.isEmpty())
         restoreGeometry(geom);
@@ -1480,10 +1550,12 @@ void MainWindow::readUiState()
     // (after sortByColumn so QHeaderView::saveState's serialised sort
     // section index is the one that wins on next save) — Qt's
     // restoreState also pulls in the sort indicator state.
-    if (const QByteArray nh = s.value(kUiNetHeaderState).toByteArray(); !nh.isEmpty())
+    if (const QByteArray nh = stored(kUiNetHeaderState); !nh.isEmpty())
         m_netView->horizontalHeader()->restoreState(nh);
-    if (const QByteArray ch = s.value(kUiConnHeaderState).toByteArray(); !ch.isEmpty())
+    if (const QByteArray ch = stored(kUiConnHeaderState); !ch.isEmpty())
         m_connView->header()->restoreState(ch);
+    static_cast<ConnectionTreeView *>(m_connView)->updateStretch();
+    menuBar()->setVisible(s.value(kUiMenuBarVisible, true).toBool());
 }
 
 void MainWindow::writeUiState()
@@ -1491,10 +1563,11 @@ void MainWindow::writeUiState()
     // As root in someone else's home it would leave files they can't change.
     if (qiftop::platform::settingsWriteWouldEscalate())
         return;
-    QSettings s;
+    QSettings s = qiftop::platform::openSettings();
     s.setValue(kUiGeometry,    saveGeometry());
     s.setValue(kUiWindowState, saveState());
     s.setValue(kUiCurrentTab,  m_tabs->currentIndex());
+    s.setValue(kUiMenuBarVisible, !menuBar()->isHidden());
 
     s.setValue(kUiNetSortColumn, m_netView->horizontalHeader()->sortIndicatorSection());
     s.setValue(kUiNetSortOrder,
@@ -1503,8 +1576,12 @@ void MainWindow::writeUiState()
     s.setValue(kUiConnSortOrder,
                static_cast<int>(m_connView->header()->sortIndicatorOrder()));
 
-    s.setValue(kUiNetHeaderState,  m_netView->horizontalHeader()->saveState());
-    s.setValue(kUiConnHeaderState, m_connView->header()->saveState());
+    for (const auto &[key, header] : {std::pair{kUiNetHeaderState, m_netView->horizontalHeader()},
+                                      std::pair{kUiConnHeaderState, m_connView->header()}}) {
+        const QByteArray state = header->saveState();
+        s.setValue(key, state);
+        s.setValue(QLatin1String(key) + kUiChecksumSuffix, qChecksum(state));
+    }
 }
 
 void MainWindow::closeEvent(QCloseEvent *event)
@@ -1537,9 +1614,9 @@ void MainWindow::closeEvent(QCloseEvent *event)
 // activity timer), so we cannot keep interface stats fast while letting
 // connection polling idle. The clean win is therefore to STOP heartbeating
 // while the window is not visible and let the agent wind itself down per its
-// schedule (30 s → 2 s, 45 s → 5 s, 60 s → paused). The tray sparkline
-// degrades to that cadence and then freezes — acceptable for a
-// minimized-to-tray app, and showEvent() re-asserts immediately so it wakes
+// schedule (30 s → 2 s, 45 s → 5 s, 60 s → paused). The tray tooltip
+// follows that cadence and then says it is paused (notifyAgentCadence) —
+// acceptable for a minimized-to-tray app, and showEvent() re-asserts immediately so it wakes
 // the instant the user restores the window. This also makes `--tray` startup
 // (window never shown) leave the agent idle until the user summons the
 // window. For the in-process backend setDesiredIntervalMs is a no-op and the
@@ -1771,7 +1848,12 @@ void MainWindow::filterByPeer(const QString &peer, bool exclude)
     const QString clause = exclude
         ? QStringLiteral("not host=\"%1\"").arg(peer)
         : QStringLiteral("host=\"%1\"").arg(peer);
-    m_connFilterEdit->setText(clause);
+    // Hiding adds to the filter, so that several peers can be hidden.
+    const QString current = m_connFilterEdit->text().trimmed();
+    const bool    extend  = exclude && !current.isEmpty()
+                       && qiftop::filter::parse(current).error.isEmpty();
+    m_connFilterEdit->setText(extend ? QStringLiteral("(%1) and %2").arg(current, clause)
+                                     : clause);
     m_connFilterEdit->setFocus(Qt::OtherFocusReason);
 }
 
@@ -1779,6 +1861,21 @@ void MainWindow::quitFromTray()
 {
     m_explicitQuit = true;
     qApp->quit();
+}
+
+void MainWindow::updateEmptyHint()
+{
+    // The banner above says what is wrong; traffic wouldn't help.
+    m_connEmptyOverlay->setText(m_bannerKind == BannerKind::Permission
+        ? tr("<p style='font-size: large;'><b>Connections can't be read</b></p>"
+             "<p>See the notice above.</p>")
+        : tr("<p style='font-size: large;'>"
+             "<b>No active flows</b></p>"
+             "<p>Generate some traffic — for example "
+             "<code>ping 1.1.1.1</code> or open a web page — and rows will "
+             "appear here.</p>"
+             "<p>If you expected flows but see none, check the filter expression "
+             "(Ctrl+F) and the active protocol / interface filters.</p>"));
 }
 
 void MainWindow::showBanner(BannerKind kind, const QString &text)
@@ -1790,13 +1887,25 @@ void MainWindow::showBanner(BannerKind kind, const QString &text)
     // would not change what it reports.
     m_connBannerRelaunchBtn->setVisible(!m_usingAgent);
     m_connBanner->setVisible(kind != BannerKind::None);
+    updateEmptyHint();
 }
 
 void MainWindow::onConnectionsPermissionDenied(const QString &detail)
 {
+    if (m_agentDenied && !m_usingAgent) {
+        showBanner(BannerKind::Permission,
+                   tr("qiftop-agent refused access. Its users must be in the \"netdev\" group; "
+                      "if you were added just now, for example by installing the package, "
+                      "log out and in again."));
+        return;
+    }
     showBanner(BannerKind::Permission,
+#ifdef Q_OS_LINUX
                tr("Cannot enumerate connections — %1. "
                   "Per-flow data requires CAP_NET_ADMIN.").arg(detail));
+#else
+               tr("Cannot enumerate connections — %1.").arg(detail));
+#endif
 }
 
 void MainWindow::onConnectionsAccountingUnavailable(const QString &detail)
@@ -1815,6 +1924,7 @@ void MainWindow::onBackendAvailableChanged(bool available)
         // turn stale and age out.
         onStatsUpdated({});
         onConnectionsUpdated({});
+        m_tray->setNotice(tr("agent not responding"));
         m_statusBackend->setText(tr("agent not responding"));
         m_statusBackend->setStyleSheet(QStringLiteral("color: white; background: #b00020;"));
         return;
@@ -1827,7 +1937,10 @@ void MainWindow::relaunchAsAdmin()
 {
     // Spin up the persistent IPC channel. On READY we'll stop our own data
     // collection and enter proxy mode (parent stays alive as the tray host).
+    if (m_relaunching || m_proxyMode) return; // the prompt is open
+    delete m_pendingHandoff; // of an earlier attempt that came to nothing
     auto *handoff = new util::HandoffServer(this);
+    m_pendingHandoff = handoff;
     const QString sockPath = handoff->listen();
     if (sockPath.isEmpty()) {
         qCWarning(lcVerbose).noquote()
@@ -1847,9 +1960,13 @@ void MainWindow::relaunchAsAdmin()
     esc.setOnHelperExit([self = QPointer<MainWindow>(this),
                          server = QPointer<util::HandoffServer>(sockPath.isEmpty() ? nullptr : handoff),
                          banner = m_connBannerLbl->text()](int code) {
-        if (!self || self->m_proxyMode || code == 0)
+        if (!self || self->m_proxyMode)
             return;
+        self->m_relaunching = false;
+        self->m_connBannerRelaunchBtn->setEnabled(true);
         self->m_connBannerLbl->setText(banner);
+        if (code == 0) // a terminal, which may have gone to the background
+            return;
         self->statusBar()->showMessage(
             tr("Not relaunched: the password prompt was cancelled or failed."), 8000);
         if (server) server->deleteLater();
@@ -1867,7 +1984,9 @@ void MainWindow::relaunchAsAdmin()
     }
 
     const QString self     = QCoreApplication::applicationFilePath();
-    const QStringList tail = QCoreApplication::arguments().mid(1);
+    // Asked for from an open window, so the new one shouldn't start hidden.
+    QStringList tail = QCoreApplication::arguments().mid(1);
+    tail.removeAll(QStringLiteral("--tray"));
 
     QString used;
     const bool ok = esc.relaunch(self, tail, &used);
@@ -1875,6 +1994,8 @@ void MainWindow::relaunchAsAdmin()
     qunsetenv("QIFTOP_HANDOFF_NONCE_FILE");
 
     if (ok) {
+        m_relaunching = true;
+        m_connBannerRelaunchBtn->setEnabled(false);
         m_connBannerLbl->setText(tr("Privileged instance launching via %1. "
                                      "This window will minimise to the tray "
                                      "once it is ready.").arg(used));
@@ -1882,9 +2003,14 @@ void MainWindow::relaunchAsAdmin()
         if (handoff) handoff->deleteLater();
         QMessageBox::warning(this, tr("Relaunch failed"),
             tr("No graphical privilege helper succeeded "
-               "(tried: %1).\n\nRestart qiftop manually with sudo, or grant "
-               "the capability once with:\n\n    sudo setcap cap_net_admin+eip %2")
-               .arg(esc.plannedStrategies().join(QStringLiteral(", ")), self));
+               "(tried: %1).\n\nRestart qiftop manually as root%2")
+               .arg(esc.plannedStrategies().join(QStringLiteral(", ")),
+#ifdef Q_OS_LINUX
+                    tr(", or grant the capability once with:\n\n"
+                       "    sudo setcap cap_net_admin+eip %1").arg(self)));
+#else
+                    QStringLiteral(".")));
+#endif
     }
 }
 
@@ -1974,6 +2100,7 @@ void MainWindow::setBackendInfo(bool usingAgent,
 
 void MainWindow::notifyAgentCadence(int intervalMs)
 {
+    if (intervalMs <= 0) m_tray->setNotice(tr("paused while its window is hidden"));
     if (!m_statusBackend) return;
     // Tint the backend label so the user immediately notices when the agent
     // has slowed itself down (idle-manager wind-down) or paused entirely.
@@ -2015,7 +2142,8 @@ void MainWindow::attachHandoffClient(util::HandoffClient *client)
 
     // Commands flowing down from the parent's tray.
     connect(client, &util::HandoffClient::showRequested, this, [this] {
-        showNormal();
+        setWindowState(windowState() & ~Qt::WindowMinimized); // stays maximized
+        show();
         raise();
         activateWindow();
     });
@@ -2055,11 +2183,15 @@ void MainWindow::updateWindowTitle()
         parts << shown.join(QLatin1Char(','));
     }
 
-    // Protocol-family toggles. Only mention when not the default
-    // (both on); "(no protocols)" if the user has turned both off.
+    if (const QString expr = m_connFilterEdit ? m_connFilterEdit->text().simplified() : QString();
+        !expr.isEmpty())
+        parts << (expr.size() > 40 ? expr.left(39) + QChar(0x2026) : expr);
+
+    // Protocol-family toggles. Only mention when not the default (both on).
+    // Other protocols are always listed.
     const bool tcp = m_settings->showTcp();
     const bool udp = m_settings->showUdp();
-    if (!tcp && !udp)        parts << tr("no protocols");
+    if (!tcp && !udp)        parts << tr("no TCP/UDP");
     else if (tcp && !udp)    parts << QStringLiteral("TCP");
     else if (!tcp && udp)    parts << QStringLiteral("UDP");
     // both on = default → omit
@@ -2278,8 +2410,8 @@ void MainWindow::showConnectionContextMenu(const QPoint &pos)
                 connect(copyProc, &QAction::triggered, this,
                         [copyToClip, comm, pid] {
                             copyToClip(QStringLiteral("%1 [pid %2]")
-                                .arg(comm.isEmpty() ? QStringLiteral("?") : comm)
-                                .arg(pid));
+                                .arg(comm.isEmpty() ? QStringLiteral("?") : comm,
+                                     QString::number(pid)));
                         });
             }
 
@@ -2387,7 +2519,7 @@ void MainWindow::showConnectionDetails(int row)
         line(tr("Received"), util::formatBytes(c.rxBytes));
         line(tr("Sent"), util::formatBytes(c.txBytes));
         line(tr("Process"), c.process.pid > 0
-                 ? QStringLiteral("%1 [pid %2]").arg(c.process.comm).arg(c.process.pid)
+                 ? QStringLiteral("%1 [pid %2]").arg(c.process.comm, QString::number(c.process.pid))
                  : processText);
         const auto it = m_procDetails.constFind(c.process.pid);
         if (c.process.pid > 0 && it != m_procDetails.constEnd()
@@ -2414,6 +2546,8 @@ void MainWindow::showConnectionDetails(int row)
 
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close, dlg);
     connect(buttons, &QDialogButtonBox::rejected, dlg, &QDialog::close);
+    connect(new QShortcut(QKeySequence(QStringLiteral("Ctrl+W")), dlg), &QShortcut::activated,
+            dlg, &QDialog::close);
     auto *lay = new QVBoxLayout(dlg);
     auto *scroll = new QScrollArea(dlg); // command lines can be pages long
     scroll->setWidgetResizable(true);
@@ -2448,9 +2582,10 @@ void populateHeaderMenu(QMenu *menu, QHeaderView *header,
     // way to summon the menu back.
     int visibleCount = 0;
     for (int i = 0; i < cols; ++i)
-        if (!header->isSectionHidden(i)) ++visibleCount;
+        if (!header->isSectionHidden(i) && !alwaysHidden.contains(i)) ++visibleCount;
 
     for (int i = 0; i < cols; ++i) {
+        if (alwaysHidden.contains(i)) continue; // follows a setting, not this menu
         const QString label = m->headerData(i, Qt::Horizontal, Qt::DisplayRole).toString();
         QAction *act = menu->addAction(label.isEmpty()
             ? QStringLiteral("Column %1").arg(i + 1) : label);

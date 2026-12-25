@@ -37,6 +37,9 @@ struct BirthKey {
     quint16      localPort = 0;
     QHostAddress remoteAddress;
     quint16      remotePort = 0;
+    // From another network namespace than ours (a container). Its addresses
+    // mean something else there: its 127.0.0.1 isn't ours.
+    bool         foreign = false;
 
     friend bool operator==(const BirthKey &, const BirthKey &) = default;
 };
@@ -77,7 +80,8 @@ inline size_t qHash(const BirthKey &k, size_t seed = 0) noexcept
                       k.localAddress,
                       k.localPort,
                       k.remoteAddress,
-                      k.remotePort);
+                      k.remotePort,
+                      k.foreign);
 }
 
 // One captured birth. starttime is the owning process's /proc/<pid>/stat field

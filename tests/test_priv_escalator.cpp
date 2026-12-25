@@ -34,7 +34,36 @@ private slots:
     void allowlist_excludesQtPluginPath();
     void helperSearchPaths_isSafeFixedList();
     void findHelper_ignoresHostilePath();
+    void sessionEnv_findsXCookies();
 };
+
+// The child's HOME is root's, so the default place has to be named.
+void TestPrivilegeEscalator::sessionEnv_findsXCookies()
+{
+    QTemporaryDir home;
+    const QByteArray oldHome = qgetenv("HOME"), oldAuth = qgetenv("XAUTHORITY");
+    qputenv("HOME", home.path().toLocal8Bit());
+    qunsetenv("XAUTHORITY");
+    const auto xauth = [] {
+        return util::PrivilegeEscalator::sessionEnv().filter(QStringLiteral("XAUTHORITY="));
+    };
+    const QStringList without = xauth();
+    const QString cookies = home.filePath(QStringLiteral(".Xauthority"));
+    QFile f(cookies);
+    const bool written = f.open(QIODevice::WriteOnly);
+    const QStringList byDefault = xauth();
+    qputenv("XAUTHORITY", "/elsewhere");
+    const QStringList named = xauth();
+    const QStringList all = util::PrivilegeEscalator::sessionEnv();
+    qputenv("HOME", oldHome);
+    if (oldAuth.isEmpty()) qunsetenv("XAUTHORITY"); else qputenv("XAUTHORITY", oldAuth);
+
+    QVERIFY(written);
+    QVERIFY(without.isEmpty());
+    QCOMPARE(byDefault, QStringList{QStringLiteral("XAUTHORITY=") + cookies});
+    QCOMPARE(named, QStringList{QStringLiteral("XAUTHORITY=/elsewhere")});
+    QVERIFY(!all.contains(QStringLiteral("HOME=") + home.path()));
+}
 
 void TestPrivilegeEscalator::allowlist_includesExpectedKeys()
 {
@@ -48,7 +77,6 @@ void TestPrivilegeEscalator::allowlist_includesExpectedKeys()
             QByteArray("XAUTHORITY"),
             QByteArray("XDG_RUNTIME_DIR"),
             QByteArray("DBUS_SESSION_BUS_ADDRESS"),
-            QByteArray("HOME"),
             QByteArray("LANG"),
             QByteArray("LC_ALL"),
         }) {
@@ -82,6 +110,13 @@ void TestPrivilegeEscalator::allowlist_excludesDangerousKeys()
             QByteArray("RES_OPTIONS"),
             QByteArray("TMPDIR"),
             QByteArray("TZDIR"),
+            // Lead to libraries named in the user's configuration.
+            QByteArray("HOME"),
+            QByteArray("XDG_CONFIG_HOME"),
+            QByteArray("XDG_DATA_DIRS"),
+            QByteArray("XDG_CURRENT_DESKTOP"),
+            QByteArray("QT_QPA_PLATFORMTHEME"),
+            QByteArray("QT_STYLE_OVERRIDE"),
             // Toolkit plugin-path knobs that allow code injection via
             // a loaded plugin DLL.
             QByteArray("QT_PLUGIN_PATH"),
@@ -124,7 +159,7 @@ void TestPrivilegeEscalator::filterEnv_dropsLoaderKnobs()
     QVERIFY(!out.contains(QStringLiteral("LD_AUDIT")));
     QVERIFY(!out.contains(QStringLiteral("QT_PLUGIN_PATH")));
     QVERIFY(!out.contains(QStringLiteral("GTK_MODULES")));
-    QVERIFY(out.contains(QStringLiteral("HOME")));
+    QVERIFY(!out.contains(QStringLiteral("HOME")));
 }
 
 void TestPrivilegeEscalator::filterEnv_keepsAllowlistedKeys()
@@ -206,10 +241,13 @@ void TestPrivilegeEscalator::helperSearchPaths_isSafeFixedList()
     // scrubbedHelperEnv()). Anything user-writable or relative here
     // reopens the fake-pkexec phishing hole pinned below.
     const QStringList paths = util::PrivilegeEscalator::helperSearchPaths();
-    QCOMPARE(paths, (QStringList{QStringLiteral("/usr/sbin"),
-                                 QStringLiteral("/usr/bin"),
-                                 QStringLiteral("/sbin"),
-                                 QStringLiteral("/bin")}));
+    QStringList expected{QStringLiteral("/usr/sbin"), QStringLiteral("/usr/bin"),
+                         QStringLiteral("/sbin"), QStringLiteral("/bin")};
+#if defined(Q_OS_BSD4) && !defined(Q_OS_DARWIN)
+    expected << QStringLiteral("/usr/pkg/sbin") << QStringLiteral("/usr/pkg/bin")
+             << QStringLiteral("/usr/local/sbin") << QStringLiteral("/usr/local/bin");
+#endif
+    QCOMPARE(paths, expected);
     for (const QString &p : paths)
         QVERIFY2(QDir::isAbsolutePath(p),
                  qPrintable(QStringLiteral("search path %1 must be absolute").arg(p)));

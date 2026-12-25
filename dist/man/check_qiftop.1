@@ -1,4 +1,4 @@
-.TH CHECK_QIFTOP 1 "2026-06-10" "qiftop 0.2.4" "Monitoring Plugins"
+.TH CHECK_QIFTOP 1 "2026-12-25" "qiftop 0.4.0" "Monitoring Plugins"
 .SH NAME
 check_qiftop \- Nagios/Icinga/Zabbix monitoring plugin for qiftop network rates
 .SH SYNOPSIS
@@ -28,6 +28,12 @@ system service, usually by being in the
 .B netdev
 group (see
 .BR qiftop\-agent (8)).
+.PP
+The packages install it as
+.IR /usr/libexec/qiftop/check_qiftop ,
+outside
+.BR PATH ;
+the examples below leave the directory out.
 .PP
 The check waits for one or two poll samples so the rate is meaningful, then
 exits. If no data arrives within
@@ -64,7 +70,12 @@ Mutually exclusive with
 .TP
 .BI \-\-filter " expr"
 Restrict the check to flows matching a qiftop filter expression, aggregating
-their rate. For a per\-interface flow check use
+their rate. Host names are not looked up: give addresses to
+.BR host ,
+.B src
+and
+.B dst
+(a name there is an error). For a per\-interface flow check use
 .BR "\-\-filter iface=<name>" .
 Mutually exclusive with
 .BR \-\-iface .

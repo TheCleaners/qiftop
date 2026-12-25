@@ -120,11 +120,9 @@ private slots:
 
         // Let the hint lapse; the prune timer should notice and drop back to
         // the config default, firing the change WITHOUT a fresh inbound call.
-        QTRY_COMPARE_WITH_TIMEOUT(mgr.effectiveMode(), Eagerness::Balanced, 1000);
-        bool sawBalanced = false;
-        for (const auto &args : spy)
-            if (args.at(0).value<Eagerness>() == Eagerness::Balanced) sawBalanced = true;
-        QVERIFY2(sawBalanced, "expected an effectiveModeChanged(balanced) on TTL expiry");
+        QTRY_COMPARE_WITH_TIMEOUT(spy.count(), 2, 2000);
+        QCOMPARE(spy.last().at(0).value<Eagerness>(), Eagerness::Balanced);
+        QCOMPARE(mgr.effectiveMode(), Eagerness::Balanced);
     }
 
     void hintTableCapRejectsBeyond64()

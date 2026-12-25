@@ -2,6 +2,7 @@
 
 #include <QHostAddress>
 #include <QSet>
+#include <QSettings>
 
 #include <utility>
 
@@ -64,6 +65,14 @@ struct HostAddresses { QSet<QHostAddress> local, loopback, broadcast; };
 // Used by the agent to gate cross-UID process-detail disclosure on an
 // admin-configured group allowlist (e.g. "wheel"). Cheap + cached.
 [[nodiscard]] bool userInGroup(uint uid, const QString &groupName);
+
+// Root's home directory.
+[[nodiscard]] QString rootHome();
+
+// The frontends' settings: the current user's, or in a GUI relaunched as
+// administrator those of the user who did it (QIFTOP_SETTINGS_FILE), which must
+// not be written then (settingsWriteWouldEscalate()).
+[[nodiscard]] QSettings openSettings();
 
 // True when this process runs with elevated privileges (effective uid 0)
 // but the per-user config directory QSettings would write to belongs to a

@@ -64,7 +64,7 @@ struct FlowAcc {
 // backend, so keep the pure logic free of BSD-only assumptions.
 //
 // Requires read access to /dev/bpf* (root on the BSDs). When capture can't
-// be opened on any interface it emits accountingUnavailable once and goes
+// be opened on any interface it emits permissionDenied once and goes
 // quiet, exactly like the previous stub.
 class BsdConnectionWorker : public QObject {
     Q_OBJECT
@@ -82,7 +82,7 @@ public slots:
 
 signals:
     void connectionsUpdated(QList<Connection> connections, qint64 sampleMs);
-    void accountingUnavailable(QString detail);
+    void permissionDenied(QString detail);
 
 private slots:
     void onReadable(int fd);

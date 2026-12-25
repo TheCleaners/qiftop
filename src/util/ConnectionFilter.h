@@ -71,6 +71,10 @@ struct ParseResult {
 // Evaluate. Null expr ⇒ true (no filter).
 [[nodiscard]] bool matches(const ExprPtr &expr, const Context &ctx);
 
+// The value of the first `host`, `src` or `dst` term that only a host name can match, or an
+// empty string. For programs that don't resolve names.
+[[nodiscard]] QString hostNameTerm(const ExprPtr &expr);
+
 // One-shot helpers for tests / convenience.
 [[nodiscard]] inline bool matches(const QString &input, const Context &ctx)
 {

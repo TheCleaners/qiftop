@@ -30,6 +30,11 @@ public:
     // Reflects the current Pause state to the tray context menu.
     void setPaused(bool paused);
 
+    // Shown in place of the rates until the next snapshot, when there is no
+    // current data.
+    void setNotice(const QString &notice);
+    [[nodiscard]] QString toolTip() const;
+
     // Whole-host rates of the last snapshot; also shown in the status bar.
     [[nodiscard]] const qiftop::aggregate::InterfaceAggregator &rates() const { return m_rates; }
 
@@ -53,6 +58,7 @@ private slots:
 private:
     void rebuildTooltip();
 
+    QString          m_notice;
     Settings        *m_settings = nullptr;
     QSystemTrayIcon *m_icon     = nullptr;
     QMenu           *m_menu     = nullptr;

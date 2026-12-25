@@ -48,6 +48,7 @@ constexpr auto kAgentIfacesIface = "org.qiftop.NetworkAgent1.Interfaces";
 
 struct AgentProbe {
     bool        reachable = false;
+    bool        denied    = false; // running, but not for this user
     QString     version;       // e.g. "0.1"; empty if pre-Version agents
     QStringList capabilities;  // token list; empty if unsupported
 };
@@ -101,7 +102,10 @@ AgentProbe probeAgent()
         QString::fromLatin1(kAgentIfacesIface),
         QStringLiteral("GetInterfaces"));
     QDBusMessage reply = bus.call(probe, QDBus::Block, 1000);
-    if (reply.type() == QDBusMessage::ErrorMessage) return info;
+    if (reply.type() == QDBusMessage::ErrorMessage) {
+        info.denied = reply.errorName() == QLatin1String("org.freedesktop.DBus.Error.AccessDenied");
+        return info;
+    }
     info.reachable = true;
 
     const QVariant v = propGet(bus,
@@ -175,6 +179,15 @@ int main(int argc, char *argv[])
 
     CommandLine cmd;
     QCommandLineParser &parser = cmd.parser;
+    QString wrong;
+    if (!parser.parse(QCoreApplication::arguments()))
+        wrong = parser.errorText();
+    else if (!parser.positionalArguments().isEmpty())
+        wrong = QStringLiteral("unexpected argument \"%1\"").arg(parser.positionalArguments().first());
+    if (!wrong.isEmpty()) {
+        std::fprintf(stderr, "qiftop: %s\n", qPrintable(wrong));
+        return 2;
+    }
     parser.process(app);
 
     // Declared before everything but the application, so it goes second to last.
@@ -255,6 +268,7 @@ int main(int argc, char *argv[])
         qiftop::backend::mergeCapabilities(netMonitor.get(), connMonitor.get());
 
     MainWindow window(&settings, netMonitor.get(), connMonitor.get(), &dns);
+    window.setAgentDenied(probe.denied);
     window.setBackendInfo(useAgent, probe.version, backendCaps);
     // If we're on the DBus path, forward the agent's CadenceChanged signal
     // into the UI so the status bar can tint when the agent slows/pauses.

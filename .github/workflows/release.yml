@@ -61,6 +61,14 @@ jobs:
           echo "Build type:      ${build_type}"
           echo "Strip binaries:  ${strip_files}"
 
+      - name: Check that the release is described
+        if: ${{ !contains(github.ref_name, '-') }}
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          grep -F "## [${VERSION}]" CHANGELOG.md
+          grep -F "<release version=\"${VERSION}\"" dist/desktop/*.metainfo.xml
+
       - name: Install build dependencies
         run: |
           sudo apt-get update
@@ -158,10 +166,13 @@ jobs:
             no-manual-page,no-changelog,changelog-file-missing-in-native-package,no-copyright-file,extended-description-is-empty,helper-templates-in-copyright,maintainer-script-calls-systemctl,unstripped-binary-or-object \
             *.deb
 
-      - name: Smoke install in clean ubuntu:24.04 container
+      - name: Smoke install in clean containers
         working-directory: build
+        # Built on 24.04, but meant for these too: library packages have other
+        # names there (dist/debian/shlibdeps.sh).
         run: |
-          docker run --rm -v "$PWD:/work" -w /work ubuntu:24.04 bash -euxc '
+          for image in ubuntu:24.04 ubuntu:26.04 debian:13; do
+          docker run --rm -v "$PWD:/work" -w /work $image bash -euxc '
             export DEBIAN_FRONTEND=noninteractive
             apt-get update -qq
             apt-get install -y -qq ./libqiftop0_*.deb ./qiftop-agent_*.deb ./qiftop_*.deb ./nqiftop_*.deb
@@ -172,7 +183,8 @@ jobs:
             test -f /lib/systemd/system/qiftop-agent.service \
               || test -f /usr/lib/systemd/system/qiftop-agent.service
             test -f /usr/share/qiftop/qiftop-conntrack.nft
-          '
+          ' || exit 1
+          done
 
       - name: Compute checksums
         working-directory: build
@@ -261,6 +273,9 @@ jobs:
             # entirely; we copy the finished .rpms back into /src/build-rpm so
             # the downstream smoke-install / checksum / upload steps (which run
             # on the host workspace) find them.
+            # Fedora'"'"'s compiler flags (hardening): cpack doesn'"'"'t add them.
+            export CXXFLAGS="$(rpm --eval "%{optflags}")"
+            export LDFLAGS="$(rpm --eval "%{build_ldflags}")"
             cmake -S /src -B /build-rpm -G Ninja \
               -DCMAKE_BUILD_TYPE=${{ steps.ver.outputs.build_type }} \
               -DCPACK_STRIP_FILES=${{ steps.ver.outputs.strip_files }} \
@@ -278,6 +293,8 @@ jobs:
             # library package only requires libbpf when it is built in.
             rpm -qpR /build-rpm/qiftop-libs-[0-9]*.rpm | grep -q "^libbpf\.so" \
               || { echo "::error::qiftop-libs was built without eBPF birth attribution"; exit 1; }
+            readelf -h /build-rpm/qiftop-agent | grep -q "DYN" \
+              || { echo "::error::qiftop-agent is not position-independent"; exit 1; }
             rm -rf /src/build-rpm && mkdir -p /src/build-rpm
             cp /build-rpm/*.rpm /src/build-rpm/
             ls -la /src/build-rpm/*.rpm
@@ -362,7 +379,7 @@ jobs:
       - name: Compose release notes preamble
         id: notes
         env:
-          MEDIA_TAG: v0.3.2
+          MEDIA_TAG: v0.4.0
           REPO: ${{ github.repository }}
           REF: ${{ github.ref_name }}
         run: |
@@ -370,10 +387,13 @@ jobs:
             if [[ "$REF" != *-* ]]; then
               echo "![qiftop demo](https://github.com/$REPO/releases/download/$MEDIA_TAG/demo.gif)"
               echo
+              echo "*Synthetic data (reserved documentation addresses and"
+              echo "\`example.*\` hostnames).*"
+              echo
             fi
-            echo "*Animated walkthrough driven by synthetic data (reserved"
-            echo "documentation addresses + \`example.*\` hostnames). Build / usage"
-            echo "docs are in the [README](https://github.com/$REPO/blob/$REF/README.md).*"
+            echo "**What's new:** see the [CHANGELOG](https://github.com/$REPO/blob/$REF/CHANGELOG.md)."
+            echo
+            echo "Build and usage docs are in the [README](https://github.com/$REPO/blob/$REF/README.md)."
             echo
             echo "**Packages:** \`.deb\` (Debian/Ubuntu) and \`.rpm\` (Fedora) for \`amd64\`/\`x86_64\`."
             echo

@@ -24,14 +24,21 @@ struct FlowColors {
 };
 
 FlowColors pickFlowColors(const QStyleOptionViewItem &option, bool selected,
-                          const QColor &injectedSrc, const QColor &injectedDst)
+                          const QColor &injectedSrc, const QColor &injectedDst,
+                          const QColor &under)
 {
     // On the selected row everything has to read against the highlight
     // background — bail out to a single contrasting color so we don't end
     // up with low-contrast colored text on the highlight bar.
     if (selected) {
         const QColor hl = option.palette.color(QPalette::HighlightedText);
-        const QColor muted = option.palette.color(QPalette::Disabled, QPalette::HighlightedText);
+        // Not the palette's disabled colour, which themes put close to the
+        // highlight itself.
+        const QColor bg = option.palette.color(QPalette::Highlight);
+        QColor muted = hl;
+        muted.setAlphaF(0.7F);
+        if (qiftop::ui::contrastRatio(qiftop::ui::blended(muted, bg), bg) < 4.5)
+            muted = hl;
         return { muted.name(QColor::HexArgb),
                  hl.name(QColor::HexArgb),
                  hl.name(QColor::HexArgb) };
@@ -44,10 +51,14 @@ FlowColors pickFlowColors(const QStyleOptionViewItem &option, bool selected,
     // hand-picked, luminance-aware defaults when none were injected (the
     // "System" theme path, so behaviour is unchanged out of the box).
     // Source = cool, destination = warm.
-    const QColor src = injectedSrc.isValid() ? injectedSrc
+    QColor src = injectedSrc.isValid() ? injectedSrc
                      : (dark ? QColor(0x6CB6FF) : QColor(0x0B5FA5)); // blue
-    const QColor dst = injectedDst.isValid() ? injectedDst
+    QColor dst = injectedDst.isValid() ? injectedDst
                      : (dark ? QColor(0xF0B86E) : QColor(0xA0521B)); // amber
+    if (under.isValid()) {
+        src = qiftop::ui::readable(src, under);
+        dst = qiftop::ui::readable(dst, under);
+    }
     return { muted.name(QColor::HexArgb),
              src  .name(QColor::HexArgb),
              dst  .name(QColor::HexArgb) };
@@ -123,14 +134,15 @@ void buildDoc(QTextDocument &doc,
               const QModelIndex &index,
               bool colorCode,
               const QColor &injectedSrc,
-              const QColor &injectedDst)
+              const QColor &injectedDst,
+              const QColor &under)
 {
     const QString proto  = index.data(ConnectionModel::ProtoTextRole).toString().toHtmlEscaped();
     const QString local  = index.data(ConnectionModel::LocalTextRole).toString().toHtmlEscaped();
     const QString remote = index.data(ConnectionModel::RemoteTextRole).toString().toHtmlEscaped();
 
     const bool selected = option.state & QStyle::State_Selected;
-    const FlowColors c  = pickFlowColors(option, selected, injectedSrc, injectedDst);
+    const FlowColors c  = pickFlowColors(option, selected, injectedSrc, injectedDst, under);
 
     // Direction-aware ordering: outbound -> src=local; inbound -> src=remote;
     // unknown -> default to local→remote (matches non-aggregated view).
@@ -179,7 +191,8 @@ static void chooseDoc(QTextDocument &doc,
                       bool colorCode,
                       const ChipPalette &chipPalette,
                       const QColor &injectedSrc,
-                      const QColor &injectedDst)
+                      const QColor &injectedDst,
+                      const QColor &under = {})
 {
     const QVariantList chips =
         index.data(ConnectionModel::GroupChipsRole).toList();
@@ -187,7 +200,7 @@ static void chooseDoc(QTextDocument &doc,
         buildGroupDoc(doc, option, chips, chipPalette);
         return;
     }
-    buildDoc(doc, option, index, colorCode, injectedSrc, injectedDst);
+    buildDoc(doc, option, index, colorCode, injectedSrc, injectedDst, under);
 }
 
 void ConnectionFlowDelegate::paint(QPainter *painter,
@@ -201,8 +214,7 @@ void ConnectionFlowDelegate::paint(QPainter *painter,
     // Paint the row-spanning gauge background ourselves; suppress the
     // default style's redundant background fill if we did so.
     const bool ownBg = paintGaugeBackground(painter, option, index);
-    if (ownBg)
-        opt.backgroundBrush = QBrush();
+    const QColor under = adaptToBackground(opt, index, ownBg);
 
     const QWidget *widget = opt.widget;
     QStyle *style = widget ? widget->style() : QApplication::style();
@@ -210,7 +222,7 @@ void ConnectionFlowDelegate::paint(QPainter *painter,
 
     const QRect textRect = style->subElementRect(QStyle::SE_ItemViewItemText, &opt, widget);
 
-    chooseDoc(m_doc, opt, index, m_colorCode, m_chipPalette, m_flowSrc, m_flowDst);
+    chooseDoc(m_doc, opt, index, m_colorCode, m_chipPalette, m_flowSrc, m_flowDst, under);
     m_doc.setTextWidth(textRect.width());
 
     painter->save();

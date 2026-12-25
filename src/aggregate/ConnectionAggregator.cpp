@@ -5,6 +5,7 @@
 #include "util/ConnectionHeuristics.h"
 
 #include <algorithm>
+#include <optional>
 #include <tuple>
 #include <utility>
 
@@ -111,6 +112,7 @@ void ConnectionAggregator::setLocalAddresses(QSet<QHostAddress> addrs)
     addrs.remove(QHostAddress(QHostAddress::LocalHostIPv6));
     if (addrs == m_localAddrs) return;
     m_localAddrs = std::move(addrs);
+    m_newRowsUnknown = 2; // directions, part of a row's key, may change with them
     if (!m_rows.isEmpty() && m_resolveEnabled && m_aliasIfaceAddrsAsLocalhost)
         emit viewDataChanged();
 }
@@ -210,7 +212,7 @@ namespace {
 QString withPort(const QString &host, const Endpoint &ep, L4Proto proto)
 {
     if (l4proto::isIcmp(proto) && ep.port != 0)
-        return QStringLiteral("%1 (id %2)").arg(host).arg(ep.port);
+        return QStringLiteral("%1 (id %2)").arg(host, QString::number(ep.port));
     if (!l4proto::hasPorts(proto))
         return host;
     const QString portStr = ep.port == 0 ? QStringLiteral("*")
@@ -273,6 +275,31 @@ void ConnectionAggregator::requestResolution(const QHostAddress &addr)
 
 ConnectionAggregator::~ConnectionAggregator() = default;
 
+std::optional<ConnectionAggregator::Counters>
+ConnectionAggregator::countersUnderOtherKey(const FlowKey &k) const
+{
+    for (const bool swapped : {false, true}) {
+        FlowKey other = k;
+        if (swapped) {
+            std::swap(other.localAddress, other.remoteAddress);
+            std::swap(other.localPort, other.remotePort);
+        }
+        const auto seen = [&](quint64 rx, quint64 tx) {
+            return swapped ? Counters{tx, rx, 0, 0} : Counters{rx, tx, 0, 0};
+        };
+        for (const Direction d : {Direction::Unknown, Direction::Outbound, Direction::Inbound}) {
+            if (!swapped && d == k.direction)
+                continue;
+            other.direction = d;
+            if (const auto p = m_prev.constFind(other); p != m_prev.constEnd())
+                return seen(p->rxBytes, p->txBytes);
+            if (const auto m = m_udpMembers.constFind(other); m != m_udpMembers.constEnd() && m->tick + 1 == m_tick)
+                return seen(m->now.rxBytes, m->now.txBytes);
+        }
+    }
+    return std::nullopt;
+}
+
 // One row per peer for UDP and incoming pings; everything else unchanged.
 QList<Connection> ConnectionAggregator::combineByPeer(const QList<Connection> &connections,
                                                       qint64 nowMs)
@@ -298,6 +325,12 @@ QList<Connection> ConnectionAggregator::combineByPeer(const QList<Connection> &c
         UdpAggMember &mem = m_udpMembers[memberKey];
         if (!mem.row)
             mem.row = &m_udpAgg[rowKey];
+        if (mem.tick + 1 < m_tick || mem.tick == 0) { // not in the previous snapshot
+            const auto was = countersUnderOtherKey(memberKey);
+            mem.isNew    = true;
+            mem.oldKnown = was.has_value();
+            mem.old      = was.value_or(mem.now);
+        }
         UdpAggState &row = *mem.row;
         if (mem.tick != m_tick) {
             mem.tick   = m_tick;
@@ -316,6 +349,7 @@ QList<Connection> ConnectionAggregator::combineByPeer(const QList<Connection> &c
         const bool first = row.tick != m_tick;
         if (first) {
             row.tick = m_tick;
+            row.old  = row.total;
             rows.append(&row);
         }
         const auto rank = [&](bool hasOwner, quint16 p, const Connection &f) {
@@ -331,8 +365,8 @@ QList<Connection> ConnectionAggregator::combineByPeer(const QList<Connection> &c
 
     // Add what each member moved, and forget the ones that are gone (what they
     // contributed stays in the total). Members go before their rows.
-    for (auto it = m_udpMembers.begin(); it != m_udpMembers.end();) {
-        const UdpAggMember &m = *it;
+    // Not in one loop: erase() may move an entry that was already visited.
+    for (UdpAggMember &m : m_udpMembers) {
         if (m.tick == m_tick) {
             const bool reset = m.now.rxBytes < m.before.rxBytes
                             || m.now.txBytes < m.before.txBytes;
@@ -342,15 +376,20 @@ QList<Connection> ConnectionAggregator::combineByPeer(const QList<Connection> &c
             t.txBytes   += m.now.txBytes - from.txBytes;
             t.rxPackets += m.now.rxPackets - std::min(from.rxPackets, m.now.rxPackets);
             t.txPackets += m.now.txPackets - std::min(from.txPackets, m.now.txPackets);
+            if (std::exchange(m.isNew, false)) {
+                // Fewer now than then: another flow with the same ports.
+                const bool same = m.now.rxBytes >= m.old.rxBytes
+                               && m.now.txBytes >= m.old.txBytes;
+                const Counters old = same && m.oldKnown   ? m.old
+                                   : m_newRowsUnknown > 0 ? m.now
+                                   : same                 ? m.old : Counters{};
+                // `total` has had `from` since before.
+                Counters &o = m.row->old;
+                o.rxBytes += old.rxBytes - std::min(from.rxBytes, old.rxBytes);
+                o.txBytes += old.txBytes - std::min(from.txBytes, old.txBytes);
+            }
         }
-        if (nowMs - m.lastSeenMs > m_staleRetentionMsUdp)
-            it = m_udpMembers.erase(it);
-        else
-            ++it;
     }
-    std::erase_if(m_udpAgg, [&](const auto &e) {
-        return nowMs - e.second.lastSeenMs > m_staleRetentionMsUdp;
-    });
 
     for (UdpAggState *row : std::as_const(rows)) {
         row->leadPort = row->snapshotPort;
@@ -358,6 +397,7 @@ QList<Connection> ConnectionAggregator::combineByPeer(const QList<Connection> &c
         (c.direction == Direction::Outbound ? c.local.port : c.remote.port) = 0;
         c.rxBytes   = row->total.rxBytes;   c.txBytes   = row->total.txBytes;
         c.rxPackets = row->total.rxPackets; c.txPackets = row->total.txPackets;
+        m_combined.insert(c.flowKey(), row->old);
         row->snapshot = {};
     }
     return out;
@@ -368,6 +408,7 @@ void ConnectionAggregator::setUdpAggregateByPeer(bool v)
     if (v != m_udpAggregateByPeer) {
         m_udpMembers.clear();
         m_udpAgg.clear();
+        m_newRowsUnknown = 1; // the same flows get new keys
     }
     m_udpAggregateByPeer = v;
 }
@@ -379,6 +420,7 @@ void ConnectionAggregator::updateConnections(QList<Connection> connections, qint
     m_lastElapsedMs        = nowMs;
     const double deltaSecs = deltaMs / 1000.0;
     m_hasRates             = deltaMs > 0;
+    const qsizetype listed = connections.size();
 
     // --- compute Direction (heuristic fallback when wire says Unknown) ---
     for (Connection &c : connections) {
@@ -404,6 +446,7 @@ void ConnectionAggregator::updateConnections(QList<Connection> connections, qint
         }
     }
 
+    m_combined.clear();
     if (m_udpAggregateByPeer)
         connections = combineByPeer(connections, nowMs);
 
@@ -420,8 +463,72 @@ void ConnectionAggregator::updateConnections(QList<Connection> connections, qint
             *it = c;
     }
 
+    // What a flow had moved when the previous snapshot was taken; nothing if
+    // that can't be known. A flow that wasn't listed then has moved all its
+    // bytes since: many are over before a second snapshot could show them.
+    const auto baseline = [&](const FlowKey &k, const Connection &c,
+                              const Row *stale) -> std::optional<Counters> {
+        if (deltaMs <= 0)
+            return std::nullopt;
+        if (const auto combined = m_combined.constFind(k); combined != m_combined.constEnd())
+            return *combined;
+        const auto of = [](const Connection &p) { return Counters{p.rxBytes, p.txBytes, 0, 0}; };
+        if (const auto p = m_prev.constFind(k); p != m_prev.constEnd())
+            return of(*p);
+        if (const auto was = countersUnderOtherKey(k);
+            was && c.rxBytes >= was->rxBytes && c.txBytes >= was->txBytes)
+            return was;
+        if (m_newRowsUnknown > 0)
+            return std::nullopt;
+        // Back after missing from some snapshots, unless it is a new flow with
+        // an old one's ports.
+        if (stale && c.rxBytes >= stale->current.rxBytes && c.txBytes >= stale->current.txBytes)
+            return of(stale->current);
+        return Counters{};
+    };
+
     // --- update existing rows / mark survivors as stale ---
     const qint64 windowCutoff = nowMs - m_windowMs;
+    const auto applyRates = [&](Row &r, const Connection &c, const std::optional<Counters> &from) {
+        const auto rate = [&](quint64 now, quint64 before) {
+            return now >= before ? static_cast<double>(now - before) / deltaSecs : 0.0;
+        };
+        const double rawRx = from ? rate(c.rxBytes, from->rxBytes) : 0.0;
+        const double rawTx = from ? rate(c.txBytes, from->txBytes) : 0.0;
+        r.rxRaw = rawRx;
+        r.txRaw = rawTx;
+        if (m_rateSmoothingMs > 0) {
+            if (deltaMs > 0) {
+                r.rxTarget = qiftop::heuristics::emaUpdate(
+                    r.rxTarget, rawRx, double(deltaMs), double(m_rateSmoothingMs));
+                r.txTarget = qiftop::heuristics::emaUpdate(
+                    r.txTarget, rawTx, double(deltaMs), double(m_rateSmoothingMs));
+            } else {
+                r.rxTarget = rawRx;
+                r.txTarget = rawTx;
+            }
+            const int durRise = m_pollIntervalMs > 0 ? m_pollIntervalMs : 1000;
+            const int durFall = std::max(100, durRise / 3);
+            r.rxAnimFrom    = r.rxRate;
+            r.rxAnimStartMs = nowMs;
+            r.rxAnimDurMs   = (r.rxTarget < r.rxRate) ? durFall : durRise;
+            r.txAnimFrom    = r.txRate;
+            r.txAnimStartMs = nowMs;
+            r.txAnimDurMs   = (r.txTarget < r.txRate) ? durFall : durRise;
+        } else {
+            r.rxRate    = rawRx;
+            r.txRate    = rawTx;
+            r.rxTarget  = rawRx;
+            r.txTarget  = rawTx;
+            r.rxAnimDurMs = 0;
+            r.txAnimDurMs = 0;
+        }
+        addSample(r.rxSamples, {nowMs, rawRx}, windowCutoff);
+        addSample(r.txSamples, {nowMs, rawTx}, windowCutoff);
+        r.rxSum += rawRx;
+        r.txSum += rawTx;
+        ++r.samples;
+    };
     RowUpdateRuns updatedRows;
     for (qsizetype i = 0; i < m_rows.size(); ++i) {
         Row &r = m_rows[i];
@@ -429,47 +536,7 @@ void ConnectionAggregator::updateConnections(QList<Connection> connections, qint
         auto it = incoming.constFind(k);
         if (it != incoming.constEnd()) {
             const Connection &c = it.value();
-            double rawRx = 0.0;
-            double rawTx = 0.0;
-            if (auto p = m_prev.constFind(k); deltaMs > 0 && p != m_prev.constEnd()) {
-                rawRx = c.rxBytes >= p->rxBytes
-                    ? static_cast<double>(c.rxBytes - p->rxBytes) / deltaSecs : 0.0;
-                rawTx = c.txBytes >= p->txBytes
-                    ? static_cast<double>(c.txBytes - p->txBytes) / deltaSecs : 0.0;
-            }
-            r.rxRaw = rawRx;
-            r.txRaw = rawTx;
-            if (m_rateSmoothingMs > 0) {
-                if (deltaMs > 0) {
-                    r.rxTarget = qiftop::heuristics::emaUpdate(
-                        r.rxTarget, rawRx, double(deltaMs), double(m_rateSmoothingMs));
-                    r.txTarget = qiftop::heuristics::emaUpdate(
-                        r.txTarget, rawTx, double(deltaMs), double(m_rateSmoothingMs));
-                } else {
-                    r.rxTarget = rawRx;
-                    r.txTarget = rawTx;
-                }
-                const int durRise = m_pollIntervalMs > 0 ? m_pollIntervalMs : 1000;
-                const int durFall = std::max(100, durRise / 3);
-                r.rxAnimFrom    = r.rxRate;
-                r.rxAnimStartMs = nowMs;
-                r.rxAnimDurMs   = (r.rxTarget < r.rxRate) ? durFall : durRise;
-                r.txAnimFrom    = r.txRate;
-                r.txAnimStartMs = nowMs;
-                r.txAnimDurMs   = (r.txTarget < r.txRate) ? durFall : durRise;
-            } else {
-                r.rxRate    = rawRx;
-                r.txRate    = rawTx;
-                r.rxTarget  = rawRx;
-                r.txTarget  = rawTx;
-                r.rxAnimDurMs = 0;
-                r.txAnimDurMs = 0;
-            }
-            addSample(r.rxSamples, {nowMs, rawRx}, windowCutoff);
-            addSample(r.txSamples, {nowMs, rawTx}, windowCutoff);
-            r.rxSum += rawRx;
-            r.txSum += rawTx;
-            ++r.samples;
+            applyRates(r, c, baseline(k, c, r.stale ? &r : nullptr));
 
             r.current    = c;
             r.lastSeenMs = nowMs;
@@ -503,10 +570,7 @@ void ConnectionAggregator::updateConnections(QList<Connection> connections, qint
     // proxies and the view a full remove round-trip; a burst of short flows
     // (appended together, expiring together) now goes in one step.
     const auto expired = [&](const Row &r) {
-        const int budget = (r.current.proto == L4Proto::Udp)
-                         ? m_staleRetentionMsUdp
-                         : m_staleRetentionMs;
-        return r.stale && nowMs - r.lastSeenMs > budget;
+        return r.stale && nowMs - r.lastSeenMs > staleRetentionMs(r.current.proto);
     };
     for (qsizetype hi = m_rows.size() - 1; hi >= 0;) {
         if (!expired(m_rows[hi])) {
@@ -536,6 +600,8 @@ void ConnectionAggregator::updateConnections(QList<Connection> connections, qint
         emit rowsAboutToBeInserted(firstNew, firstNew + int(additions.size()) - 1);
         for (const Connection &c : std::as_const(additions)) {
             Row r;
+            if (const auto from = baseline(c.flowKey(), c, nullptr))
+                applyRates(r, c, from);
             r.current    = c;
             r.lastSeenMs = nowMs;
             m_rows.append(std::move(r));
@@ -560,7 +626,21 @@ void ConnectionAggregator::updateConnections(QList<Connection> connections, qint
         }
     }
 
+    // Kept as long as the rows themselves, or a row would return with an old
+    // total. Not earlier in here: a flow listed under another key now needs them.
+    m_udpMembers.removeIf([&](const auto &e) {
+        return nowMs - e.value().lastSeenMs > staleRetentionMs(e.key().proto);
+    });
+    std::erase_if(m_udpAgg, [&](const auto &e) {
+        return nowMs - e.second.lastSeenMs > staleRetentionMs(e.first.proto);
+    });
+
     m_prev = std::move(incoming);
+    // The next snapshot's new rows may be old flows if this one was cut off, or
+    // empty because connections couldn't be read.
+    if (m_newRowsUnknown > 0) --m_newRowsUnknown;
+    if (listed == 0 || listed >= kSnapshotCap)
+        m_newRowsUnknown = std::max(m_newRowsUnknown, 1);
 }
 
 void ConnectionAggregator::applyAttributionPatch(const QList<Connection> &patch)
