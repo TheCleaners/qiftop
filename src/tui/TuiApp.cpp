@@ -33,7 +33,7 @@ constexpr auto kRepoUrl = "https://github.com/TheCleaners/qiftop";
 
 QString endpointText(const Endpoint &e, L4Proto proto)
 {
-    const QString host = e.address.toString();
+    QString host = e.address.toString();
     if (!l4proto::hasPorts(proto))
         return host;
     return e.isIPv6() ? QStringLiteral("[%1]:%2").arg(host).arg(e.port)

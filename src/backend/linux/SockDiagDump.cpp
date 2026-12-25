@@ -155,7 +155,7 @@ void readPingSockets(QHash<QByteArray, quint64> &outMap)
         {"/proc/thread-self/net/icmp",  IPPROTO_ICMP},
         {"/proc/thread-self/net/icmp6", IPPROTO_ICMPV6},
     };
-    constexpr qsizetype kMaxBytes = 4 * 1024 * 1024;
+    constexpr qsizetype kMaxBytes = qsizetype{4} * 1024 * 1024;
     for (const auto &t : kTables) {
         const int fd = ::open(t.path, O_RDONLY | O_CLOEXEC);
         if (fd < 0)
