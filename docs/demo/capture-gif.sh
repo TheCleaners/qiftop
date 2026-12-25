@@ -8,7 +8,7 @@
 # dark Adwaita-Qt body + an orange-accented Openbox title bar, then converted
 # to a palette-optimized GIF. Self-contained cleanup.
 set -uo pipefail
-cd /home/ines/src/qt6tst
+cd "$(dirname "$0")/../.."
 
 OUT="${1:-/tmp/qiftop-demo.gif}"
 STYLE="${2:-Adwaita-Dark}"    # QT_STYLE_OVERRIDE name, or FUSION (built-in dark)

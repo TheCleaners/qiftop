@@ -24,20 +24,25 @@
 #include <qiftop/util/Exportable.h>
 #include <qiftop/util/Exporter.h>
 
+#include <QCommandLineOption>
+#include <QCommandLineParser>
 #include <QCoreApplication>
 #include <QTextStream>
 #include <QTimer>
 
 #include <cstdio>
+#include <cstdlib>
 
 using qiftop::aggregate::ConnectionAggregator;
 using qiftop::backend::dbus_client::DBusConnectionMonitor;
 
 namespace {
 
-QString endpoint(const Endpoint &e)
+QString endpoint(const Endpoint &e, L4Proto proto)
 {
     const QString host = e.address.toString();
+    if (!l4proto::hasPorts(proto))
+        return host;        // for ICMP, `port` is the echo id
     return e.isIPv6() ? QStringLiteral("[%1]:%2").arg(host).arg(e.port)
                       : QStringLiteral("%1:%2").arg(host).arg(e.port);
 }
@@ -69,7 +74,7 @@ public:
         const QString container = c.container.valid()
             ? (c.container.name.isEmpty() ? c.container.id : c.container.name)
             : QString();
-        return {l4ProtoToString(c.proto), endpoint(c.local), endpoint(c.remote),
+        return {l4ProtoToString(c.proto), endpoint(c.local, c.proto), endpoint(c.remote, c.proto),
                 c.iface, r.rxRaw, r.txRaw,
                 static_cast<qulonglong>(c.rxBytes), static_cast<qulonglong>(c.txBytes),
                 c.process.valid() ? c.process.comm : QString(),
@@ -82,21 +87,16 @@ private:
     QList<ConnectionAggregator::Row> m_rows;
 };
 
-int argValue(const QStringList &args, const QString &flag, int dflt)
+// Like QCommandLineParser, says what is wrong and exits.
+int number(const QCommandLineParser &parser, const QCommandLineOption &opt)
 {
-    const int i = args.indexOf(flag);
-    if (i >= 0 && i + 1 < args.size()) {
-        bool ok = false;
-        const int v = args.at(i + 1).toInt(&ok);
-        if (ok) return v;
+    bool ok = false;
+    const int v = parser.value(opt).toInt(&ok);
+    if (!ok || v < 0) {
+        std::fprintf(stderr, "--%s needs a number\n", qPrintable(opt.names().constFirst()));
+        std::exit(2);
     }
-    return dflt;
-}
-
-QString argStr(const QStringList &args, const QString &flag, const QString &dflt)
-{
-    const int i = args.indexOf(flag);
-    return (i >= 0 && i + 1 < args.size()) ? args.at(i + 1) : dflt;
+    return v;
 }
 
 } // namespace
@@ -109,14 +109,26 @@ int main(int argc, char **argv)
     qRegisterMetaType<QList<Connection>>();
     qiftop::dbus::registerTypes();
 
-    const QStringList args = app.arguments();
-    const bool sessionBus  = args.contains(QStringLiteral("--session"));
-    const QString format   = argStr(args, QStringLiteral("--format"), QStringLiteral("csv")).toLower();
-    const QString output   = argStr(args, QStringLiteral("--output"), QString());
-    const int waitMs       = argValue(args, QStringLiteral("--wait-ms"), 2500);
+    QCommandLineParser parser;
+    parser.setApplicationDescription(QStringLiteral("Connections from qiftop-agent as CSV or JSON"));
+    parser.addHelpOption();
+    const QCommandLineOption sessionOpt(QStringLiteral("session"), QStringLiteral("Use the agent on the session bus (development)."));
+    const QCommandLineOption formatOpt(QStringLiteral("format"), QStringLiteral("csv or json."),
+        QStringLiteral("format"), QStringLiteral("csv"));
+    const QCommandLineOption outputOpt(QStringLiteral("output"), QStringLiteral("File to write to instead of stdout."),
+        QStringLiteral("path"));
+    const QCommandLineOption waitOpt(QStringLiteral("wait-ms"), QStringLiteral("Milliseconds to measure rates for."),
+        QStringLiteral("n"), QStringLiteral("2500"));
+    parser.addOptions({sessionOpt, formatOpt, outputOpt, waitOpt});
+    parser.process(app);
+    const bool sessionBus  = parser.isSet(sessionOpt);
+    const QString format   = parser.value(formatOpt).toLower();
+    const QString output   = parser.value(outputOpt);
+    const int waitMs       = number(parser, waitOpt);
 
     auto *monitor = new DBusConnectionMonitor(sessionBus, &app);
     auto *agg     = new ConnectionAggregator(&app);
+    agg->setUdpAggregateByPeer(false);  // one row per flow, not per peer
     QObject::connect(monitor, &ConnectionMonitor::connectionsUpdated,
                      agg,     &ConnectionAggregator::updateConnections);
     if (format != QStringLiteral("csv") && format != QStringLiteral("json")) {
@@ -124,6 +136,12 @@ int main(int argc, char **argv)
                             << "' (csv or json)\n";
         return 2;
     }
+    // Without the right to read connections the agent sends empty lists.
+    QObject::connect(monitor, &ConnectionMonitor::permissionDenied, &app, [&app](const QString &why) {
+        std::fprintf(stderr, "qiftop-snapshot-export: qiftop-agent can't read connections: %s\n", qPrintable(why));
+        app.exit(1);
+    });
+
     monitor->setDesiredIntervalMs(1000);
     monitor->start();
 

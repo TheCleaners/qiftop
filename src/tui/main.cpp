@@ -293,6 +293,11 @@ int main(int argc, char *argv[])
                               .arg(parser.value(groupOpt)));
     if (!::isatty(STDIN_FILENO) || !::isatty(STDOUT_FILENO))
         return usageError(QStringLiteral("needs a terminal"));
+    if (qgetenv("TERM") == "dumb") { // no way to place the cursor
+        std::fputs("nqiftop: not a full-screen terminal (TERM=dumb)\n", stderr);
+        return 1;
+    }
+
     const bool sessionBus = parser.isSet(sessionOpt);
 
     qRegisterMetaType<InterfaceStats>();

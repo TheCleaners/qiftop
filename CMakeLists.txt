@@ -629,8 +629,10 @@ if(TARGET qiftop-agent)
     # systemd unit (absolute path — must be picked up by systemd regardless of
     # CMAKE_INSTALL_PREFIX; pkg-config could be used for the systemd-detected
     # location but /lib/systemd/system is correct on every Debian-derived distro).
+    set(QIFTOP_SYSTEMD_UNIT_DIR "/lib/systemd/system" CACHE STRING
+        "Where the agent's systemd unit is installed")
     install(FILES dist/systemd/qiftop-agent.service
-            DESTINATION /lib/systemd/system
+            DESTINATION "${QIFTOP_SYSTEMD_UNIT_DIR}"
             COMPONENT qiftop-agent)
 
     # Default configuration file. Marked as a Debian conffile (see

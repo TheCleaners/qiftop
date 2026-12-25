@@ -39,6 +39,15 @@ class TestTuiFormat : public QObject {
     Q_OBJECT
 
 private slots:
+    // Any user can name a process like that.
+    void placeholdersInNamesStay()
+    {
+        Connection c;
+        c.process.pid  = 5000008;
+        c.process.comm = QStringLiteral("%1%n%2");
+        QCOMPARE(groupLabelFor(GroupBy::Process, c), QStringLiteral("%1%n%2 [5000008]"));
+    }
+
     void columnsMatchView()
     {
         // Connections: [flow][RX rate][TX rate][RX total][TX total].

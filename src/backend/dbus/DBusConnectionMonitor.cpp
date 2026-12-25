@@ -110,7 +110,20 @@ void DBusConnectionMonitor::sendDesiredIntervalAsync(int ms)
                                                QString::fromLatin1(kIface),
                                                QStringLiteral("SetDesiredIntervalMs"));
     call << QVariant::fromValue<quint32>(static_cast<quint32>(ms));
-    conn.asyncCall(call);
+    // No answer may mean that our bus connection is dead.
+    if (!conn.isConnected()) {
+        m_link->check();
+        return;
+    }
+    constexpr int kReplyTimeoutMs = 5000;
+    auto *watcher = new QDBusPendingCallWatcher(conn.asyncCall(call, kReplyTimeoutMs), this);
+    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this](QDBusPendingCallWatcher *w) {
+        w->deleteLater();
+        const QDBusError::ErrorType err = w->error().type();
+        if (err == QDBusError::NoReply || err == QDBusError::Timeout
+            || err == QDBusError::TimedOut || err == QDBusError::Disconnected)
+            m_link->check();
+    });
 }
 
 void DBusConnectionMonitor::requestProcessDetails(qint32 pid)

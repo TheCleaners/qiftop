@@ -65,6 +65,14 @@ class TestAgentConfig : public QObject {
     Q_OBJECT
 
 private slots:
+    void quoteInACommentIsHarmless()
+    {
+        TestDir dir;
+        const auto cfg = qiftop::agent::loadIdleConfig(writeConf(dir,
+            "[poll]\n# the 5\" rack\n  # and \"this\nbase_interval_ms=500\n"));
+        QCOMPARE(cfg.activeIntervalMs, 500);
+    }
+
     // A typo must not be read as 0, which means "disabled" for some keys.
     void nonNumericValuesKeepDefaults()
     {

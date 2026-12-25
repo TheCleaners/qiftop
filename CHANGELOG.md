@@ -112,6 +112,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   expression is kept (`"^10\.0\."`).
 
 ### Fixed
+- Filters: `host:2001:db8::1` works like `host=2001:db8::1`. `family` and
+  `direction` also take `ipv6`, `outbound` and the like, and values that can't
+  match anything are reported.
+- Process names containing `%1` or `%2` are shown as they are.
+- `agent.conf`: a quote in a `#` comment no longer hides the lines after it.
+- `nqiftop` says so when the terminal can't show it (`TERM=dumb`).
+- Example programs: `--help`, errors for unknown options, a message when the
+  agent is missing or may not read connections, one line per UDP flow, and no
+  terminal control characters from process names.
+- `QIFTOP_SYSTEMD_UNIT_DIR` sets where the agent's systemd unit is installed.
 - **"Relaunch as administrator" no longer loads libraries chosen by the user's
   desktop configuration** (such as `gtk-modules`) into the root process. The
   root window reads your qiftop settings but uses a plain look unless you have

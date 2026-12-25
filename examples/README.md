@@ -20,7 +20,7 @@ build any example as a standalone CMake project:
 cd <example>
 cmake -S . -B build -DCMAKE_PREFIX_PATH=/usr   # or your libqiftop prefix
 cmake --build build
-./build/<binary> --help-ish-flags
+./build/<binary> --help
 ```
 
 Common flag: `--session` uses a development agent on the session bus instead of

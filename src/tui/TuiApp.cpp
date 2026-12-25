@@ -36,8 +36,8 @@ QString endpointText(const Endpoint &e, L4Proto proto)
     QString host = e.address.toString();
     if (!l4proto::hasPorts(proto))
         return host;
-    return e.isIPv6() ? QStringLiteral("[%1]:%2").arg(host).arg(e.port)
-                      : QStringLiteral("%1:%2").arg(host).arg(e.port);
+    return e.isIPv6() ? QStringLiteral("[%1]:%2").arg(host, QString::number(e.port))
+                      : QStringLiteral("%1:%2").arg(host, QString::number(e.port));
 }
 
 // Backspace: remove what the user sees as one character.

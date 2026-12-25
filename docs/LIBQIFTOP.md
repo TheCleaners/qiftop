@@ -84,6 +84,13 @@ QObject::connect(agg, &InterfaceAggregator::rowsChanged, &app, [agg]{
 mon->start();
 ```
 
+Call `setDesiredIntervalMs()` every few seconds as the examples do, or the
+agent stops polling after a minute. Connect `ConnectionMonitor::permissionDenied`
+as well: an agent that may not read the connection table sends empty lists.
+UDP flows are combined by peer (port 0) unless you call
+`ConnectionAggregator::setUdpAggregateByPeer(false)`, and for ICMP `Endpoint::port`
+is the echo id (`l4proto::hasPorts()` tells).
+
 Build against it with either:
 
 ```cmake
@@ -126,7 +133,7 @@ Shipped examples live under [`examples/`](../examples) (standalone
 ## Stability
 
 Pre-1.0 the ABI is **unstable** — the CMake `find_package` config requires
-an *exact* version match, and the SONAME is `libqiftop.so.0`. The durable
+an *exact* version match (`find_package(qiftop 0.4.0)`, not `0.4`), and the SONAME is `libqiftop.so.0`. The durable
 cross-process contract is the **DBus wire format** (`org.qiftop.NetworkAgent1`,
 see `AGENTS.md §4`), not the C++ ABI. Treat the C++ API as "recompile your
 consumer against each qiftop release" until 1.0.

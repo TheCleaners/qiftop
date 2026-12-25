@@ -178,7 +178,7 @@ QVariant ConnectionModel::data(const QModelIndex &index, int role) const
                 const QString name = c.process.comm.isEmpty()
                                          ? QStringLiteral("pid %1").arg(c.process.pid)
                                          : c.process.comm;
-                return QStringLiteral("%1  [%2]").arg(name).arg(c.process.pid);
+                return QStringLiteral("%1  [%2]").arg(name, QString::number(c.process.pid));
             }
             // No local process: explain why rather than a bare dash, so a
             // router/NAT host's forwarded flows aren't mistaken for a bug.
@@ -218,8 +218,9 @@ QVariant ConnectionModel::data(const QModelIndex &index, int role) const
         case Column::Process:
             // By name, then pid; flows without a process sort after all names.
             return c.process.pid > 0
-                       ? QStringLiteral("%1\u0001%2").arg(c.process.comm.toLower())
-                             .arg(c.process.pid, 10, 10, QLatin1Char('0'))
+                       ? QStringLiteral("%1\u0001%2").arg(
+                             c.process.comm.toLower(),
+                             QStringLiteral("%1").arg(c.process.pid, 10, 10, QLatin1Char('0')))
                        : QStringLiteral("\uffff%1").arg(static_cast<int>(c.reason));
         case Column::Container: {
             const auto &ci = c.container;
@@ -308,10 +309,9 @@ QVariant ConnectionModel::data(const QModelIndex &index, int role) const
                 return QStringLiteral("Unattributed flow");
             }
             return QStringLiteral("<qt>pid: %1<br>comm: %2<br>uid: %3<br><br>Right-click → Details for cmdline / exe / cwd</qt>")
-                .arg(c.process.pid)
-                .arg(c.process.comm.isEmpty() ? QStringLiteral("?")
-                                              : esc(c.process.comm))
-                .arg(c.process.uid);
+                .arg(QString::number(c.process.pid),
+                     c.process.comm.isEmpty() ? QStringLiteral("?") : esc(c.process.comm),
+                     QString::number(c.process.uid));
         case Column::Container: {
             if (c.container.runtime.isEmpty() && c.container.id.isEmpty()
                 && c.container.name.isEmpty()) {

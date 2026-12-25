@@ -17,7 +17,7 @@
 # cleanup. Build the target first:
 #   cmake -B build -DQIFTOP_BUILD_DEMO=ON && cmake --build build --target nqiftop-demo
 set -uo pipefail
-cd /home/ines/src/qt6tst
+cd "$(dirname "$0")/../.."
 
 OUT="${1:-/tmp/nqiftop-demo.gif}"
 SECS="${2:-34}"                              # capture duration (covers the tour)

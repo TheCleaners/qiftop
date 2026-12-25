@@ -210,7 +210,7 @@ namespace {
 QString withPort(const QString &host, const Endpoint &ep, L4Proto proto)
 {
     if (l4proto::isIcmp(proto) && ep.port != 0)
-        return QStringLiteral("%1 (id %2)").arg(host).arg(ep.port);
+        return QStringLiteral("%1 (id %2)").arg(host, QString::number(ep.port));
     if (!l4proto::hasPorts(proto))
         return host;
     const QString portStr = ep.port == 0 ? QStringLiteral("*")

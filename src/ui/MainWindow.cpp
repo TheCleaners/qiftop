@@ -2394,8 +2394,8 @@ void MainWindow::showConnectionContextMenu(const QPoint &pos)
                 connect(copyProc, &QAction::triggered, this,
                         [copyToClip, comm, pid] {
                             copyToClip(QStringLiteral("%1 [pid %2]")
-                                .arg(comm.isEmpty() ? QStringLiteral("?") : comm)
-                                .arg(pid));
+                                .arg(comm.isEmpty() ? QStringLiteral("?") : comm,
+                                     QString::number(pid)));
                         });
             }
 
@@ -2503,7 +2503,7 @@ void MainWindow::showConnectionDetails(int row)
         line(tr("Received"), util::formatBytes(c.rxBytes));
         line(tr("Sent"), util::formatBytes(c.txBytes));
         line(tr("Process"), c.process.pid > 0
-                 ? QStringLiteral("%1 [pid %2]").arg(c.process.comm).arg(c.process.pid)
+                 ? QStringLiteral("%1 [pid %2]").arg(c.process.comm, QString::number(c.process.pid))
                  : processText);
         const auto it = m_procDetails.constFind(c.process.pid);
         if (c.process.pid > 0 && it != m_procDetails.constEnd()

@@ -396,6 +396,22 @@ private slots:
         QVERIFY(parse(terms.join(QStringLiteral(" or "))).error.contains(QStringLiteral("too many")));
     }
 
+    // What can't match is an error rather than an empty list.
+    void valuesOfFixedSets()
+    {
+        Connection c;
+        c.proto  = L4Proto::Tcp;
+        c.local  = {QHostAddress(QStringLiteral("10.0.0.1")), 5000};
+        c.remote = {QHostAddress(QStringLiteral("10.0.0.2")), 443};
+        c.direction = Direction::Outbound;
+        const Context ctx{c, {}, {}, 0, 0};
+        for (const char *yes : {"family:v4", "family=IPv4", "family!=ipv6", "direction:out",
+                                "direction=outbound", "direction!=in", "direction~^o"})
+            QVERIFY2(matches(QString::fromLatin1(yes), ctx), yes);
+        for (const char *bad : {"family:ipx", "direction=up", "rate~1", "dport~4"})
+            QVERIFY2(!parse(QString::fromLatin1(bad)).error.isEmpty(), bad);
+    }
+
     void ipv6WithoutQuotes()
     {
         Connection c;
@@ -407,6 +423,9 @@ private slots:
         for (const char *yes : {"src=2001:db8::1", "dst=::1", "dst:::1", "2001:db8::", "::1",
                                 "host:db8 and dport:443", "(src=2001:db8::1)",
                                 "src=2001:db8::1 and dst=::1", "not dst=::2"})
+            QVERIFY2(matches(QString::fromLatin1(yes), ctx), yes);
+        for (const char *yes : {"host:2001:db8::1", "src:2001:db8::", "dst:::1 and src:2001:",
+                                "not host:fe80::1"})
             QVERIFY2(matches(QString::fromLatin1(yes), ctx), yes);
         QVERIFY(!matches(QStringLiteral("src=2001:db8::2"), ctx));
         QVERIFY(!parse(QStringLiteral("nosuch:value")).error.isEmpty());

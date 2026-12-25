@@ -714,7 +714,7 @@ QString ConnectionGroupProxy::groupLabelFor(int srcRow, const QString &key) cons
             const QString name = c.process.comm.isEmpty()
                                      ? QStringLiteral("pid %1").arg(c.process.pid)
                                      : c.process.comm;
-            return QStringLiteral("%1  [pid %2]").arg(name).arg(c.process.pid);
+            return QStringLiteral("%1  [pid %2]").arg(name, QString::number(c.process.pid));
         }
         return c.reason == AttributionReason::Forwarded
                    ? QStringLiteral("(forwarded)")
@@ -887,7 +887,7 @@ QVariantList ConnectionGroupProxy::groupChips(const Group &g) const
                 : qiftop::platform::userNameForUid(c.process.uid);
             chips << chip(user.isEmpty()
                               ? QStringLiteral("uid %1").arg(c.process.uid)
-                              : QStringLiteral("%1 (uid %2)").arg(user).arg(c.process.uid),
+                              : QStringLiteral("%1 (uid %2)").arg(user, QString::number(c.process.uid)),
                           "user");
             // On-demand cmdline (elided) once the RPC has answered.
             // Skip stale entries left behind by PID reuse (M3).
@@ -969,7 +969,7 @@ QString ConnectionGroupProxy::groupDetailTooltip(const Group &g) const
             lines << (user.isEmpty()
                           ? QStringLiteral("User: uid %1").arg(c.process.uid)
                           : QStringLiteral("User: %1 (uid %2)")
-                                .arg(esc(user)).arg(c.process.uid));
+                                .arg(esc(user), QString::number(c.process.uid)));
             // On-demand extended fields, if the agent has answered for
             // this pid (exe / cmdline / cwd). Absent until the RPC
             // returns — the tooltip degrades to the wire fields above.
@@ -1079,7 +1079,7 @@ QVariant ConnectionGroupProxy::aggregateData(const Group &g, int column, int rol
             if (m_mode == ViewMode::ByProcess && m_showGroupDetails)
                 if (const auto at = label.lastIndexOf(QLatin1String("  [pid ")); at > 0)
                     label.truncate(at);
-            return QStringLiteral("%1  [%2]").arg(label).arg(g.srcRows.size());
+            return QStringLiteral("%1  [%2]").arg(label, QString::number(g.srcRows.size()));
         }
         case Col::Flow:
             // Plain-text fallback (copy/export/accessibility). The

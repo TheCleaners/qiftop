@@ -1361,7 +1361,9 @@ can be dropped with `vagrant destroy default`.
   addresses, names, ports, interface, process and container. The GUI's filter
   bar sits above the Connections table, not in the toolbar.
 * **Other people's text** (process, container and host names, command lines) goes
-  through `util::printable()` before it is shown: `ConnectionModel` cleans each
+  through `util::printable()` before it is shown, and into one
+  `.arg(name, other)` call, since `.arg(name).arg(other)` replaces a `%1` inside
+  the name: `ConnectionModel` cleans each
   snapshot, `QtDnsResolver` each name, the TUI each cell.
 * **`dataChanged` roles matter.** `ConnectionModel` reports a poll with
   `updateRoles()` and a smoothing step with `rateRoles()`; only role-less

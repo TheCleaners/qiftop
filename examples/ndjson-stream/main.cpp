@@ -19,6 +19,8 @@
 #include <qiftop/backend/dbus/DBusNetworkMonitor.h>
 #include <qiftop/dbus/Types.h>
 
+#include <QCommandLineOption>
+#include <QCommandLineParser>
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QJsonArray>
@@ -45,9 +47,15 @@ int main(int argc, char **argv)
     // QList<qiftop::dbus::InterfaceStatsDto> is not registered with QtDBus").
     qiftop::dbus::registerTypes();
 
-    const QStringList args = app.arguments();
-    const bool sessionBus  = args.contains(QStringLiteral("--session"));
-    const bool once        = args.contains(QStringLiteral("--once"));
+    QCommandLineParser parser;
+    parser.setApplicationDescription(QStringLiteral("Interface rates from qiftop-agent as NDJSON"));
+    parser.addHelpOption();
+    const QCommandLineOption sessionOpt(QStringLiteral("session"), QStringLiteral("Use the agent on the session bus (development)."));
+    const QCommandLineOption onceOpt(QStringLiteral("once"), QStringLiteral("Print one snapshot and exit."));
+    parser.addOptions({sessionOpt, onceOpt});
+    parser.process(app);
+    const bool sessionBus  = parser.isSet(sessionOpt);
+    const bool once        = parser.isSet(onceOpt);
 
     auto *monitor = new DBusNetworkMonitor(sessionBus, &app);
     auto *agg     = new InterfaceAggregator(&app);

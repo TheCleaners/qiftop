@@ -109,6 +109,29 @@ QString directionName(Direction d)
     return QStringLiteral("?");
 }
 
+// Fields with a fixed set of values: what may be typed, and what it means. A
+// value that can't match anything is an error, not an empty list.
+const QHash<QString, QString> &valueNames(Field f)
+{
+    static const QHash<QString, QString> none;
+    static const QHash<QString, QString> family{
+        {QStringLiteral("v4"), QStringLiteral("v4")}, {QStringLiteral("ipv4"), QStringLiteral("v4")},
+        {QStringLiteral("4"),  QStringLiteral("v4")}, {QStringLiteral("v6"),   QStringLiteral("v6")},
+        {QStringLiteral("ipv6"), QStringLiteral("v6")}, {QStringLiteral("6"),  QStringLiteral("v6")}};
+    static const QHash<QString, QString> direction{
+        {QStringLiteral("in"),  QStringLiteral("in")},  {QStringLiteral("inbound"),  QStringLiteral("in")},
+        {QStringLiteral("incoming"), QStringLiteral("in")},
+        {QStringLiteral("out"), QStringLiteral("out")}, {QStringLiteral("outbound"), QStringLiteral("out")},
+        {QStringLiteral("outgoing"), QStringLiteral("out")},
+        {QStringLiteral("?"),   QStringLiteral("?")},   {QStringLiteral("unknown"),  QStringLiteral("?")}};
+    return f == Field::Family ? family : f == Field::Direction ? direction : none;
+}
+
+QString valueList(Field f)
+{
+    return f == Field::Family ? QStringLiteral("v4, v6") : QStringLiteral("in, out, unknown");
+}
+
 QString familyName(const Connection &c)
 {
     if (c.local.address.protocol() == QAbstractSocket::IPv6Protocol
@@ -406,13 +429,14 @@ public:
         return next();
     }
 
-    Token next()
+    // `afterField`: dst:::1 has an operator there, though it could be an address.
+    Token next(bool afterField = false)
     {
         skipWs();
         if (m_pos >= m_src.size()) return {TokType::End, {}, m_pos};
         const int start = m_pos;
         const QChar ch = m_src[m_pos];
-        if (looksLikeIPv6())
+        if (!afterField && looksLikeIPv6())
             return {TokType::Ident, takeUntil(QStringLiteral("()<>=!~&|")), start};
 
         if (ch == QLatin1Char('(')) { ++m_pos; return {TokType::LParen, QStringLiteral("("), start}; }
@@ -652,7 +676,7 @@ private:
             fail(QStringLiteral("unknown field '%1'").arg(word.text), fpos);
             return {};
         }
-        advance();
+        m_cur = m_lex.next(/*afterField=*/true);
         if (m_cur.type != TokType::Op) {
             fail(QStringLiteral("expected operator after field '%1'").arg(fname), m_cur.pos);
             return {};
@@ -682,6 +706,14 @@ private:
         p.field     = it->f;
         p.op        = op;
         p.textValue = val;
+        if (const auto &names = valueNames(it->f); !names.isEmpty() && op != Op::Regex) {
+            const auto known = names.constFind(val.toLower());
+            if (known == names.cend()) {
+                fail(QStringLiteral("%1 is one of: %2").arg(fname, valueList(it->f)), valPos);
+                return {};
+            }
+            p.textValue = *known;
+        }
         if (it->isNumeric) {
             const double n = parseNumeric(val);
             if (std::isnan(n)) {
@@ -690,6 +722,10 @@ private:
             }
             p.numValue   = n;
             p.hasNumeric = true;
+        }
+        if (op == Op::Regex && it->isNumeric) {
+            fail(QStringLiteral("field '%1' is a number, ~ is for text").arg(fname), opPos);
+            return {};
         }
         if (op == Op::Regex) {
             p.rx = QRegularExpression(QLatin1String(kRegexLimit) + val,
@@ -764,7 +800,7 @@ QString helpHtml()
         "<tr><td><code>&lt; &lt;= &gt; &gt;=</code></td><td>numeric compare</td></tr>"
         "</table>"
         "<p><b>Text fields:</b> <code>proto</code>, <code>src</code>, <code>dst</code>,"
-        " <code>host</code>, <code>iface</code>, <code>family</code>,"
+        " <code>host</code>, <code>iface</code>, <code>family</code> (v4, v6),"
         " <code>direction</code>, <code>comm</code>, <code>runtime</code>,"
         " <code>container</code>, <code>chain_has</code>, <code>reason</code></p>"
         "<p><b>Numeric fields:</b> <code>sport</code>, <code>dport</code>, <code>port</code>,"

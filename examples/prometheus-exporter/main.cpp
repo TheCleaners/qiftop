@@ -41,6 +41,8 @@
 
 #include <QByteArray>
 #include <QElapsedTimer>
+#include <QCommandLineOption>
+#include <QCommandLineParser>
 #include <QCoreApplication>
 #include <QHash>
 #include <QHostAddress>
@@ -50,6 +52,8 @@
 #include <QTextStream>
 #include <QTimer>
 
+#include <cstdio>
+#include <cstdlib>
 #include <initializer_list>
 #include <utility>
 
@@ -198,21 +202,16 @@ QString buildMetrics(const InterfaceAggregator *ifAgg, const ConnectionAggregato
     return out;
 }
 
-int argValue(const QStringList &args, const QString &flag, int dflt)
+// Like QCommandLineParser, says what is wrong and exits.
+int number(const QCommandLineParser &parser, const QCommandLineOption &opt)
 {
-    const int i = args.indexOf(flag);
-    if (i >= 0 && i + 1 < args.size()) {
-        bool ok = false;
-        const int v = args.at(i + 1).toInt(&ok);
-        if (ok) return v;
+    bool ok = false;
+    const int v = parser.value(opt).toInt(&ok);
+    if (!ok || v < 0) {
+        std::fprintf(stderr, "--%s needs a number\n", qPrintable(opt.names().constFirst()));
+        std::exit(2);
     }
-    return dflt;
-}
-
-QString argStr(const QStringList &args, const QString &flag, const QString &dflt)
-{
-    const int i = args.indexOf(flag);
-    return (i >= 0 && i + 1 < args.size()) ? args.at(i + 1) : dflt;
+    return v;
 }
 
 } // namespace
@@ -231,11 +230,22 @@ int main(int argc, char **argv)
     // ("type QList<qiftop::dbus::...Dto> is not registered with QtDBus").
     qiftop::dbus::registerTypes();
 
-    const QStringList args = app.arguments();
-    const bool sessionBus  = args.contains(QStringLiteral("--session"));
-    const int     port     = argValue(args, QStringLiteral("--port"), 9617);
-    const QString bindStr  = argStr(args, QStringLiteral("--bind"), QStringLiteral("0.0.0.0"));
-    const int intervalMs   = argValue(args, QStringLiteral("--interval-ms"), 1000);
+    QCommandLineParser parser;
+    parser.setApplicationDescription(QStringLiteral("Prometheus exporter for qiftop-agent"));
+    parser.addHelpOption();
+    const QCommandLineOption sessionOpt(QStringLiteral("session"), QStringLiteral("Use the agent on the session bus (development)."));
+    const QCommandLineOption portOpt(QStringLiteral("port"), QStringLiteral("Port to listen on."),
+        QStringLiteral("n"), QStringLiteral("9617"));
+    const QCommandLineOption bindOpt(QStringLiteral("bind"), QStringLiteral("Address to listen on."),
+        QStringLiteral("address"), QStringLiteral("0.0.0.0"));
+    const QCommandLineOption intervalOpt(QStringLiteral("interval-ms"), QStringLiteral("Milliseconds between snapshots."),
+        QStringLiteral("n"), QStringLiteral("1000"));
+    parser.addOptions({sessionOpt, portOpt, bindOpt, intervalOpt});
+    parser.process(app);
+    const bool sessionBus  = parser.isSet(sessionOpt);
+    const int     port     = number(parser, portOpt);
+    const QString bindStr  = parser.value(bindOpt);
+    const int intervalMs   = number(parser, intervalOpt);
 
     // Never fall back to "everywhere": a typo would expose process and
     // container names to the network.
@@ -267,6 +277,11 @@ int main(int argc, char **argv)
                      [&lastData](const auto &, qint64 sampleMs) {
                          if (sampleMs != qiftop::backend::kUnknownAge) lastData.start();
                      });
+
+    // Without the right to read connections the agent sends empty lists.
+    QObject::connect(connMon, &ConnectionMonitor::permissionDenied, &app, [](const QString &why) {
+        std::fprintf(stderr, "qiftop-exporter: qiftop-agent can't read connections: %s\n", qPrintable(why));
+    });
 
     // Ask the agent for our cadence and re-assert on a heartbeat. The agent
     // winds down to idle unless it keeps receiving method calls (hint TTL is
