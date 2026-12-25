@@ -85,7 +85,7 @@ public:
     {
         m_origXdg     = qEnvironmentVariable("XDG_CONFIG_HOME");
         m_origXdgSet  = qEnvironmentVariableIsSet("XDG_CONFIG_HOME");
-        qputenv("XDG_CONFIG_HOME", QFile::encodeName(m_dir.path()));
+        qputenv("XDG_CONFIG_HOME", QFile::encodeName(dir().path()));
         // Force every persisted key back to its default on entry —
         // covers the case where QSettings cached its location from
         // an earlier test in the same process.
@@ -103,9 +103,15 @@ public:
         else
             qunsetenv("XDG_CONFIG_HOME");
     }
-    QString path() const { return m_dir.path(); }
+    QString path() const { return dir().path(); }
 private:
-    QTemporaryDir m_dir;
+    // One for the whole process: QSettings goes on writing to the first one, and
+    // would create it again after it had been removed.
+    static const QTemporaryDir &dir()
+    {
+        static const QTemporaryDir d;
+        return d;
+    }
     QString       m_origXdg;
     bool          m_origXdgSet = false;
 };

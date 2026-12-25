@@ -192,6 +192,11 @@ void DBusNetworkMonitor::setDesiredIntervalMs(int ms)
 void DBusNetworkMonitor::sendDesiredIntervalAsync(int ms)
 {
     auto conn = m_link->bus();
+    if (!conn.isConnected()) { // a call would fail without the watcher noticing
+        setAvailable(false);
+        m_link->check();
+        return;
+    }
     auto call = QDBusMessage::createMethodCall(QString::fromLatin1(kService),
                                                QString::fromLatin1(kPath),
                                                QString::fromLatin1(kIface),

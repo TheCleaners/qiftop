@@ -3,12 +3,16 @@
 #include <QDBusConnection>
 #include <QDBusConnectionInterface>
 #include <QProcess>
+#include <QScopeGuard>
 #include <QSignalSpy>
+#include <QStandardPaths>
+#include <QTemporaryDir>
 #include <QTest>
 #include <QThread>
 #include <QTimer>
 
 #include <atomic>
+#include <memory>
 
 #include <csignal>
 
@@ -150,6 +154,60 @@ private slots:
         stats.clear();
         QTRY_VERIFY_WITH_TIMEOUT(stats.count() >= 3, 15000);
         QVERIFY(available.isEmpty() || available.last().at(0).toBool());
+    }
+
+    // The bus is down for longer than it takes to notice. On a bus of our own.
+    void clientRecoversFromABusRestart()
+    {
+        const QString daemon = QStandardPaths::findExecutable(QStringLiteral("dbus-daemon"));
+        if (daemon.isEmpty())
+            QSKIP("no dbus-daemon");
+        qiftop::dbus::registerTypes();
+        QTemporaryDir dir;
+        const QString address = QStringLiteral("unix:path=") + dir.filePath(QStringLiteral("bus"));
+        const QByteArray before = qgetenv("DBUS_SESSION_BUS_ADDRESS");
+        const auto restore = qScopeGuard([&] { qputenv("DBUS_SESSION_BUS_ADDRESS", before); });
+        qputenv("DBUS_SESSION_BUS_ADDRESS", address.toLocal8Bit());
+        QProcess busProcess;
+        const auto startBus = [&] {
+            QFile::remove(dir.filePath(QStringLiteral("bus")));
+            busProcess.start(daemon, {QStringLiteral("--session"), QStringLiteral("--nofork"),
+                                      QStringLiteral("--address=") + address});
+            QVERIFY(busProcess.waitForStarted());
+            QTRY_VERIFY(QFile::exists(dir.filePath(QStringLiteral("bus"))));
+        };
+        startBus();
+        auto agent = std::make_unique<FloodingAgent>();
+        agent->start();
+        QTRY_VERIFY(agent->up);
+
+        DBusNetworkMonitor mon(/*useSessionBus=*/true);
+        QSignalSpy stats(&mon, &NetworkMonitor::statsUpdated);
+        QSignalSpy available(&mon, &NetworkMonitor::availableChanged);
+        mon.setDesiredIntervalMs(500);
+        mon.start();
+        QTRY_VERIFY(stats.count() >= 2);
+        QTimer heartbeat;
+        connect(&heartbeat, &QTimer::timeout, &mon, [&mon] { mon.setDesiredIntervalMs(500); });
+        heartbeat.start(500);
+
+        agent.reset();
+        busProcess.kill();
+        QVERIFY(busProcess.waitForFinished());
+        QTest::qWait(3000);
+        QVERIFY(!available.isEmpty());
+        QCOMPARE(available.last().at(0).toBool(), false);
+
+        startBus();
+        agent = std::make_unique<FloodingAgent>();
+        agent->start();
+        QTRY_VERIFY(agent->up);
+        stats.clear();
+        QTRY_VERIFY_WITH_TIMEOUT(stats.count() >= 3, 8000);
+        QCOMPARE(available.last().at(0).toBool(), true);
+        agent.reset();
+        busProcess.kill();
+        busProcess.waitForFinished();
     }
 
     void cleanup()

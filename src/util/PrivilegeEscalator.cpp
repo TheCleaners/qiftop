@@ -3,6 +3,8 @@
 #include "backend/PlatformInfo.h"
 
 #include <QCoreApplication>
+#include <QDir>
+#include <QFileInfo>
 #include <QProcess>
 #include <QProcessEnvironment>
 #include <QSet>
@@ -53,15 +55,17 @@ QProcessEnvironment PrivilegeEscalator::filterEnv(const QProcessEnvironment &in)
     return out;
 }
 
-namespace {
-
 // Returns env vars to forward to the privileged child, formatted as
 // "KEY=VALUE" lines for `env`-style argv injection (see runPkexec).
-QStringList sessionEnv()
+QStringList PrivilegeEscalator::sessionEnv()
 {
     const QProcessEnvironment filtered =
-        PrivilegeEscalator::filterEnv(QProcessEnvironment::systemEnvironment());
+        filterEnv(QProcessEnvironment::systemEnvironment());
     QStringList out;
+    // Where X looks without XAUTHORITY; the child's home is another one.
+    const QString cookies = QDir::homePath() + QStringLiteral("/.Xauthority");
+    if (!filtered.contains(QStringLiteral("XAUTHORITY")) && QFileInfo::exists(cookies))
+        out << QStringLiteral("XAUTHORITY=%1").arg(cookies);
     const auto keys = filtered.keys();
     for (const QString &k : keys)
         out << QStringLiteral("%1=%2").arg(k, filtered.value(k));
@@ -71,7 +75,7 @@ QStringList sessionEnv()
     // (LPE primitive). This overrides whatever PATH pkexec / sudo would
     // default to, which historically has varied between distros.
     out << QStringLiteral("PATH=%1")
-               .arg(PrivilegeEscalator::helperSearchPaths().join(QLatin1Char(':')));
+               .arg(helperSearchPaths().join(QLatin1Char(':')));
     out << QStringLiteral("HOME=%1").arg(qiftop::platform::rootHome());
     out << QStringLiteral("QIFTOP_SETTINGS_FILE=%1").arg(QSettings().fileName());
     // The handoff socket path is added explicitly. The auth nonce is NOT
@@ -86,12 +90,14 @@ QStringList sessionEnv()
     return out;
 }
 
+namespace {
+
 // Helpers drop or replace the environment, so what the child needs (display,
 // handoff socket, ...) goes through `env`, for every helper alike; `-i` because
 // some keep more of the user's environment than we want to have in there.
 QStringList withSessionEnv(const QString &program, const QStringList &args)
 {
-    return QStringList{QStringLiteral("env"), QStringLiteral("-i")} << sessionEnv() << program << args;
+    return QStringList{QStringLiteral("env"), QStringLiteral("-i")} << PrivilegeEscalator::sessionEnv() << program << args;
 }
 
 // Build a QProcessEnvironment containing only the allowlisted variables, and
@@ -146,7 +152,10 @@ bool launchAttached(const QString &program,
     // ~QProcess() kills the child and waits for it, 30 seconds if it is root's
     // and doesn't care.
     QObject::connect(QCoreApplication::instance(), &QCoreApplication::aboutToQuit, p,
-                     [p] { p->setParent(nullptr); });
+                     [p] {
+                         p->terminate(); // an open prompt; root's processes ignore us
+                         p->setParent(nullptr);
+                     });
     QObject::connect(p, &QProcess::finished, p, [p, verbose, onExit](int code, QProcess::ExitStatus st) {
         if (verbose)
             qCInfo(lcVerbose) << "helper exited code=" << code << "status=" << int(st);

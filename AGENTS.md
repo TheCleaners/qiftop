@@ -671,7 +671,8 @@ the default policy and a matching `<allow>` to the privileged stanza.
   answering (the heartbeat's `SetDesiredIntervalMs` call has a 5 s timeout).
   The clients use their own bus connection (`AgentLink`), not `systemBus()`: a
   program that doesn't process messages for a while can lose its connection for
-  good, so when the bus itself doesn't answer either, it is replaced.
+  good, so when the bus itself doesn't answer either, it is replaced, trying until
+  the bus is back.
   The frontends then say so and stop showing the last rates as if they were
   live. Pinned by `test_agent_lost`.
 * **Client heartbeat is gated on UI visibility (PERF-L2).** The GUI's

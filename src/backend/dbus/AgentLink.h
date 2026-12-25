@@ -23,7 +23,7 @@ public:
     [[nodiscard]] QDBusConnection bus() const { return QDBusConnection(m_name); }
 
     // To be called when the agent doesn't answer. Asks the bus itself for a sign
-    // of life, and connects anew if there is none.
+    // of life, and connects anew if there is none, trying until it succeeds.
     void check();
 
 signals:
@@ -33,6 +33,8 @@ signals:
 private:
     explicit AgentLink(bool sessionBus);
     void connectToBus();
+    void reconnect();
+    void retry();
 
     bool    m_sessionBus;
     bool    m_checking = false;

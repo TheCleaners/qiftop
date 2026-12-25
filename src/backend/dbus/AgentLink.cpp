@@ -4,6 +4,7 @@
 #include <QDBusMessage>
 #include <QDBusPendingCall>
 #include <QDBusPendingCallWatcher>
+#include <QTimer>
 
 #include <array>
 #include <atomic>
@@ -28,6 +29,8 @@ AgentLink::AgentLink(bool sessionBus)
     : m_sessionBus(sessionBus)
 {
     connectToBus();
+    if (!bus().isConnected())
+        retry();
 }
 
 AgentLink::~AgentLink() { QDBusConnection::disconnectFromBus(m_name); }
@@ -40,10 +43,32 @@ void AgentLink::connectToBus()
                                                : QDBusConnection::SystemBus, m_name);
 }
 
+void AgentLink::reconnect()
+{
+    QDBusConnection::disconnectFromBus(m_name);
+    connectToBus();
+    if (!bus().isConnected()) {
+        retry();
+        return;
+    }
+    m_checking = false;
+    emit reconnected();
+}
+
+void AgentLink::retry()
+{
+    m_checking = true;
+    QTimer::singleShot(2000, this, &AgentLink::reconnect);
+}
+
 void AgentLink::check()
 {
     if (m_checking) return;
     m_checking = true;
+    if (!bus().isConnected()) { // calls would fail without the watcher noticing
+        QTimer::singleShot(0, this, &AgentLink::reconnect);
+        return;
+    }
     const auto ping = QDBusMessage::createMethodCall(
         QStringLiteral("org.freedesktop.DBus"), QStringLiteral("/org/freedesktop/DBus"),
         QStringLiteral("org.freedesktop.DBus"), QStringLiteral("GetId"));
@@ -51,14 +76,13 @@ void AgentLink::check()
     auto *watcher = new QDBusPendingCallWatcher(bus().asyncCall(ping, kTimeoutMs), this);
     connect(watcher, &QDBusPendingCallWatcher::finished, this, [this](QDBusPendingCallWatcher *w) {
         w->deleteLater();
-        m_checking = false;
-        if (!w->isError()) return; // it is the agent that hangs
+        if (!w->isError()) { // it is the agent that hangs
+            m_checking = false;
+            return;
+        }
         qCInfo(lcVerbose).noquote() << "bus connection lost, connecting anew:"
                                     << w->error().message();
-        QDBusConnection::disconnectFromBus(m_name);
-        connectToBus();
-        if (bus().isConnected())
-            emit reconnected();
+        reconnect();
     });
 }
 

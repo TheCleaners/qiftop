@@ -34,7 +34,36 @@ private slots:
     void allowlist_excludesQtPluginPath();
     void helperSearchPaths_isSafeFixedList();
     void findHelper_ignoresHostilePath();
+    void sessionEnv_findsXCookies();
 };
+
+// The child's HOME is root's, so the default place has to be named.
+void TestPrivilegeEscalator::sessionEnv_findsXCookies()
+{
+    QTemporaryDir home;
+    const QByteArray oldHome = qgetenv("HOME"), oldAuth = qgetenv("XAUTHORITY");
+    qputenv("HOME", home.path().toLocal8Bit());
+    qunsetenv("XAUTHORITY");
+    const auto xauth = [] {
+        return util::PrivilegeEscalator::sessionEnv().filter(QStringLiteral("XAUTHORITY="));
+    };
+    const QStringList without = xauth();
+    const QString cookies = home.filePath(QStringLiteral(".Xauthority"));
+    QFile f(cookies);
+    const bool written = f.open(QIODevice::WriteOnly);
+    const QStringList byDefault = xauth();
+    qputenv("XAUTHORITY", "/elsewhere");
+    const QStringList named = xauth();
+    const QStringList all = util::PrivilegeEscalator::sessionEnv();
+    qputenv("HOME", oldHome);
+    if (oldAuth.isEmpty()) qunsetenv("XAUTHORITY"); else qputenv("XAUTHORITY", oldAuth);
+
+    QVERIFY(written);
+    QVERIFY(without.isEmpty());
+    QCOMPARE(byDefault, QStringList{QStringLiteral("XAUTHORITY=") + cookies});
+    QCOMPARE(named, QStringList{QStringLiteral("XAUTHORITY=/elsewhere")});
+    QVERIFY(!all.contains(QStringLiteral("HOME=") + home.path()));
+}
 
 void TestPrivilegeEscalator::allowlist_includesExpectedKeys()
 {
