@@ -828,7 +828,11 @@ void TuiApp::buildModal(Frame &f) const
             Connection rep;
             int flows = 0;
             bool found = false;
-            for (const auto &r : (m_paused ? m_frozenConnRows : m_connAgg->rows())) {
+            // The members the list shows.
+            const auto &all = m_paused ? m_frozenConnRows : m_connAgg->rows();
+            for (int i : displayedConnectionIndices(all, *m_connAgg, m_connSortField,
+                                                    m_connSortDesc, m_filterExpr)) {
+                const auto &r = all[i];
                 if (groupKeyFor(m_detailGroupBy, r.current) != m_detailRow.groupKey)
                     continue;
                 if (!found) { rep = r.current; found = true; }

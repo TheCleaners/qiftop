@@ -116,6 +116,29 @@ private slots:
         QVERIFY(darkL < 128);
         QVERIFY(lightL >= 128);
     }
+
+    // Text and accents can be read on the gauge bar of every theme.
+    void gaugeIsReadable()
+    {
+        using namespace qiftop::ui;
+        const QList<QColor> dark{{90, 90, 90}, {130, 110, 40}, {60, 130, 60}, {140, 60, 60}};
+        const QList<QColor> light{{190, 190, 190}, {235, 215, 130}, {170, 220, 170}, {240, 180, 180}};
+        for (const GuiTheme &t : builtinGuiThemes()) {
+            if (t.followSystem) continue;
+            const QColor base = t.palette.color(QPalette::Base);
+            for (const QColor &hue : base.lightness() < 128 ? dark : light) {
+                const QColor bar = gaugeFill(hue, base, t.palette.color(QPalette::Text));
+                QVERIFY2(contrastRatio(bar, base) > 1.15, qPrintable(t.name));
+                for (const QColor &c : {t.palette.color(QPalette::Text),
+                                        t.palette.color(QPalette::PlaceholderText),
+                                        t.flowSource, t.flowDest}) {
+                    const QColor r = readable(c, bar);
+                    QVERIFY2(contrastRatio(r, bar) >= 4.4, qPrintable(t.name));
+                    QVERIFY2(contrastRatio(r, base) >= 4.4, qPrintable(t.name));
+                }
+            }
+        }
+    }
 };
 
 QTEST_MAIN(TestGuiTheme)

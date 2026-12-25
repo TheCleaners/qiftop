@@ -421,7 +421,7 @@ inline QString containerCellText(const Connection &c)
                    ? QStringLiteral("\u2014")
                    : QStringLiteral("(host)");
     }
-    const QString display = !ci.name.isEmpty() ? ci.name : ci.id.left(12);
+    const QString display = !ci.name.isEmpty() ? ci.name : ci.id;
     QString primary = ci.runtime.isEmpty()
                           ? display
                           : QStringLiteral("%1:%2").arg(ci.runtime, display);

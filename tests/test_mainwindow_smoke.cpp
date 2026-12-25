@@ -2022,6 +2022,78 @@ private slots:
         QCOMPARE(edit->text(), QStringLiteral("tcp"));
     }
 
+    // Flow takes the space the others leave, but never less than is readable.
+    void flowColumnStaysReadableInNarrowWindow()
+    {
+        SettingsSandbox sandbox;
+        Settings settings;
+        FakeNetworkMonitor    netMon;
+        FakeConnectionMonitor connMon;
+        FakeDnsResolver       dns;
+
+        MainWindow w(&settings, &netMon, &connMon, &dns);
+        w.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&w));
+        w.findChild<QTabWidget *>(QStringLiteral("mainTabs"))->setCurrentIndex(1);
+        auto *view = w.findChild<QTreeView *>(QStringLiteral("connView"));
+        const int flow = int(ConnectionModel::Column::Flow);
+        for (int width : {640, 1600, 640}) {
+            w.resize(width, 500);
+            QTRY_COMPARE(w.width(), width);
+            QCoreApplication::processEvents();
+            QVERIFY2(view->columnWidth(flow) >= 260, qPrintable(QString::number(view->columnWidth(flow))));
+            QCOMPARE(view->header()->length() <= view->viewport()->width(), width == 1600);
+        }
+    }
+
+    void hiddenMenuBarStaysHidden()
+    {
+        SettingsSandbox sandbox;
+        Settings settings;
+        FakeNetworkMonitor    netMon;
+        FakeConnectionMonitor connMon;
+        FakeDnsResolver       dns;
+        {
+            MainWindow w(&settings, &netMon, &connMon, &dns);
+            w.show();
+            QVERIFY(w.menuBar()->isVisible());
+            w.menuBar()->hide();
+            w.close();
+        }
+        MainWindow w(&settings, &netMon, &connMon, &dns);
+        w.show();
+        QVERIFY(!w.menuBar()->isVisible());
+    }
+
+    // Whatever the menu's last click toggled, it shows the setting.
+    void interfaceMenuShowsTheSetting()
+    {
+        SettingsSandbox sandbox;
+        Settings settings;
+        FakeNetworkMonitor    netMon;
+        FakeConnectionMonitor connMon;
+        FakeDnsResolver       dns;
+
+        MainWindow w(&settings, &netMon, &connMon, &dns);
+        InterfaceStats eth;
+        eth.name = QStringLiteral("eth0");
+        netMon.emitSnapshot({eth});
+        auto *menu = w.findChild<QToolButton *>(QStringLiteral("connIfaceFilterBtn"))->menu();
+        QAction *all = menu->actions().constFirst();
+        QAction *one = nullptr;
+        for (QAction *a : menu->actions())
+            if (a->text() == QLatin1String("eth0")) one = a;
+        QVERIFY(one);
+        emit menu->aboutToShow();
+        QVERIFY(all->isChecked() && !one->isChecked());
+        all->trigger();
+        emit menu->aboutToShow();
+        QVERIFY(all->isChecked() && !one->isChecked());
+        one->trigger();
+        emit menu->aboutToShow();
+        QVERIFY(!all->isChecked() && one->isChecked());
+    }
+
     // Exports hold the rows the table shows.
     void exportFollowsTheFilter()
     {

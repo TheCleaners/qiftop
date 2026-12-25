@@ -1,4 +1,5 @@
 #include "NetworkModel.h"
+#include "Contrast.h"
 #include "GaugeRoles.h"
 #include "aggregate/BandwidthScale.h"
 #include "util/Units.h"
@@ -87,9 +88,11 @@ QVariant NetworkModel::data(const QModelIndex &index, int role) const
     case qiftop::ui::GaugeDarkColorRole: {
         if (!m_gaugeEnabled)
             return {};
-        const QColor base = QApplication::palette().color(QPalette::Base);
-        const bool   dark = base.lightness() < 128;
-        return dark ? QColor(90, 90, 90) : QColor(190, 190, 190);
+        const QPalette pal  = QApplication::palette();
+        const QColor   base = pal.color(QPalette::Base);
+        return qiftop::ui::gaugeFill(base.lightness() < 128 ? QColor(90, 90, 90)
+                                                            : QColor(190, 190, 190),
+                                     base, pal.color(QPalette::Text));
     }
     case Qt::ToolTipRole: // the cell elides; deliberate rich text, so escaped
         return QStringLiteral("<qt>%1 (%2)</qt>")

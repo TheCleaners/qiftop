@@ -329,7 +329,9 @@ void MainWindow::setupUi()
     // view then takes the per-row max of all columns' sizeHints, and
     // only the Flow column reports a multi-line height.
     m_connView->setUniformRowHeights(false);
-    m_connView->setWordWrap(true);
+    // Only Flow wraps, and does so itself; the others would break names at a
+    // hyphen and then shorten them to "br-...".
+    m_connView->setWordWrap(false);
     // Flat-mode defaults — match v0.1's QTableView geometry exactly so
     // the RowGaugeDelegate / ConnectionFlowDelegate keep painting at
     // the same coordinates. The mode-switch path in applySettingsToUi()
@@ -339,8 +341,8 @@ void MainWindow::setupUi()
     m_connView->setIndentation(0);
     m_connView->setExpandsOnDoubleClick(false);
     m_connView->header()->setStretchLastSection(false);
-    m_connView->header()->setSectionResizeMode(
-        static_cast<int>(ConnectionModel::Column::Flow), QHeaderView::Stretch);
+    static_cast<ConnectionTreeView *>(m_connView)->setStretchColumn(
+        static_cast<int>(ConnectionModel::Column::Flow), 260);
     // Starting widths; the user's own are restored in readUiState().
     for (const auto &[col, width] : {std::pair{ConnectionModel::Column::Iface, 120},
                                      {ConnectionModel::Column::RxRate, 90},
@@ -664,6 +666,12 @@ void MainWindow::setupMenuAndToolbar()
     // Connections tab is active). Contents are rebuilt on every stats
     // tick by rebuildConnIfaceFilterMenu().
     m_connIfaceFilterMenu = new QMenu(tr("Show connections on"), this);
+    connect(m_connIfaceFilterMenu, &QMenu::aboutToShow, this, [this] {
+        const QStringList shown = m_settings->connectionVisibleIfaces();
+        for (QAction *a : m_connIfaceFilterMenu->actions())
+            a->setChecked(a->data().isValid() ? shown.contains(a->data().toString())
+                                              : shown.isEmpty()); // "All interfaces"
+    });
 
     toolbar->addSeparator();
     m_connIfaceFilterBtn = new QToolButton(toolbar);
@@ -1091,6 +1099,7 @@ void MainWindow::applyConnFilterExpr()
     if (!m_connFilterEdit || !m_connProxy) return;
     const QString text = m_connFilterEdit->text();
     const QString err  = m_connProxy->setFilterExpression(text);
+    updateWindowTitle();
 
     // Visual feedback: red tint + tooltip with the parser error when the
     // expression doesn't parse. Otherwise show the syntax help on hover.
@@ -1338,20 +1347,15 @@ void MainWindow::rebuildConnIfaceFilterMenu(const QList<InterfaceStats> &stats)
     }
     std::sort(names.begin(), names.end());
 
-    const QStringList   visibleList = m_settings->connectionVisibleIfaces();
-    const QSet<QString> visible(visibleList.begin(), visibleList.end());
-
     // Same entries as last time, or the user is in it: leave it alone.
-    const QPair signature{names, visibleList};
-    if (signature == m_ifaceMenuSignature || m_connIfaceFilterMenu->isVisible())
+    if (names == m_ifaceMenuNames || m_connIfaceFilterMenu->isVisible())
         return;
-    m_ifaceMenuSignature = signature;
+    m_ifaceMenuNames = names;
 
     m_connIfaceFilterMenu->clear();
 
     auto *allAct = m_connIfaceFilterMenu->addAction(tr("All interfaces"));
     allAct->setCheckable(true);
-    allAct->setChecked(visible.isEmpty());
     connect(allAct, &QAction::triggered, this, [this] {
         m_settings->setConnectionVisibleIfaces({});
     });
@@ -1360,7 +1364,7 @@ void MainWindow::rebuildConnIfaceFilterMenu(const QList<InterfaceStats> &stats)
     auto addItem = [&](const QString &display, const QString &value) {
         auto *act = m_connIfaceFilterMenu->addAction(display);
         act->setCheckable(true);
-        act->setChecked(!visible.isEmpty() && visible.contains(value));
+        act->setData(value);
         connect(act, &QAction::triggered, this, [this, value](bool checked) {
             QStringList cur = m_settings->connectionVisibleIfaces();
             QSet<QString> set(cur.begin(), cur.end());
@@ -1509,6 +1513,7 @@ namespace {
 constexpr auto kUiGeometry         = "ui/geometry";
 constexpr auto kUiWindowState      = "ui/windowState";
 constexpr auto kUiCurrentTab       = "ui/currentTab";
+constexpr auto kUiMenuBarVisible   = "ui/menuBarVisible";
 constexpr auto kUiNetSortColumn    = "ui/interfaces/sortColumn";
 constexpr auto kUiNetSortOrder     = "ui/interfaces/sortOrder";
 constexpr auto kUiConnSortColumn   = "ui/connections/sortColumn";
@@ -1548,6 +1553,8 @@ void MainWindow::readUiState()
         m_netView->horizontalHeader()->restoreState(nh);
     if (const QByteArray ch = s.value(kUiConnHeaderState).toByteArray(); !ch.isEmpty())
         m_connView->header()->restoreState(ch);
+    static_cast<ConnectionTreeView *>(m_connView)->updateStretch();
+    menuBar()->setVisible(s.value(kUiMenuBarVisible, true).toBool());
 }
 
 void MainWindow::writeUiState()
@@ -1559,6 +1566,7 @@ void MainWindow::writeUiState()
     s.setValue(kUiGeometry,    saveGeometry());
     s.setValue(kUiWindowState, saveState());
     s.setValue(kUiCurrentTab,  m_tabs->currentIndex());
+    s.setValue(kUiMenuBarVisible, !menuBar()->isHidden());
 
     s.setValue(kUiNetSortColumn, m_netView->horizontalHeader()->sortIndicatorSection());
     s.setValue(kUiNetSortOrder,
@@ -1835,7 +1843,12 @@ void MainWindow::filterByPeer(const QString &peer, bool exclude)
     const QString clause = exclude
         ? QStringLiteral("not host=\"%1\"").arg(peer)
         : QStringLiteral("host=\"%1\"").arg(peer);
-    m_connFilterEdit->setText(clause);
+    // Hiding adds to the filter, so that several peers can be hidden.
+    const QString current = m_connFilterEdit->text().trimmed();
+    const bool    extend  = exclude && !current.isEmpty()
+                       && qiftop::filter::parse(current).error.isEmpty();
+    m_connFilterEdit->setText(extend ? QStringLiteral("(%1) and %2").arg(current, clause)
+                                     : clause);
     m_connFilterEdit->setFocus(Qt::OtherFocusReason);
 }
 
@@ -2123,6 +2136,10 @@ void MainWindow::updateWindowTitle()
             if (s.isEmpty()) s = QStringLiteral("—");
         parts << shown.join(QLatin1Char(','));
     }
+
+    if (const QString expr = m_connFilterEdit ? m_connFilterEdit->text().simplified() : QString();
+        !expr.isEmpty())
+        parts << (expr.size() > 40 ? expr.left(39) + QChar(0x2026) : expr);
 
     // Protocol-family toggles. Only mention when not the default (both on).
     // Other protocols are always listed.

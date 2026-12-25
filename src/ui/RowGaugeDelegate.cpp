@@ -1,4 +1,5 @@
 #include "RowGaugeDelegate.h"
+#include "Contrast.h"
 #include "GaugeRoles.h"
 
 #include <QAbstractItemView>
@@ -74,6 +75,27 @@ bool RowGaugeDelegate::paintGaugeBackground(QPainter *painter,
     return true;
 }
 
+QColor RowGaugeDelegate::adaptToBackground(QStyleOptionViewItem &opt, const QModelIndex &index,
+                                           bool ownBg)
+{
+    if (opt.state & QStyle::State_Selected) return {};
+    if (ownBg) {
+        opt.backgroundBrush = QBrush();
+        // Breeze draws the alternate row colour even without a brush.
+        opt.features &= ~QStyleOptionViewItem::Alternate;
+    }
+    // The bar lies between the row's colour and the text's, so what is readable
+    // on the bar is readable next to it.
+    QVariant bg = index.data(qiftop::ui::GaugeDarkColorRole);
+    if (!bg.isValid()) bg = index.data(Qt::BackgroundRole);
+    if (!bg.isValid()) return {};
+    const QColor under = bg.typeId() == QMetaType::QBrush ? bg.value<QBrush>().color()
+                                                          : bg.value<QColor>();
+    for (const auto role : {QPalette::Text, QPalette::PlaceholderText})
+        opt.palette.setColor(role, qiftop::ui::readable(opt.palette.color(role), under));
+    return under;
+}
+
 void RowGaugeDelegate::paint(QPainter *painter,
                               const QStyleOptionViewItem &option,
                               const QModelIndex &index) const
@@ -82,12 +104,7 @@ void RowGaugeDelegate::paint(QPainter *painter,
 
     QStyleOptionViewItem opt = option;
     initStyleOption(&opt, index);
-    if (ownBg) {
-        // Suppress the default style's background fill — we already drew
-        // our own (base tint + dark overlay). Clearing the brush prevents
-        // CE_ItemViewItem from painting over our gauge.
-        opt.backgroundBrush = QBrush();
-    }
+    adaptToBackground(opt, index, ownBg);
     QStyle *style = opt.widget ? opt.widget->style() : QApplication::style();
     style->drawControl(QStyle::CE_ItemViewItem, &opt, painter, opt.widget);
 }

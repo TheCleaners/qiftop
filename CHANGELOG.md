@@ -161,7 +161,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   windows and help fit small screens; Esc closes the filter help without
   clearing the filter; exports hold the rows shown, as in `nqiftop`; restarting
   as administrator shows the window even if the first one was started with
-  `--tray`.
+  `--tray`. Gauges show on every row with KDE's Breeze style, and text on them
+  is readable in every theme; the Flow column keeps a readable width in narrow
+  windows; hiding a peer adds to the filter instead of replacing it; a hidden
+  menu bar stays hidden; the window title includes the filter.
+- **Unit and container names** are shown in full, not cut to 12 characters.
+- **`nqiftop`'s group details** count only the flows the filter shows.
 - **Filter names in the documentation.** The sums are `rate`, `bytes` and `pkts`;
   the documented `rate_total` etc. are accepted as well.
 - **Tools.** `check_qiftop` and the examples keep the agent awake, wait for a

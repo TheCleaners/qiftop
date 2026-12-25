@@ -704,7 +704,7 @@ QString ConnectionGroupProxy::groupLabelFor(int srcRow, const QString &key) cons
         if (c.container.id.isEmpty() && c.container.name.isEmpty())
             return noContainerBucket(c);
         const QString display = !c.container.name.isEmpty() ? c.container.name
-                                                            : c.container.id.left(12);
+                                                            : c.container.id;
         return c.container.runtime.isEmpty()
                    ? display
                    : QStringLiteral("%1: %2").arg(c.container.runtime, display);
@@ -911,7 +911,7 @@ QVariantList ConnectionGroupProxy::groupChips(const Group &g) const
             : g.label;
         chips << chip(primary, "container");
         if (m_showGroupDetails && !c.container.id.isEmpty())
-            chips << chip(QStringLiteral("id %1").arg(c.container.id.left(12)), "id");
+            chips << chip(QStringLiteral("id %1").arg(c.container.id), "id");
         break;
     }
     case ViewMode::ByInterface:

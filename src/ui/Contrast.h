@@ -47,4 +47,17 @@ inline QColor readable(const QColor &fg, const QColor &bg)
     return c;
 }
 
+// A gauge bar in `hue` on a row coloured `base`, toned down until `text` can be
+// read on it.
+inline QColor gaugeFill(const QColor &hue, const QColor &base, const QColor &text)
+{
+    QColor c = hue;
+    for (int percent = 95; percent >= 55 && contrastRatio(text, c) < 4.5; percent -= 5) {
+        QColor t = hue;
+        t.setAlphaF(float(percent) / 100);
+        c = blended(t, base);
+    }
+    return c;
+}
+
 } // namespace qiftop::ui

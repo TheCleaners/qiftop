@@ -235,7 +235,7 @@ protected:
     QString                m_savedFilterExpr;          // as in Settings
     bool                   m_filterErrorShown = false; // in the status bar
     // What the interface menu was last built from: names, checked names.
-    QPair<QStringList, QStringList> m_ifaceMenuSignature;
+    QStringList m_ifaceMenuNames;
     class QFrame          *m_filterHelpPopup           = nullptr;
     QTimer                *m_connFilterDebounce        = nullptr;
     QWidget               *m_connTab                   = nullptr; // for tab-change detection

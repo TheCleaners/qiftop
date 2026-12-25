@@ -80,8 +80,7 @@ void InterfaceNameDelegate::paint(QPainter *painter,
     initStyleOption(&opt, index);
     // We do the text ourselves; let the style draw background/selection only.
     opt.text.clear();
-    if (ownBg)
-        opt.backgroundBrush = QBrush();
+    adaptToBackground(opt, index, ownBg);
 
     const QWidget *widget = opt.widget;
     QStyle *style = widget ? widget->style() : QApplication::style();
