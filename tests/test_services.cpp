@@ -205,10 +205,13 @@ private slots:
         qiftop::tests::FakeNetworkMonitor monitor;
         qiftop::agent::InterfacesService service(&monitor);
         QSignalSpy changed(&service, &qiftop::agent::InterfacesService::StatsChanged);
-        service.onCadenceChanged(0);
+        qiftop::tests::FakeConnectionMonitor flows;
+        qiftop::agent::IdleManager idle(&monitor, &flows, {});
+        service.setIdleManager(&idle);
+        emit idle.cadenceChanged(0);
         monitor.emitSnapshot({qiftop::tests::mkIface("eth0", 2, 100, 200)});
         QCOMPARE(changed.size(), 0);
-        service.onCadenceChanged(1000);
+        emit idle.cadenceChanged(1000);
         monitor.emitSnapshot({qiftop::tests::mkIface("eth0", 2, 100, 200)});
         QCOMPARE(changed.size(), 1);
     }
